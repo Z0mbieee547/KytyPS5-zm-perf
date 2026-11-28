@@ -732,9 +732,9 @@ uint32_t SrtTapeWalker::FusableRead(uint32_t root) const {
 //  * the run never crosses a 4 KiB page, so a page the original would not touch is not touched, and the
 //    GPU-dirty decision of the ordinary-read hook covers the same page it covered per DWORD;
 //  * entries that are already memoized (or become so while the operands evaluate) end the run.
-template <typename At>
-size_t SrtTapeWalker::PrefetchRun(size_t count, At&& at) {
-	constexpr size_t MaxRun = 16;
+template <typename At, typename OnWord>
+size_t SrtTapeWalker::PrefetchRun(size_t count, At&& at, OnWord&& on_word) {
+	constexpr size_t MaxRun = 64;
 	const uint32_t   lead_id = at(size_t {0});
 	if (lead_id == SrtTape::None || m_memo[lead_id].generation == m_generation) return 0;
 	const auto&    lead     = m_tape.nodes[lead_id];
@@ -763,35 +763,32 @@ size_t SrtTapeWalker::PrefetchRun(size_t count, At&& at) {
 	               !Eval(handle.args[3], word3))) {
 		return 0;
 	}
-	const auto base     = ((high << 32u) | static_cast<uint32_t>(low)) & AddressMask;
-	uint64_t   address0 = 0;
-	size_t     fused    = 0;
-	for (; fused < run; ++fused) {
+	const auto base_aligned = (((high << 32u) | static_cast<uint32_t>(low)) & AddressMask) & ~uint64_t {3};
+	uint64_t   address0     = 0;
+	size_t     limit        = run;
+	if (buffer) {
+		if (lead_imm < 0) return 0;
+		const auto byte_offset0 =
+		    (static_cast<uint64_t>(lead_imm) & ~uint64_t {3}) + (static_cast<uint32_t>(offset) & ~3u);
+		const auto stride = (static_cast<uint32_t>(high) >> 16u) & 0x3fffu;
+		const auto size   = stride == 0u
+		                        ? static_cast<uint64_t>(static_cast<uint32_t>(records))
+		                        : static_cast<uint64_t>(stride) * static_cast<uint32_t>(records);
+		if (byte_offset0 > size || size - byte_offset0 < sizeof(uint32_t)) return 0;
+		address0 = base_aligned + byte_offset0;
+		if (address0 < 0x10000u) return 0;
+		const auto max_buf = static_cast<size_t>((size - byte_offset0) >> 2u);
+		if (max_buf < limit) limit = max_buf;
+	} else {
+		const auto relative0 =
+		    (lead_imm & ~int64_t {3}) + static_cast<int64_t>(static_cast<uint32_t>(offset) & ~3u);
+		if (!AddSignedAddress(base_aligned, relative0, address0) || address0 < 0x10000u) return 0;
+	}
+	const auto max_page = static_cast<size_t>((0x1000u - (address0 & 0xfffu)) >> 2u);
+	if (max_page < limit) limit = max_page;
+	size_t fused = 0;
+	for (; fused < limit; ++fused) {
 		if (m_memo[ids[fused]].generation == m_generation) break;
-		const auto immediate = lead_imm + static_cast<int64_t>(fused) * 4;
-		uint64_t   address   = 0;
-		if (buffer) {
-			if (immediate < 0) break;
-			const auto byte_offset =
-			    (static_cast<uint64_t>(immediate) & ~uint64_t {3}) + (static_cast<uint32_t>(offset) & ~3u);
-			const auto stride = (static_cast<uint32_t>(high) >> 16u) & 0x3fffu;
-			const auto size   = stride == 0u
-			                        ? static_cast<uint64_t>(static_cast<uint32_t>(records))
-			                        : static_cast<uint64_t>(stride) * static_cast<uint32_t>(records);
-			if (byte_offset > size || size - byte_offset < sizeof(uint32_t)) break;
-			address = (base & ~uint64_t {3}) + byte_offset;
-		} else {
-			const auto relative = (immediate & ~int64_t {3}) +
-			                      static_cast<int64_t>(static_cast<uint32_t>(offset) & ~3u);
-			if (!AddSignedAddress(base & ~uint64_t {3}, relative, address)) break;
-		}
-		if (fused == 0u) {
-			// The null page is never read (ReadRaw's own rule); such entries stay on the single path.
-			if (address < 0x10000u) return 0;
-			address0 = address;
-		} else if (address != address0 + fused * sizeof(uint32_t) || (address >> 12u) != (address0 >> 12u)) {
-			break;
-		}
 	}
 	if (fused < 2u) return 0;
 
@@ -807,9 +804,15 @@ size_t SrtTapeWalker::PrefetchRun(size_t count, At&& at) {
 	if (m_capture != nullptr) AppendSrtRead(*m_capture, address0, fused * sizeof(uint32_t), true);
 	for (size_t index = 0; index < fused; ++index) {
 		m_memo[ids[index]] = {words[index], m_generation};
+		on_word(index, ids[index], words[index]);
 	}
 	CountFusedRun(fused);
 	return fused;
+}
+
+template <typename At>
+size_t SrtTapeWalker::PrefetchRun(size_t count, At&& at) {
+	return PrefetchRun(count, std::forward<At>(at), [](size_t, uint32_t, uint32_t) {});
 }
 
 bool SrtTapeWalker::Eval(uint32_t index, uint64_t& result) {
@@ -1340,12 +1343,20 @@ bool SrtTapeWalker::RefreshFlatBuffer(const ResourcePlan& program, std::vector<u
 		active.clear();
 		flat.resize(SrtFlatWords(program));
 		const auto slot_count       = static_cast<uint32_t>(program.srt_reads.size());
-		uint32_t   prefetched_until = 0;
 		for (uint32_t slot = 0; slot < slot_count; ++slot) {
-			if (m_fuse && slot >= prefetched_until) {
+			if (m_fuse) {
 				const size_t fused = PrefetchRun(
-				    slot_count - slot, [&](size_t offset) { return fusable(slot + static_cast<uint32_t>(offset)); });
-				if (fused > 0u) prefetched_until = slot + static_cast<uint32_t>(fused);
+				    slot_count - slot,
+				    [&](size_t offset) { return fusable(slot + static_cast<uint32_t>(offset)); },
+				    [&](size_t offset, uint32_t id, uint32_t word) {
+					    const auto& r       = m_tape.slots[slot + static_cast<uint32_t>(offset)];
+					    flat[r.flat_offset] = word;
+					    if (r.root != id) m_memo[r.root] = {word, m_generation};
+				    });
+				if (fused > 0u) {
+					slot += static_cast<uint32_t>(fused) - 1u;
+					continue;
+				}
 			}
 			if (!refresh(slot)) return false;
 		}
@@ -1369,12 +1380,20 @@ bool SrtTapeWalker::RefreshFlatBuffer(const ResourcePlan& program, std::vector<u
 		const auto& block = program.control_flow[index];
 		for (const auto source: block.sources) active[source] = 1u;
 		const auto& list             = block.srt_reads;
-		size_t      prefetched_until = 0;
 		for (size_t position = 0; position < list.size(); ++position) {
-			if (m_fuse && position >= prefetched_until) {
-				const size_t fused =
-				    PrefetchRun(list.size() - position, [&](size_t offset) { return fusable(list[position + offset]); });
-				if (fused > 0u) prefetched_until = position + fused;
+			if (m_fuse) {
+				const size_t fused = PrefetchRun(
+				    list.size() - position,
+				    [&](size_t offset) { return fusable(list[position + offset]); },
+				    [&](size_t offset, uint32_t id, uint32_t word) {
+					    const auto& r       = m_tape.slots[list[position + offset]];
+					    flat[r.flat_offset] = word;
+					    if (r.root != id) m_memo[r.root] = {word, m_generation};
+				    });
+				if (fused > 0u) {
+					position += fused - 1u;
+					continue;
+				}
 			}
 			if (!refresh(list[position])) return false;
 		}
