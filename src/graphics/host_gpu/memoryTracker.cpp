@@ -4,6 +4,7 @@
 #include "common/assert.h"
 #include "graphics/host_gpu/renderer/debugSample.h"
 
+#include <shared_mutex>
 #include <vector>
 
 
@@ -88,7 +89,7 @@ bool MemoryTracker::IsRegionCpuModified(uint64_t vaddr, uint64_t size) {
 		if (!manager->MaybeModified<DirtySource::Cpu>()) {
 			return false;
 		}
-		std::scoped_lock lock(manager->lock);
+		std::shared_lock lock(manager->lock);
 		return manager->IsModified<DirtySource::Cpu>(offset, bytes);
 	});
 }
@@ -99,7 +100,7 @@ bool MemoryTracker::IsRegionGpuModified(uint64_t vaddr, uint64_t size) {
 		if (!manager->MaybeModified<DirtySource::Gpu>()) {
 			return false;
 		}
-		std::scoped_lock lock(manager->lock);
+		std::shared_lock lock(manager->lock);
 		return manager->IsModified<DirtySource::Gpu>(offset, bytes);
 	});
 }

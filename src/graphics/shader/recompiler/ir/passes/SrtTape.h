@@ -173,6 +173,8 @@ private:
 	// `at(i)` is the fusable RawRead node of the i-th entry of a sequence that is evaluated in order and
 	// without conditions (SrtTape::None: none). When entries 0..k-1 are unevaluated reads of one group at
 	// consecutive offsets, reads their DWORDs with one memory read and memoizes them.
+	template <typename At, typename OnWord>
+	size_t PrefetchRun(size_t count, At&& at, OnWord&& on_word);
 	template <typename At>
 	size_t PrefetchRun(size_t count, At&& at);
 
