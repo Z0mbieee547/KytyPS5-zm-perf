@@ -72,7 +72,7 @@ struct Worker {
 			}
 			uint64_t bytes = 0;
 			for (const auto& c: job.copies) {
-				if (!LibKernel::Memory::TryReadBacking(c.src_vaddr, c.dst, c.size)) { LibKernel::Memory::ReadGuestPlain(c.dst, c.src_vaddr, c.size); }
+				if (!LibKernel::Memory::TryReadBacking(c.src_vaddr, c.dst, c.size)) { if (!LibKernel::Memory::TryReadSparseBacking(c.src_vaddr, c.dst, c.size)) { std::memset(c.dst, 0, static_cast<size_t>(c.size)); } }
 				bytes += c.size;
 			}
 			const uint64_t job_epoch = job.epoch;
