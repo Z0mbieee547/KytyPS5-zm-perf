@@ -112,7 +112,7 @@ struct ConfigOptions {
 	// The game folder of --game (the importer reads its files).
 	std::filesystem::path  game_dir;
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	bool red_zone_protection_enabled = false;
+	bool red_zone_protection_enabled = true;
 #endif
 	bool                   native_rt                   = false;
 	bool                   rt_stats_enabled            = false;

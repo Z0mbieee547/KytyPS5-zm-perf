@@ -141,7 +141,7 @@ public:
 	bool                   renderdoc_enabled           = false;
 	bool                   amd_cpu_enabled             = false;
 #if defined(_WIN32)
-	bool red_zone_protection_enabled = false;
+	bool red_zone_protection_enabled = true; // on by default on Windows (fixes missing/deformed faces)
 #endif
 	QStringList host_input_mapping;
 
@@ -226,6 +226,7 @@ public:
 		KYTY_CFG_SET(amd_cpu_enabled);
 #if defined(_WIN32)
 		KYTY_CFG_SET(red_zone_protection_enabled);
+		s->setValue("redzone_default_win", true);
 #endif
 		s->setValue("host_input_mapping", host_input_mapping);
 		KYTY_CFG_SET(elf);
@@ -279,6 +280,8 @@ public:
 #if defined(_WIN32)
 		red_zone_protection_enabled =
 		    s->value("red_zone_protection_enabled", red_zone_protection_enabled).toBool();
+		// One-time upgrade for existing Kyty.ini files saved before red-zone protection defaulted ON on Windows.
+		if (!s->value("redzone_default_win", false).toBool()) red_zone_protection_enabled = true;
 #endif
 		host_input_mapping = s->value("host_input_mapping", host_input_mapping).toStringList();
 		elf                = s->value("elf", elf).toString();

@@ -301,14 +301,14 @@ To use your own sound, replace the emulator's assets/sounds/trophy-unlock.wav wi
        <layout class="QVBoxLayout" name="compatibilityLayout">
         <item>
          <widget class="QCheckBox" name="checkBox_amd_cpu">
-          <property name="toolTip"><string>Patch CPU instructions that differ between AMD and the host CPU.</string></property>
-          <property name="text"><string>AMD CPU patch (experimental)</string></property>
+          <property name="toolTip"><string>Emulates AMD Zen 2 VRSQRTPS rounding and AMD-only instructions (EXTRQ/INSERTQ) via software trampolines. AMD CPUs: no effect, leave OFF. Intel CPUs: leave OFF for Ghost of Yotei — enabling adds heavy CPU lag/stutter (ldmxcsr stalls) with no visual gain; only enable for rare games that crash or glitch on Intel.</string></property>
+          <property name="text"><string>AMD CPU instruction patch (Intel only, heavy CPU cost)</string></property>
          </widget>
         </item>
         <item>
          <widget class="QCheckBox" name="checkBox_red_zone_protection">
-          <property name="toolTip"><string>Helps prevent crashes in some games on Windows</string></property>
-          <property name="text"><string>Windows SysV red zone crash protection (experimental)</string></property>
+          <property name="toolTip"><string>Protects the PS5 SysV 128-byte stack red zone during Windows page faults. Required on both Intel and AMD CPUs on Windows to prevent missing/deformed character faces and crashes (e.g. Ghost of Yotei). Enabled by default on Windows with minimal overhead.</string></property>
+          <property name="text"><string>Windows SysV red-zone protection (Recommended on Intel &amp; AMD)</string></property>
          </widget>
         </item>
        </layout>
