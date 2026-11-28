@@ -1751,6 +1751,35 @@ static Graphics::ShaderRecompiler::IR::FastVerifyResult FastVerifyLoggedReads(
 	};
 
 
+		// v38b port: 64-slot cross-draw clean-page backing cache (KYTY_FAST_VERIFY_CACHE=0 disables).
+	static const bool use_fv_cache = [] {
+		const char* v = std::getenv("KYTY_FAST_VERIFY_CACHE");
+		return !(v != nullptr && v[0] == '0' && v[1] == '\0');
+	}();
+	struct FvCleanPageSlot {
+		uint64_t       page    = ~uint64_t {0};
+		const uint8_t* backing = nullptr;
+		uint64_t       gen     = 0;
+	};
+	thread_local FvCleanPageSlot t_fv_cache[64] {};
+	thread_local uint64_t        t_fv_gen            = 1;
+	thread_local uint64_t        t_fv_last_ranges    = ~uint64_t {0};
+	thread_local uint64_t        t_fv_last_gpu_clock = ~uint64_t {0};
+	const uint64_t cur_ranges_gen = RangesGeneration();
+	const uint64_t cur_gpu_clock  = Graphics::g_gpu_dirty_clock.load(std::memory_order_acquire);
+	const bool     direct_empty   = buffers.DirectRangeQuiet(0, 0);
+	const uint64_t backing_base   = g_guest_address_space->GetBackingBase();
+	if (!direct_empty || cur_ranges_gen != t_fv_last_ranges || cur_gpu_clock != t_fv_last_gpu_clock) {
+		++t_fv_gen;
+		if (t_fv_gen == 0) {
+			for (auto& s: t_fv_cache) s.gen = 0;
+			t_fv_gen = 1;
+		}
+		t_fv_last_ranges    = cur_ranges_gen;
+		t_fv_last_gpu_clock = cur_gpu_clock;
+	}
+	const uint64_t active_fv_gen = t_fv_gen;
+
 	uint64_t last_page = ~0ull; // the page the previous run ended in (proven clean)
 	size_t   index     = begin;
 	while (index < count) {
@@ -1780,6 +1809,45 @@ static Graphics::ShaderRecompiler::IR::FastVerifyResult FastVerifyLoggedReads(
 		if (srt_classes) {
 			for (size_t i = index; i < next; ++i) run_class |= log.entries[i].cls;
 		}
+				// O(1) single-page direct-backing fast path (avoids GuestAddressSpace lock & CompareBackingBatch).
+		if (use_fv_cache && !srt_classes && backing_base != 0) {
+			const uint64_t first_page = head.address & ~uint64_t {0xfff};
+			const uint64_t end_page   = (head.address + run_size - 1u) & ~uint64_t {0xfff};
+			if (first_page == end_page) {
+				auto& fv_slot = t_fv_cache[(first_page >> 12u) & 63u];
+				const uint8_t* ptr = nullptr;
+				if (fv_slot.gen == active_fv_gen && fv_slot.page == first_page) {
+					ptr = fv_slot.backing;
+				} else if (IsGpuAddressRange(first_page, 4096u) &&
+				           !buffers.IsRegionGpuModified(first_page, 4096u) &&
+				           !buffers.HasPendingReadback(first_page, 4096u) &&
+				           (direct_empty || buffers.DirectRangeQuiet(first_page, 4096u)) &&
+				           !GuestImageReadArmed(first_page, 4096u)) {
+					uint64_t backing_off = 0;
+					if (g_guest_address_space->BackingOffset(first_page, 4096u, &backing_off)) {
+						ptr     = reinterpret_cast<const uint8_t*>(backing_base + backing_off);
+						fv_slot = {first_page, ptr, active_fv_gen};
+					}
+				}
+				if (ptr != nullptr) {
+					if (std::memcmp(ptr + (head.address & 0xfffu), log.bytes.data() + head.first,
+					                static_cast<size_t>(run_size)) != 0) {
+						const auto flushed = flush();
+						if (flushed != Result::Unchanged) {
+							return flushed;
+						}
+						stop = index;
+						return Result::Changed;
+					}
+					stats.entries_fast += next - index;
+					++stats.runs;
+					last_page = first_page >> 12u;
+					index     = next;
+					continue;
+				}
+			}
+		}
+
 		// Prove the run's pages (one question per page, answers shared through the session's page cache).
 		bool clean = IsGpuAddressRange(head.address, run_size);
 		if (clean) {
