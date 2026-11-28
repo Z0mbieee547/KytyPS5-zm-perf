@@ -4,6 +4,7 @@
 #include "common/common.h"
 #include "common/stringUtils.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
+#include "graphics/shader/recompiler/ir/passes/RayQueryTraversal.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 #include "graphics/shader/shader.h"
@@ -24,6 +25,9 @@ struct CompileOptions {
 	bool                        dump_ir                    = true;
 	bool                        early_dump                 = false;
 	bool                        emit_debug_info            = false;
+	bool                        native_ray_tracing         = false;
+	bool                        ray_stats                  = false;
+	uint32_t                    rt_oracle                  = 0;
 	const Spirv::Profile*       profile                    = &Spirv::DefaultProfile;
 	const char*                 dump_label                 = nullptr;
 	std::span<const uint32_t>   user_data;
@@ -35,6 +39,8 @@ struct TranslateResult {
 	IR::Program program;
 	std::string decoded_dump;
 	std::string cfg_dump;
+	std::vector<IR::NativeTraversals>  oracle_sources;
+	std::vector<IR::OracleImprovement> oracle_improvements;
 };
 
 struct CompileResult {
@@ -42,6 +48,8 @@ struct CompileResult {
 	std::string            decoded_dump;
 	std::string            ir_dump;
 	IR::Program            program;
+	std::vector<IR::NativeTraversals>  oracle_sources;
+	std::vector<IR::OracleImprovement> oracle_improvements;
 };
 
 // Decoded source and typed scalar call queries are retained once per cache source.
@@ -82,6 +90,19 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
                                            const CompileOptions& options,
                                            const IR::ResourceSpecialization& specialization,
 	                                       uint32_t push_data_start_dword = 0);
+
+enum class RayTracingProgramKind : uint32_t { Native, Empty, AlwaysGuest, PixelGuest, Count };
+struct RayTracingPrograms {
+	uint64_t native            = 0;
+	uint64_t empty             = 0;
+	uint64_t always_guest      = 0;
+	uint64_t pixel_guest       = 0;
+	uint64_t last_empty        = 0;
+	uint64_t last_always_guest = 0;
+	uint64_t last_pixel_guest  = 0;
+};
+bool                             NoteRayTracingProgram(RayTracingProgramKind kind, uint64_t shader_hash);
+[[nodiscard]] RayTracingPrograms GetRayTracingPrograms();
 
 } // namespace Libs::Graphics::ShaderRecompiler
 

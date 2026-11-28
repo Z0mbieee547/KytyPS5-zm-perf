@@ -37,6 +37,7 @@ public:
 	// Always through the queue: it runs at a packet boundary, also when sent from the GPU thread (from a fault handler there,
 	// where running in place would run under whatever the thread holds, before the faulting instruction runs again).
 	void               PostCommand(Common::UniqueFunction<void>&& command);
+	bool               TryPostCommand(Common::UniqueFunction<void>&& command);
 	void               SendCommandSync(Common::UniqueFunction<void>&& command);
 	// Retries blocked submissions now instead of after the 100 ms stall timeout.
 	void               Wake();
@@ -168,6 +169,7 @@ private:
 	Common::CondVar                                m_work_available;
 	Common::CondVar                                m_idle;
 	std::array<std::deque<Submission>, QueueCount> m_queues;
+	uint64_t                                       m_nonempty_queues = 0; // bitmask of non-empty m_queues
 	std::deque<Common::UniqueFunction<void>>       m_commands;
 	std::atomic_uint32_t                           m_pending_commands {0};
 	uint32_t                                       m_next_queue        = 0;
@@ -196,12 +198,12 @@ private:
 	// The pipeline: operations ring from the command processor thread to the resolve thread and from there to the execution
 	// thread, which also serves m_commands and so may sleep on the bell, not in the ring.
 	static constexpr size_t         OperationQueueSize = 4096;
-	static constexpr size_t         ResolvedQueueSize  = 256; // RenderExecutor::ResolvedDrawRing holds more
+	static constexpr size_t         ResolvedQueueSize  = 2048; // RenderExecutor::ResolvedDrawRing holds more
 	Common::SpscQueue<GpuOperation> m_operations;
 	Common::SpscQueue<GpuOperation> m_resolved;
-	std::atomic_bool                m_execution_sleeping {false};
+	alignas(64) std::atomic_bool    m_execution_sleeping {false};
 	std::atomic_uint32_t            m_execution_bell {0};
-	std::atomic_bool                m_execution_stop {false};
+	alignas(64) std::atomic_bool    m_execution_stop {false};
 	bool             m_commands_running = false; // m_queue_mutex
 	// Game and host threads bump it when they queue work, under m_queue_mutex; the command processor spins on it.
 	std::atomic_uint64_t m_work_epoch {0};
@@ -223,9 +225,11 @@ private:
 	// A ring, oldest first. It holds more writes than the host GPU has in flight.
 	static constexpr size_t PendingWriteCapacity = 16384;
 	std::unique_ptr<GuestWrite[]> m_pending_writes;
-	size_t                        m_pending_first = 0;
-	size_t                        m_pending_count = 0;
-	size_t                        m_pending_ticked = 0; // writes from the oldest on that had their chance at a tick
+	size_t                        m_pending_first       = 0;
+	size_t                        m_pending_count       = 0;
+	size_t                        m_pending_ticked      = 0; // writes from the oldest on that had their chance at a tick
+	std::array<uint64_t, 4>       m_pending_page_bloom {}; // 256-bit bloom over 4 KiB pages currently in m_pending_writes
+	uint32_t                      m_pending_bloom_drops = 0;
 	void                          ForgetExecutedWrites();
 	[[nodiscard]] bool            WriteLanded(GuestWrite& write, uint64_t executed, uint64_t published, uint64_t known_tick);
 	GuestWrite&                   NewWrite();
@@ -237,8 +241,9 @@ private:
 	bool                                  m_slice_progressed = false;
 	// Project 15 N2.2: the resolve thread's tasks for the helper (each task holds a slot of the 320-slot ring, so 512 never
 	// fill), the tasks pushed (resolve thread) and finished (helper), and the counters of PERF resolve_helper.
-	Common::SpscQueue<RenderExecutor::ResolveTask> m_tasks {512};
-	Common::SpscQueue<RenderExecutor::ResolveTask> m_tasks2 {512}; // N5.2: the second helper's
+	static constexpr uint32_t kMaxResolveHelpers = 8;
+	uint32_t                  m_resolve_helper_count = 2;
+	std::array<std::unique_ptr<Common::SpscQueue<RenderExecutor::ResolveTask>>, kMaxResolveHelpers> m_task_queues;
 	uint32_t                                       m_deal_turn = 0; // N5.2: the tasks dealt in the current turn
 	uint64_t                                       m_tasks_pushed = 0;
 	std::atomic<uint64_t>                          m_tasks_finished {0};
@@ -256,8 +261,7 @@ private:
 	} m_helper_stats;
 	std::jthread    m_executor;
 	std::jthread    m_resolver;
-	std::jthread    m_resolve_helper;
-	std::jthread    m_resolve_helper2; // N5.2
+	std::vector<std::jthread> m_resolve_helpers;
 	std::jthread    m_thread;
 
 	friend class CommandProcessor;

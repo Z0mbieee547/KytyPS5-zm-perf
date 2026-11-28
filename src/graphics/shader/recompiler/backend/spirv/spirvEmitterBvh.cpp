@@ -1,4 +1,5 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
+#include "graphics/shader/recompiler/ir/RayQuery.h"
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
 namespace {
@@ -17,22 +18,11 @@ uint32_t Vector(EmitterState& s, uint32_t type, std::span<const uint32_t> compon
 	return result;
 }
 
-uint32_t NodeWord(EmitterState& s, uint32_t block, uint32_t word) {
-	const auto offset = Binary(s, spv::OpShiftLeftLogical, TypeU32(s), word, ConstantU32(s, 2));
-	const auto address =
-	    Binary(s, spv::OpIAdd, TypeU64(s), block, Unary(s, spv::OpUConvert, TypeU64(s), offset));
-	const auto pointer = Unary(s, spv::OpConvertUToPtr, TypePhysicalU32Pointer(s), address);
-	const auto result = s.builder.AllocateId();
-	s.builder.AddFunction(spv::OpLoad, TypeU32(s), result, pointer, spv::MemoryAccessAlignedMask, 4u);
-	return result;
-}
-
 uint32_t Triangle(EmitterState& s, uint32_t block, uint32_t kind, uint32_t bary,
                   Vec3 origin, Vec3 direction) {
 	const auto f = TypeF32(s), u = TypeU32(s), b = TypeBool(s);
 	const auto cmp = [&](spv::Op code, uint32_t x, uint32_t y) { return Binary(s, code, b, x, y); };
 	const auto is_kind = [&](uint32_t n) { return cmp(spv::OpIEqual, kind, ConstantU32(s, n)); };
-	// The four triangles are (0,1,2), (1,3,2), (2,3,4), (2,4,0).
 	const std::array vertices {
 		EmitGlsl<GLSLstd450UMin, IR::Type::U32>(s, kind, ConstantU32(s, 2)),
 		Select(s, u, is_kind(0), ConstantU32(s, 1),
@@ -44,16 +34,30 @@ uint32_t Triangle(EmitterState& s, uint32_t block, uint32_t kind, uint32_t bary,
 		const auto first = Binary(s, spv::OpIMul, u, vertices[i], ConstantU32(s, 3));
 		for (uint32_t axis = 0; axis < 3; ++axis)
 			positions[i][axis] = Unary(s, spv::OpBitcast, f,
-			    NodeWord(s, block, Binary(s, spv::OpIAdd, u, first, ConstantU32(s, axis))));
+			    BvhNodeWord(s, block, Binary(s, spv::OpIAdd, u, first, ConstantU32(s, axis))));
 	}
-	const auto flag = NodeWord(s, block, ConstantU32(s, 15));
+	const auto flag = BvhNodeWord(s, block, ConstantU32(s, 15));
 	const auto remap = Binary(s, spv::OpShiftRightLogical, u, flag,
 	    Binary(s, spv::OpIMul, u, kind, ConstantU32(s, 8)));
 	return EmitBvhTriangle(s, positions, origin, direction, remap,
 	    Binary(s, spv::OpIAdd, u, flag, kind), bary);
 }
 
-} // namespace
+}
+
+uint32_t BvhNode(EmitterState& s, uint32_t address) {
+	return Unary(s, spv::OpConvertUToPtr, TypePhysicalU32BufferPointer(s), address);
+}
+
+uint32_t BvhNodeWord(EmitterState& s, uint32_t block, uint32_t word) {
+	const auto pointer = s.builder.AllocateId();
+	s.builder.AddFunction(spv::OpAccessChain, TypePhysicalU32Pointer(s), pointer, block,
+	                      ConstantU32(s, 0), word);
+	const auto result = s.builder.AllocateId();
+	s.builder.AddFunction(spv::OpLoad, TypeU32(s), result, pointer,
+	                      spv::MemoryAccessAlignedMask, 4u);
+	return result;
+}
 
 uint32_t EmitBvhTriangle(EmitterState& s, const std::array<Vec3, 3>& positions,
                          Vec3 origin, Vec3 direction, uint32_t remap,
@@ -152,7 +156,7 @@ std::array<uint32_t, 6> Box(EmitterState& s, uint32_t first, uint32_t second,
 	EmitLabel(s, half_label);
 	std::array<uint32_t, 6> packed, full, result;
 	for (uint32_t pair = 0; pair < 3; ++pair) {
-		const auto word = NodeWord(s, first, ConstantU32(s, 4 + child * 3 + pair));
+		const auto word = BvhNodeWord(s, first, ConstantU32(s, 4 + child * 3 + pair));
 		const auto unpacked = EmitGlsl<GLSLstd450UnpackHalf2x16, IR::Type::F32x2>(s, word);
 		packed[pair * 2] = Extract(s, f, unpacked, 0);
 		packed[pair * 2 + 1] = Extract(s, f, unpacked, 1);
@@ -162,7 +166,7 @@ std::array<uint32_t, 6> Box(EmitterState& s, uint32_t first, uint32_t second,
 	for (uint32_t component = 0; component < 6; ++component) {
 		const auto word = 4 + child * 6 + component;
 		full[component] = Unary(s, spv::OpBitcast, f,
-		    NodeWord(s, word < 16 ? first : second, ConstantU32(s, word % 16)));
+		    BvhNodeWord(s, word < 16 ? first : second, ConstantU32(s, word % 16)));
 	}
 	s.builder.AddFunction(spv::OpBranch, merge);
 	EmitLabel(s, merge);
@@ -197,7 +201,6 @@ uint32_t Boxes(EmitterState& s, uint32_t first, uint32_t second, uint32_t half,
 		    EmitGlsl<GLSLstd450FMax, IR::Type::F32>(s, near[0], near[1]), near[2]);
 		const auto exit = EmitGlsl<GLSLstd450FMin, IR::Type::F32>(s,
 		    EmitGlsl<GLSLstd450FMin, IR::Type::F32>(s, far[0], far[1]), far[2]);
-		// Valid hits have nonnegative exit distance. Saturate ULP growth at +infinity.
 		const auto bits = Unary(s, spv::OpBitcast, u, Select(s, f,
 		    Binary(s, spv::OpFOrdEqual, b, exit, zero), zero, exit));
 		const auto grown_bits = EmitGlsl<GLSLstd450UMin, IR::Type::U32>(s,
@@ -211,9 +214,9 @@ uint32_t Boxes(EmitterState& s, uint32_t first, uint32_t second, uint32_t half,
 		depths[child] = Unary(s, spv::OpBitcast, u, Select(s, f, hit,
 		    Select(s, f, Binary(s, spv::OpFOrdGreaterThan, b, entry, zero), entry, zero),
 		    ConstantF32(s, 0x7f800000)));
-		indices[child] = Select(s, u, hit, NodeWord(s, first, ConstantU32(s, child)), ConstantU32(s, ~0u));
+		indices[child] =
+		    Select(s, u, hit, BvhNodeWord(s, first, ConstantU32(s, child)), ConstantU32(s, ~0u));
 	}
-	// A select network keeps the original child order when sorting is disabled.
 	constexpr std::array<std::pair<uint32_t, uint32_t>, 5> network {{{0,1}, {2,3}, {0,2}, {1,3}, {1,2}}};
 	for (size_t step = 0; step < network.size(); ++step) {
 		const auto [a, c] = network[step];
@@ -233,23 +236,37 @@ uint32_t Boxes(EmitterState& s, uint32_t first, uint32_t second, uint32_t half,
 	return Vector(s, TypeU32Vector(s, 4), indices);
 }
 
-} // namespace
+}
 
-void DefineBvhIntersect(EmitterState& s) {
-	if (!s.program.info.bvh) return;
+namespace {
+
+constexpr uint32_t ServedFlags    = IR::BvhIntersectNative | IR::BvhIntersectOracle | IR::BvhIntersectEmpty;
+constexpr uint32_t IntersectFlags = ServedFlags | IR::BvhIntersectOracleLane;
+
+bool KeepsGuestLanes(const IR::Inst& init, const std::array<bool, 4>* alpha_sites) {
+	const auto& allow = init.Arg(14);
+	if (!allow.IsImmediate() || !allow.U1()) return true;
+	const auto variant = IR::RayQueryVariant(init.Flags<uint32_t>());
+	const auto site    = IR::RayQuerySite(init.Flags<uint32_t>()) % IR::MaxRayQuerySites;
+	return (variant & (IR::RayQueryInitGeometryOpacity | IR::RayQueryInitNoLeaf)) != 0 &&
+	       (variant & IR::RayQueryInitOpaqueOnly) == 0 && (alpha_sites == nullptr || !(*alpha_sites)[site]);
+}
+
+bool GuestLanes(const IR::Program& program, const std::array<bool, 4>* alpha_sites) {
+	return std::ranges::any_of(program.blocks, [&](const IR::Block* block) {
+		return std::ranges::any_of(*block, [&](const IR::Inst& inst) {
+			return inst.GetOpcode() == IR::ValueOpcode::RayQueryInit && KeepsGuestLanes(inst, alpha_sites);
+		});
+	});
+}
+
+uint32_t DefineBvhFunction(EmitterState& s, bool boxes) {
 	const auto u = TypeU32(s), f = TypeF32(s), b = TypeBool(s), wide = TypeU64(s);
 	const auto vec4 = TypeU32Vector(s, 4), vec3 = TypeF32Vector(s, 3);
 	const auto signature = s.builder.Type(spv::OpTypeFunction, vec4, vec4, wide, f, vec3, vec3, vec3);
-	// The last page this invocation looked up (guest page, host address of its first byte), kept across calls: a node in
-	// the same 16 KiB page has the same page-table entry, so its pointer is the base plus its offset in the page. Only
-	// found pages are kept (a missing page is looked up again: it marks its fault each time, as without the memo).
-	const auto private_wide = TypePointer(s, spv::StorageClassPrivate, wide);
-	const auto memo_page    = s.builder.DefineGlobalVariable(private_wide, spv::StorageClassPrivate, ConstantU64(s, ~uint64_t {0}));
-	const auto memo_base    = s.builder.DefineGlobalVariable(private_wide, spv::StorageClassPrivate, ConstantU64(s, 0));
-	s.bvh_intersect_function = s.builder.AllocateId();
-	s.builder.AddName(s.bvh_intersect_function, "bvh_intersect");
-	s.builder.AddFunction(spv::OpFunction, vec4, s.bvh_intersect_function,
-	                      spv::FunctionControlMaskNone, signature);
+	const auto function  = s.builder.AllocateId();
+	s.builder.AddName(function, boxes ? "bvh_intersect" : "bvh_triangle");
+	s.builder.AddFunction(spv::OpFunction, vec4, function, spv::FunctionControlMaskNone, signature);
 	std::array<uint32_t, 6> args;
 	const std::array types {vec4, wide, f, vec3, vec3, vec3};
 	for (uint32_t i = 0; i < args.size(); ++i) {
@@ -275,10 +292,10 @@ void DefineBvhIntersect(EmitterState& s) {
 	const auto kind = and_bits(Unary(s, spv::OpUConvert, u, node), 7);
 	const auto triangle = Binary(s, spv::OpULessThan, b, kind, ConstantU32(s, 4));
 	const auto full = Binary(s, spv::OpIEqual, b, kind, ConstantU32(s, 5));
-	const auto half = Binary(s, spv::OpIEqual, b, kind, ConstantU32(s, 4));
+	const auto half = boxes ? Binary(s, spv::OpIEqual, b, kind, ConstantU32(s, 4)) : 0u;
 	const auto bary = Binary(s, spv::OpINotEqual, b, and_bits(words[3], 0x01000000), ConstantU32(s, 0));
-	const auto sort = Binary(s, spv::OpINotEqual, b, and_bits(words[1], 0x80000000), ConstantU32(s, 0));
-	const auto grow = and_bits(shr(words[1], 23), 0xff);
+	const auto sort = boxes ? Binary(s, spv::OpINotEqual, b, and_bits(words[1], 0x80000000), ConstantU32(s, 0)) : 0u;
+	const auto grow = boxes ? and_bits(shr(words[1], 23), 0xff) : 0u;
 	const auto base  = Binary(s, spv::OpShiftLeftLogical, wide,
 	                          PackU64(s, words[0], and_bits(words[1], 0xff)), ConstantU32(s, 8));
 	const auto index = Binary(s, spv::OpShiftRightLogical, wide, node, ConstantU32(s, 3));
@@ -311,51 +328,39 @@ void DefineBvhIntersect(EmitterState& s) {
 	for (uint32_t i = 0; i < 4; ++i)
 		invalid_words[i] = Select(s, u, triangle, triangle_invalid[i], box_invalid[i]);
 	const auto invalid = Vector(s, vec4, invalid_words);
+	if (!boxes) {
+		require(triangle);
+		const auto result = EmitValueOrDefaultIfCondition(s, valid, vec4, invalid, [&] {
+			const auto first = GetBdaPointer(s, address);
+			return EmitValueOrDefaultIfCondition(s, Binary(s, spv::OpINotEqual, b, first, ConstantU64(s, 0)), vec4,
+			                                     invalid, [&] { return Triangle(s, BvhNode(s, first), kind, bary, origin, direction); });
+		});
+		s.builder.AddFunction(spv::OpReturnValue, result);
+		s.builder.AddFunction(spv::OpFunctionEnd);
+		return function;
+	}
 	const auto result = EmitValueOrDefaultIfCondition(s, valid, vec4, invalid, [&] {
-		const auto page_offset = Binary(s, spv::OpBitwiseAnd, wide, address, ConstantU64(s, BdaPageBytes - 1u));
-		const auto page        = Binary(s, spv::OpShiftRightLogical, wide, address, ConstantU32(s, 14));
-		// Live A/B per call of 91451da6 (8.11): -8.9% in cutscene part 1, -1.1% / -4.1% in part 2.
-		const auto hit         = Binary(s, spv::OpIEqual, b, page, Unary(s, spv::OpLoad, wide, memo_page));
-		const auto first = EmitValueOrDefaultIfCondition(
-		    s, Unary(s, spv::OpLogicalNot, b, hit), wide,
-		    Binary(s, spv::OpIAdd, wide, Unary(s, spv::OpLoad, wide, memo_base), page_offset), [&] {
-			    const auto found = GetBdaPointer(s, address);
-			    EmitIfCondition(s, Binary(s, spv::OpINotEqual, b, found, ConstantU64(s, 0)), [&] {
-				    s.builder.AddFunction(spv::OpStore, memo_page, page);
-				    s.builder.AddFunction(spv::OpStore, memo_base, Binary(s, spv::OpISub, wide, found, page_offset));
-			    });
-			    return found;
-		    });
-		// The node's second 64 bytes: `address` is 64-aligned (base << 8 plus index << 6), so unless it is the last 64
-		// bytes of its 16 KiB page, address + 64 lies in the same page and the page table gives first + 64 (one entry; the
-		// remap of high addresses and the page bound are per page). An unmapped first page keeps the lookup. The
-		// cutscene's BVH shader 91451da6 spent ~10% of its samples in this second lookup (Nsight, 8.11);
-		// live A/B per call: -8.1% (part 2), -10.7% (part 1).
-		const auto same_page = Binary(
-		    s, spv::OpLogicalAnd, b,
-		    Binary(s, spv::OpULessThan, b, Binary(s, spv::OpBitwiseAnd, wide, address, ConstantU64(s, BdaPageBytes - 1u)),
-		           ConstantU64(s, BdaPageBytes - 64u)),
-		    Binary(s, spv::OpINotEqual, b, first, ConstantU64(s, 0)));
+		const auto first = GetBdaPointer(s, address);
 		const auto second  = EmitValueOrDefaultIfCondition(s, full, wide, ConstantU64(s, 0), [&] {
-			return EmitValueOrDefaultIfCondition(
-			    s, Unary(s, spv::OpLogicalNot, b, same_page), wide, Binary(s, spv::OpIAdd, wide, first, ConstantU64(s, 64)),
-			    [&] { return GetBdaPointer(s, Binary(s, spv::OpIAdd, wide, address, ConstantU64(s, 64))); });
+			return GetBdaPointer(s, Binary(s, spv::OpIAdd, wide, address, ConstantU64(s, 64)));
 		});
 		const auto present = Binary(
 		    s, spv::OpLogicalAnd, b, Binary(s, spv::OpINotEqual, b, first, ConstantU64(s, 0)),
 		    Binary(s, spv::OpLogicalOr, b, Unary(s, spv::OpLogicalNot, b, full),
 		           Binary(s, spv::OpINotEqual, b, second, ConstantU64(s, 0))));
 		return EmitValueOrDefaultIfCondition(s, present, vec4, invalid, [&] {
+			const auto block = BvhNode(s, first);
 			const auto tri_label = s.builder.AllocateId(), box_label = s.builder.AllocateId();
 			const auto merge = s.builder.AllocateId();
 			s.builder.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
 			s.builder.AddFunction(spv::OpBranchConditional, triangle, tri_label, box_label);
 			EmitLabel(s, tri_label);
-			const auto tri_value = Triangle(s, first, kind, bary, origin, direction);
+			const auto tri_value = Triangle(s, block, kind, bary, origin, direction);
 			const auto tri_exit = s.current_label;
 			s.builder.AddFunction(spv::OpBranch, merge);
 			EmitLabel(s, box_label);
-			const auto box_value = Boxes(s, first, second, half, grow, sort, extent, origin, inverse);
+			const auto box_value =
+			    Boxes(s, block, BvhNode(s, second), half, grow, sort, extent, origin, inverse);
 			const auto box_exit = s.current_label;
 			s.builder.AddFunction(spv::OpBranch, merge);
 			EmitLabel(s, merge);
@@ -366,14 +371,38 @@ void DefineBvhIntersect(EmitterState& s) {
 	});
 	s.builder.AddFunction(spv::OpReturnValue, result);
 	s.builder.AddFunction(spv::OpFunctionEnd);
+	return function;
+}
+
+}
+
+void DefineBvhIntersect(EmitterState& s) {
+	if (!s.program.info.bvh) return;
+	bool guest = false, served = false;
+	for (const auto* block: s.program.blocks) {
+		for (const auto& inst: *block) {
+			if (inst.GetOpcode() != IR::ValueOpcode::BvhIntersect) continue;
+			((inst.Flags<uint32_t>() & ServedFlags) != 0 ? served : guest) = true;
+		}
+	}
+	if (guest || !served || GuestLanes(s.program, nullptr)) s.bvh_intersect_function = DefineBvhFunction(s, true);
+	if (served) s.bvh_triangle_function = DefineBvhFunction(s, false);
 }
 
 uint32_t EmitBvhIntersect(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto& s = ctx.state;
 	const auto* ray = ctx.ImageAddress(inst.Arg(1));
-	const auto node_words = inst.Flags<uint32_t>();
+	const auto node_words = inst.Flags<uint32_t>() & ~IntersectFlags;
+	if ((inst.Flags<uint32_t>() & IR::BvhIntersectOracle) != 0 && s.oracle.lanes[0].state != 0) return EmitBvhOracle(ctx, inst);
+	auto triangle = (inst.Flags<uint32_t>() & ServedFlags) != 0;
+	if (triangle && (inst.Flags<uint32_t>() & (IR::BvhIntersectOracle | IR::BvhIntersectEmpty)) == 0 &&
+	    s.bvh_intersect_function != 0) {
+		if (s.bvh_guest_lanes < 0) s.bvh_guest_lanes = GuestLanes(s.program, &s.ray_query_alpha_sites) ? 1 : 0;
+		triangle = s.bvh_guest_lanes == 0;
+	}
+	const auto function = triangle ? s.bvh_triangle_function : s.bvh_intersect_function;
 	if (ray == nullptr || (node_words != 1u && node_words != 2u) ||
-	    ray->NumArgs() < node_words + 10u || s.bvh_intersect_function == 0)
+	    ray->NumArgs() < node_words + 10u || function == 0)
 		ctx.Fail(inst, "BVH intersection requires its node pointer, ray components and shared function");
 	const auto vector = [&](uint32_t first) {
 		Vec3 values;
@@ -391,9 +420,9 @@ uint32_t EmitBvhIntersect(ValueEmitContext& ctx, const IR::Inst& inst) {
 	    ConstantU32CompositeZero(s, 4), [&] {
 		const auto result = s.builder.AllocateId();
 		s.builder.AddFunction(spv::OpFunctionCall, TypeU32Vector(s, 4), result,
-		    s.bvh_intersect_function, descriptor, node, extent, origin, direction, inverse);
+		    function, descriptor, node, extent, origin, direction, inverse);
 		return result;
 	});
 }
 
-} // namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter
+}

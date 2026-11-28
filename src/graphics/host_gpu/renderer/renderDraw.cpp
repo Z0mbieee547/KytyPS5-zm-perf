@@ -41,6 +41,7 @@
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/perfCounters.h"
 #include "graphics/host_gpu/renderer/recordPackets.h"
+#include "graphics/host_gpu/renderer/rayTracing.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/renderDrawPlan.h"
@@ -1500,7 +1501,7 @@ static std::array<Prospero::ColorComponentMapping, RENDER_COLOR_ATTACHMENTS_MAX>
 	return target_export_mapping;
 }
 
-static void RefreshShaders(CommandBuffer& buffer, const DrawCallInfo& draw,
+static bool RefreshShaders(CommandBuffer& buffer, const DrawCallInfo& draw,
                            uint32_t color_output_mask, DrawRenderState& state) {
 	KYTY_PROFILER_BLOCK("Draw::RefreshShaders");
 	// KYTY_TRACE_CLEAN_DRAWS: the draw's program lookup time (step K1).
@@ -1529,6 +1530,13 @@ static void RefreshShaders(CommandBuffer& buffer, const DrawCallInfo& draw,
 		CleanDraws::t_front_parts.programs_ns += static_cast<uint64_t>(
 		    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - c0_start).count());
 	}
+	if (state.ps_active && !state.programs.pixel) return false;
+	const uint32_t expected_vertex_stages =
+	    buffer.GetUserConfig().GetPrimType() == Prospero::PrimitiveType::kPatch ? 3u : 1u;
+	for (uint32_t i = 0; i < expected_vertex_stages; i++) {
+		if (!state.programs.vertex[i]) return false;
+	}
+	return true;
 }
 
 // Missing graphics pipelines are created in the background (28.10; tested in Snake's house with a cold pipeline cache:
@@ -1948,7 +1956,13 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	                  (color_output_mask != 0 ||
 	                   PixelShaderHasDepthOrCoverageSideEffects(shader_regs));
 	std::optional<DispatchSubTimer> census_programs(std::in_place, DispatchSub::DrawPrograms); // KYTY_TRACE_DRAW_CENSUS
-	if (!std::exchange(m_state_resolved, false)) RefreshShaders(buffer, draw, color_output_mask, state);
+	if (!std::exchange(m_state_resolved, false)) {
+		if (!RefreshShaders(buffer, draw, color_output_mask, state)) {
+			state.drop_reason = "async shader variant";
+			m_async_skipped_draws++;
+			return false;
+		}
+	}
 	census_programs.reset();
 	uint32_t mrt_mask     = 0;
 	uint32_t objprim_mask = 0;
@@ -2463,6 +2477,10 @@ RenderExecutor::PlanImageFlags& RenderExecutor::SlotFlags(DrawSlot& slot) {
 }
 
 RenderExecutor::~RenderExecutor() {
+	auto& device = m_context.GetGraphics().device;
+	if (m_indirect_td_pipeline != nullptr) device.destroyPipeline(m_indirect_td_pipeline, nullptr);
+	if (m_indirect_td_pipe_layout != nullptr) device.destroyPipelineLayout(m_indirect_td_pipe_layout, nullptr);
+	if (m_indirect_td_desc_layout != nullptr) device.destroyDescriptorSetLayout(m_indirect_td_desc_layout, nullptr);
 	delete m_draw_slot;
 }
 
@@ -2825,6 +2843,51 @@ void RenderExecutor::ChunkCheckSecond(std::span<PreparedBindings* const> stages,
 // changed while the bindings were taken (DrawRepeat::g_buffer_registry_epoch, every registration and unregistration), the
 // buffer part is taken again: the next pass creates nothing (every range is registered now), its bindings name the
 // registered buffers. PrepareBindings is not repeated (a table's image listing is taken once, ListTableImagesByEvents).
+static void PrepareDrawRayTracing(RenderContext& context, CommandBuffer& buffer, const PreparedBindings& bindings) {
+	auto* native_rt = context.GetRayTracing();
+	if (native_rt == nullptr || !native_rt->Enabled() || bindings.runtime == nullptr || bindings.runtime->program == nullptr) {
+		return;
+	}
+	const auto& program = *bindings.runtime->program;
+	const auto& info    = program.info;
+	RayTracing::TlasSource source;
+	if (!info.bvh || !RayTracing::FindTlasSource(info, source) || source.user_sgpr + 1 >= HW::UserSgprInfo::SGPRS_MAX) {
+		return;
+	}
+	const auto& user    = buffer.GetShaders().GetPs().ps_user_sgpr.value;
+	const auto  pointer = RayTracing::UserPointer(
+	    source, uint64_t {user[source.user_sgpr]} | (uint64_t {user[source.user_sgpr + 1]} << 32u),
+	    [&](uint64_t address, uint64_t size) { return context.IsMapped(address, size); });
+	const auto frame = static_cast<uint64_t>(context.GetGpu().GetFrameNum());
+	RayTracing::Preparation preparation {.tick          = context.GetCommandScheduler().CurrentTick(),
+	                                     .frame         = frame,
+	                                     .user_pointer  = pointer,
+	                                     .generation    = native_rt->Generation(),
+	                                     .header_offset = source.header_offset,
+	                                     .root          = source.root,
+	                                     .layout        = source.layout};
+	bool known = true;
+	if ((source.layout[3] & RayTracing::PsrHeaderLayout) != 0 || source.header != 0 ||
+	    RayTracing::HeaderInUserData(source)) {
+		preparation.header = RayTracing::HeaderInUserData(source) ? RayTracing::UserDataHeader(pointer) : source.header;
+	} else if (const auto& words = bindings.runtime->resources->flattened_srt;
+	           bindings.flattened_srt.buffer && (uint64_t {source.header_slots[0]} + 1) * 4 <= bindings.flattened_srt.range &&
+	           (uint64_t {source.header_slots[1]} + 1) * 4 <= bindings.flattened_srt.range) {
+		known = source.header_slots[0] < words.size() && source.header_slots[1] < words.size();
+		if (known) {
+			preparation.header = uint64_t {words[source.header_slots[0]]} | uint64_t {words[source.header_slots[1]]} << 32u;
+		}
+	}
+	if (known && native_rt->Prepared(preparation)) {
+		return;
+	}
+	buffer.EndRendering();
+	native_rt->Prepare(buffer.Handle(), pointer, source, bindings.flattened_srt, frame, program.shader_hash);
+	if (known) {
+		native_rt->KeepPrepared(preparation);
+	}
+}
+
 void RenderExecutor::PrepareDrawBindings(DrawPlan& plan, CommandBuffer& buffer, std::span<RenderColorInfo> colors,
                                          std::chrono::steady_clock::time_point* buffers_mark) {
 	const ChunkLead::FloorTimer floor_draw_bind(ChunkLead::FpDrawBind); // KYTY_TRACE_PEEK_CENSUS (way B W0 A8)
@@ -3008,7 +3071,13 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	}
 	if (async_pipeline != nullptr) {
 		// (taken from the plan)
-	} else if (DrawWritesMemory(state)) {
+	} else if (DrawWritesMemory(state) && ([&] {
+		           static const bool async_visual = [] {
+			           const char* v = std::getenv("KYTY_ASYNC_WRITING_VISUAL_DRAWS");
+			           return v == nullptr || v[0] != '0';
+		           }();
+		           return !async_visual || (state.color_count == 0u && !static_cast<bool>(state.depth_info.image_id));
+	           })()) {
 		NoteAsyncDraw(false);
 	} else {
 		bool failed    = false; // (a worker could not create it: today's creation on this thread)
@@ -3138,6 +3207,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			}
 			if (long_us != 0) marks[2] = std::chrono::steady_clock::now();
 			PrepareDrawBindings(plan, buffer, std::span {state.color_info, state.color_count}, long_us != 0 ? &marks[3] : nullptr);
+			if (state.ps_active && bindings.pixel) PrepareDrawRayTracing(m_context, buffer, *bindings.pixel);
 		}
 		if (long_us != 0) marks[4] = std::chrono::steady_clock::now();
 		if (long_us != 0) {
@@ -3954,7 +4024,7 @@ enum ResolvedPhase : uint8_t { PhaseFree = 0, PhasePending = 1, PhaseRunning = 2
 // More resolutions than operations can wait between the resolve and execution threads (GuestGpu::ResolvedQueueSize), so
 // the resolve thread only ever waits for room in that queue.
 struct RenderExecutor::ResolvedDrawRing {
-	static constexpr size_t Size = 320;
+	static constexpr size_t Size = 2304;
 
 	std::array<ResolvedDraw, Size> draws;
 	size_t                         next = 0;
@@ -4053,6 +4123,7 @@ bool RenderExecutor::TakeResolvedDispatch(ShaderComputeInputInfo& input_info, Sh
 	}
 	input_info             = resolved->compute;
 	program                = resolved->compute_program;
+	m_slot_taken           = true;
 	t_compute_program_path = 3u; // KYTY_TRACE_DISPATCH_CENSUS
 	return true;
 }
@@ -4077,17 +4148,22 @@ bool RenderExecutor::ResolveTaskInto(ResolvedDraw& slot, const ResolveTask& task
 		slot.fault = task.fault;
 	}
 	slot.empty = !ok;
-	if (ok && !task.dispatch && task.build_plan) {
-		// N5.3: the helper builds the draw's plan while the slot is still its own (before it is marked ready).
-		PeekAhead(&slot, *task.context, *task.user_config, *task.shaders, task.indexed, task.draw_count, 1u, task.index_type,
-		          task.slice_offset, task.draw_indirect, std::min(task.lead, 127u), task.index_address,
-		          task.gpu_indirect ? &task.indirect_args : nullptr);
-		// N7.1: the outcome counters for the report (the helper's scratch slot 3 + index names its row)
-		if (slot.ahead.planned) t_helper_plans_made++;
-		if (task.gpu_indirect) t_helper_packets++;
-		const uint32_t row = ShaderRecompiler::IR::t_ahead_scratch_slot - 3u;
-		if ((t_ahead_helper.planned & 255u) == 0 && row < 2u) {
-			g_helper_plan_snap[row].Publish(t_ahead_helper, t_helper_plans_made, t_helper_packets);
+	if (ok && task.build_plan) {
+		if (task.dispatch) {
+			// v14: offload read-only compute PlanBuffer lookups onto Resolve Helpers while slot is still private.
+			PeekComputeAhead(&slot, std::min(task.lead, 127u));
+		} else {
+			// N5.3: the helper builds the draw's plan while the slot is still its own (before it is marked ready).
+			PeekAhead(&slot, *task.context, *task.user_config, *task.shaders, task.indexed, task.draw_count, 1u, task.index_type,
+			          task.slice_offset, task.draw_indirect, std::min(task.lead, 127u), task.index_address,
+			          task.gpu_indirect ? &task.indirect_args : nullptr);
+			// N7.1: the outcome counters for the report (the helper's scratch slot 3 + index names its row)
+			if (slot.ahead.planned) t_helper_plans_made++;
+			if (task.gpu_indirect) t_helper_packets++;
+			const uint32_t row = ShaderRecompiler::IR::t_ahead_scratch_slot - 3u;
+			if ((t_ahead_helper.planned & 255u) == 0 && row < kMaxResolveHelpers) {
+				g_helper_plan_snap[row].Publish(t_ahead_helper, t_helper_plans_made, t_helper_packets);
+			}
 		}
 	}
 	slot.phase.store(PhaseReady, std::memory_order_release);
@@ -4318,6 +4394,24 @@ bool RenderExecutor::TakeAheadImages(const void* program, PeekStageImagesResult&
 		return true;
 	}
 	return false;
+}
+
+void RenderExecutor::PeekComputeAhead(ResolvedDraw* slot, uint32_t distance) {
+	if (slot == nullptr || slot->stages == nullptr) return;
+	auto& pc = m_context.GetPipelineCache();
+	++t_translator;
+	if (!pc.PeekAdoptAhead(*slot->stages, distance)) {
+		--t_translator;
+		return;
+	}
+	slot->ahead.planned = true;
+	for (uint32_t i = 0; i < PipelineCache::StageCount(*slot->stages); i++) {
+		const auto* program   = PipelineCache::AheadProgram(*slot->stages, i);
+		const auto* resources = PipelineCache::StageResources(*slot->stages, i);
+		if (program == nullptr || resources == nullptr) continue;
+		PeekStageBuffers(*program, *resources, PipelineCache::StageRecord(*slot->stages, i), distance, slot->ahead.buffers);
+	}
+	--t_translator;
 }
 
 void RenderExecutor::PeekAhead(ResolvedDraw* slot, const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shader& shaders,

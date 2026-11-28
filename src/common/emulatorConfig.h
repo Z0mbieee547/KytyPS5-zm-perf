@@ -114,6 +114,12 @@ struct ConfigOptions {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	bool red_zone_protection_enabled = false;
 #endif
+	bool                   native_rt                   = false;
+	bool                   rt_stats_enabled            = false;
+	uint32_t               rt_oracle                   = 0;
+	uint32_t               rt_check_period             = 0;
+	uint32_t               rt_check_ppm                = 1000;
+	uint32_t               rt_check_strikes            = 3;
 	Keymap keymap;
 	// Ordinary boots need a non-null argv[0]; --guest-exec supplies the caller's arguments.
 	std::vector<std::string> guest_arguments {""};
@@ -178,6 +184,12 @@ bool ReadbackTiledImagesEnabled();
 bool SyncRawImageBuffersEnabled();
 bool TessellationEnabled();
 bool OcclusionQueriesEnabled();
+bool NativeRayTracingEnabled();
+bool RayTracingStatsEnabled();
+uint32_t RayTracingOracle();
+uint32_t RayTracingCheckPeriod();
+uint32_t RayTracingCheckPpm();
+uint32_t RayTracingCheckStrikes();
 bool TrophyEnabled();
 uint32_t GetTrophyDurationSeconds();
 bool PlayGoHackEnabled();

@@ -73,17 +73,18 @@ public:
 	static constexpr uint32_t Unavailable = UINT32_MAX;
 
 	struct Slot {
-		uint32_t       root        = None;
-		uint32_t       flat_offset = 0;
+		uint32_t       root         = None;
+		uint32_t       fusable_read = None;
+		uint32_t       flat_offset  = 0;
 		// SrtWalker::RefreshFlatBuffer indexes the clean mask by flat offset, ReadConst by slot.
-		bool           flat_clean  = false;
-		bool           has_inst    = false;
-		ValueOpcode    opcode      = ValueOpcode::Void;
-		uint32_t       pc          = 0;
+		bool           flat_clean   = false;
+		bool           has_inst     = false;
+		ValueOpcode    opcode       = ValueOpcode::Void;
+		uint32_t       pc           = 0;
 		// KYTY_PERF_SRT_GPU_WORDS: the flat words of a slot the shader reads from GPU memory (ShaderInfo::SrtGpuWord;
 		// None: an ordinary slot).
-		uint32_t       gpu_hi      = None;
-		uint32_t       gpu_verify  = None;
+		uint32_t       gpu_hi       = None;
+		uint32_t       gpu_verify   = None;
 	};
 
 	struct MemoEntry {
@@ -102,6 +103,7 @@ public:
 	// descriptor_ranges[source] = {first, count} into descriptor_roots.
 	std::vector<std::array<uint32_t, 2>>     descriptor_ranges;
 	std::vector<uint32_t>                    descriptor_roots;
+	std::vector<uint32_t>                    descriptor_fusable_reads;
 	// Parallel to ResourcePlan::descriptor_sources: roots of an indirect descriptor's key_count,
 	// selector_first and selector_mask (None when the Value is empty or the source is direct).
 	std::vector<std::array<uint32_t, static_cast<size_t>(SrtIndirectValue::Count)>> indirect_values;
@@ -172,7 +174,7 @@ private:
 	// without conditions (SrtTape::None: none). When entries 0..k-1 are unevaluated reads of one group at
 	// consecutive offsets, reads their DWORDs with one memory read and memoizes them.
 	template <typename At>
-	void PrefetchRun(size_t count, At&& at);
+	size_t PrefetchRun(size_t count, At&& at);
 
 	const SrtTape&                       m_tape;
 	SrtRuntime                           m_runtime;

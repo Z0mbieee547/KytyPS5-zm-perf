@@ -1,6 +1,7 @@
 #include "graphics/shader/recompiler/ir/passes/ShaderInfoCollection.h"
 
 #include "common/assert.h"
+#include "graphics/shader/recompiler/ir/RayQuery.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
 #include <algorithm>
@@ -517,7 +518,36 @@ void Visit(Program& program, ShaderStageInputInfo input_info, InputUsage& inputs
 		case ValueOpcode::BitwiseXor32: info.has_bitwise_xor = true; break;
 		case ValueOpcode::StoreCompletion: info.subgroup_barrier = true; break;
 		case ValueOpcode::DataCacheInvalidate: info.coherent_buffers = true; break;
-		case ValueOpcode::BvhIntersect: info.bvh = true; break;
+		case ValueOpcode::BvhIntersect:
+			info.bvh = true;
+			if ((inst.Flags<uint32_t>() & BvhIntersectOracle) != 0) info.ray_query = true;
+			break;
+		case ValueOpcode::RayQueryInitialize: info.ray_query = info.ray_query_mirror = true; break;
+		case ValueOpcode::RayQueryInit: {
+			info.uses_dma = true;
+			auto& slots = info.ray_query_header_slots;
+			for (uint32_t word = 0; word < 2; word++) {
+				const auto* read = inst.Arg(8 + word).Resolve().TryInstruction();
+				const uint32_t slot = read != nullptr && read->GetOpcode() == ValueOpcode::GetUserData &&
+				                          read->NumArgs() == 2 && read->Arg(1).Resolve().IsImmediate()
+				                       ? read->Arg(1).Resolve().U32()
+				                       : ShaderInfo::NoRayQuerySlot;
+				slots[word] = slots[word] == 0xfffffffeu || slots[word] == slot ? slot : ShaderInfo::NoRayQuerySlot;
+			}
+			info.ray_query = true;
+			info.ray_query_sites |= 1u << RayQuerySite(inst.Flags<uint32_t>());
+			break;
+		}
+		case ValueOpcode::RayQueryNext:
+		case ValueOpcode::RayQueryMatch:
+		case ValueOpcode::RayQuerySelectedLeaf:
+		case ValueOpcode::RayQueryResult:
+		case ValueOpcode::RayQueryMark:
+		case ValueOpcode::RayQueryAlpha:
+		case ValueOpcode::RayQueryAlphaDistance:
+			info.ray_query = true;
+			info.ray_query_sites |= 1u << RayQuerySite(inst.Flags<uint32_t>());
+			break;
 		case ValueOpcode::Bvh8Intersect: info.bvh8 = true; break;
 		case ValueOpcode::BvhStack: info.bvh_stack = true; break;
 		case ValueOpcode::SharedAtomicIAdd32:

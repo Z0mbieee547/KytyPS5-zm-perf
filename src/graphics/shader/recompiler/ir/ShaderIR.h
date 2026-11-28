@@ -822,6 +822,7 @@ struct Bindings {
 	uint64_t descriptor_mask = 0;
 	uint32_t push_data_start_dword = PushData::NoStart;
 	uint32_t dispatch_thread_dword = PushData::NoStart;
+	uint32_t ray_query_dword       = PushData::NoStart;
 	uint32_t memory_offset_dword = 0;
 	// One dword per buffer binding with its descriptor's record
 	// stride, so the stride is shader data instead of part of the pipeline specialization.
@@ -862,6 +863,10 @@ struct Bindings {
 };
 
 struct ShaderInfo {
+	static constexpr uint32_t NoRayQuerySlot = 0xffffffffu;
+	static constexpr uint32_t UserDataRayQueryHeader = 0xffffffffu;
+	static constexpr uint32_t UserDataRayQueryVsharp = 0xfffffffeu;
+	static constexpr uint32_t RayQuerySrtVsharp = 0x80000000u;
 	static constexpr uint32_t MaxBufferRoots  = 64;
 	// Our ResourceTracking / emitter name (upstream renamed it MaxBufferRoots).
 	static constexpr uint32_t MaxBuffers      = MaxBufferRoots;
@@ -895,6 +900,17 @@ struct ShaderInfo {
 	bool                            bvh                           = false;
 	bool                            bvh8                          = false;
 	bool                            bvh_stack                     = false;
+	bool                            ray_query                     = false;
+	bool                            ray_query_mirror              = false;
+	uint32_t                        ray_query_sites               = 0;
+	uint32_t                        ray_query_user_sgpr           = 0;
+	uint32_t                        ray_query_header_offset       = 0;
+	uint32_t                        ray_query_header_vsharp       = NoRayQuerySlot;
+	uint32_t                        ray_query_root                = 0;
+	std::array<uint32_t, 4>         ray_query_layout {};
+	std::array<uint32_t, 2>         ray_query_header_slots {NoRayQuerySlot, NoRayQuerySlot};
+	std::array<uint32_t, 2>         ray_query_tlas {};
+	std::vector<uint32_t>           ray_query_reach;
 	bool                            helper_invocation             = false; // upstream 5429888d4: LiveMask
 	// DS_ADD_RTN_U32 / DS_SUB_RTN_U32 whose old value is used: emitted lane-ordered (EmitAtomic32).
 	bool                            ordered_lds_atomics           = false;

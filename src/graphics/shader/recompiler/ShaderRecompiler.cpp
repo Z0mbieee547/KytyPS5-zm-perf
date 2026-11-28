@@ -1,3 +1,5 @@
+#include <mutex>
+#include <unordered_set>
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include <set>
 #include "graphics/shader/recompiler/Tessellation.h"
@@ -13,7 +15,10 @@
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 #include "graphics/shader/recompiler/frontend/translate/Translate.h"
 #include "graphics/shader/recompiler/frontend/translate/Translator.h"
+#include "graphics/shader/recompiler/ir/RayQuery.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
+#include "graphics/shader/recompiler/ir/passes/RayQueryOracle.h"
+#include "graphics/shader/recompiler/ir/passes/RayQueryTraversal.h"
 #include "graphics/shader/recompiler/ir/passes/ConstantPropagation.h"
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
 #include "graphics/shader/recompiler/ir/passes/ReadLaneElimination.h"
@@ -898,10 +903,42 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 			     MakeIrDump(cfg_dump, ir).c_str());
 		}
 	}
-	IR::TrackResources(ir, decoded, native_cfg);
+	const auto* tracked = &decoded;
+	Decoder::Program traced_source;
+	std::vector<IR::NativeTraversals>  oracle_sources;
+	std::vector<IR::OracleImprovement> oracle_improvements;
+	if (options.stage == ShaderType::Compute ||
+	    (options.stage == ShaderType::Pixel && options.native_ray_tracing && options.rt_oracle != 0)) {
+		const auto traced = IR::TraceNativeTraversals(
+		    ir, {.wave_size = options.wave_size,
+		         .rewrite   = options.native_ray_tracing,
+		         .oracle    = options.native_ray_tracing ? options.rt_oracle : 0u,
+		         .decoded   = &decoded});
+		oracle_sources      = traced.oracle_sources;
+		oracle_improvements = traced.oracle_improvements;
+		if (traced.source_valid) {
+			ir.info.ray_query_user_sgpr     = traced.user_sgpr;
+			ir.info.ray_query_header_offset = traced.header_offset;
+			ir.info.ray_query_header_vsharp = traced.header_vsharp;
+			ir.info.ray_query_root          = traced.root;
+			ir.info.ray_query_layout        = traced.layout;
+			traced_source                   = decoded;
+			traced_source.ray_tracing_source = {.user_sgpr     = traced.user_sgpr,
+			                                    .header_offset = traced.header_offset,
+			                                    .header_vsharp = traced.header_vsharp,
+			                                    .root          = traced.root,
+			                                    .layout        = traced.layout,
+			                                    .valid         = true};
+			traced_source.ray_tracing_reach = traced.reach;
+			tracked                         = &traced_source;
+		}
+	}
+	IR::TrackResources(ir, *tracked, native_cfg);
 	IR::PlanSrtGpuWords(ir); // KYTY_PERF_SRT_GPU_WORDS
 	TranslateResult result;
 	result.program = std::move(ir);
+	result.oracle_sources = std::move(oracle_sources);
+	result.oracle_improvements = std::move(oracle_improvements);
 	if (options.dump_ir) {
 		result.decoded_dump = std::move(decoded_dump);
 		result.cfg_dump     = std::move(cfg_dump);
@@ -1031,7 +1068,7 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 	LOGF("%s phase begin: stage=%s hash=0x%016" PRIx64 " SPIR-V EmitProgram\n",
 	     GetDumpLabel(options), StageName(ir.stage), ir.shader_hash);
 	auto spirv = Spirv::EmitProgram(ir, options.input_info, push_data_start_dword, *options.profile,
-	                                options.emit_debug_info);
+	                                options.emit_debug_info, options.ray_stats);
 	LOGF("%s phase end: stage=%s hash=0x%016" PRIx64 " SPIR-V EmitProgram words=%" PRIu64
 	     " elapsed_ms=%" PRIu64 "\n",
 	     GetDumpLabel(options), StageName(ir.stage), ir.shader_hash,
@@ -1079,6 +1116,41 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 		result.ir_dump      = std::move(ir_dump);
 	}
 	return result;
+}
+
+namespace {
+std::mutex g_ray_tracing_programs_mutex;
+std::array<std::unordered_set<uint64_t>, static_cast<size_t>(RayTracingProgramKind::Count)> g_ray_tracing_programs;
+RayTracingPrograms g_ray_tracing_counts;
+} // namespace
+
+bool NoteRayTracingProgram(RayTracingProgramKind kind, uint64_t shader_hash) {
+	const std::lock_guard lock(g_ray_tracing_programs_mutex);
+	if (!g_ray_tracing_programs[static_cast<size_t>(kind)].insert(shader_hash).second) {
+		return false;
+	}
+	switch (kind) {
+		case RayTracingProgramKind::Native: g_ray_tracing_counts.native++; break;
+		case RayTracingProgramKind::Empty:
+			g_ray_tracing_counts.empty++;
+			g_ray_tracing_counts.last_empty = shader_hash;
+			break;
+		case RayTracingProgramKind::AlwaysGuest:
+			g_ray_tracing_counts.always_guest++;
+			g_ray_tracing_counts.last_always_guest = shader_hash;
+			break;
+		case RayTracingProgramKind::PixelGuest:
+			g_ray_tracing_counts.pixel_guest++;
+			g_ray_tracing_counts.last_pixel_guest = shader_hash;
+			break;
+		case RayTracingProgramKind::Count: break;
+	}
+	return true;
+}
+
+RayTracingPrograms GetRayTracingPrograms() {
+	const std::lock_guard lock(g_ray_tracing_programs_mutex);
+	return g_ray_tracing_counts;
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler

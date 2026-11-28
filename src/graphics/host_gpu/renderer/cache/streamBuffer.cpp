@@ -106,7 +106,17 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	// (~95 ms per clear instead of ~0.03 ms; 5-7 fps in the Snake fight after its cutscene, map §3w, 4.11.2026). Measured:
 	// that fight 6.6 -> 13.2 fps, the 2.002 gate 14.3 -> 15.0 fps, same image.
 	constexpr uint64_t BigBufferBytes = 256ull << 20u;
-	if (usage == MemoryUsage::DeviceLocal && cpu_address != 0 && size < BigBufferBytes) {
+	// v21-wddm-vram-pcore-fix: on Windows WDDM, BAR reads are disabled (12-28 MB/s), so allocating guest buffers in
+	// persistently-mapped DEVICE_LOCAL|HOST_VISIBLE BAR memory only wastes BAR aperture and risks bus-speed GPU write stalls.
+	static const bool allow_bar_alloc = [] {
+		const char* value = std::getenv("KYTY_BAR_READS");
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		return value != nullptr && value[0] == '1';
+#else
+		return value == nullptr || value[0] != '0';
+#endif
+	}();
+	if (allow_bar_alloc && usage == MemoryUsage::DeviceLocal && cpu_address != 0 && size < BigBufferBytes) {
 		// Device-local and host-visible (resizable BAR), persistently mapped; falls back to plain
 		// device-local memory when none is left.
 		auto bar           = allocation_info;
@@ -120,6 +130,18 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 			std::fprintf(stderr, "DIAG_BAR_READS allocation of 0x%llx bytes fell back to device-local (%d)\n",
 			             static_cast<unsigned long long>(size), static_cast<int>(result));
 		}
+	}
+	if (graphics.memory_priority_ext_enabled && usage == MemoryUsage::DeviceLocal) {
+		allocation_info.priority = 1.0f;
+	}
+	if (result != vk::Result::eSuccess && usage == MemoryUsage::DeviceLocal && bda_flag == 0 &&
+	    graphics.device_buffer_pool != nullptr) {
+		VmaAllocationCreateInfo pool_alloc {};
+		pool_alloc.flags    = allocation_info.flags;
+		pool_alloc.pool     = graphics.device_buffer_pool;
+		pool_alloc.priority = allocation_info.priority;
+		result = static_cast<vk::Result>(vmaCreateBuffer(graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info),
+		                                                 &pool_alloc, &native_buffer, &m_allocation, &allocation_result));
 	}
 	if (result != vk::Result::eSuccess) {
 		result = static_cast<vk::Result>(vmaCreateBuffer(graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info),
@@ -449,6 +471,7 @@ std::pair<uint8_t*, uint64_t> StreamBuffer::Map(uint64_t size, uint64_t alignmen
 	const bool wrap = aligned_offset > Size() - mapped_size;
 	if (wrap) {
 		aligned_offset = 0;
+		++m_wrap_epoch;
 	}
 
 	auto wait_cursor = wrap ? size_t {0} : m_wait_cursor;

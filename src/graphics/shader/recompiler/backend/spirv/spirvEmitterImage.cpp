@@ -1598,4 +1598,31 @@ bool ImageConversionEmittable(const IR::ImageResource& image, Prospero::BufferFo
 	        info.packed_bitfield && info.byte_size == sizeof(uint32_t));
 }
 
-} // namespace Libs::Graphics::ShaderRecompiler::Spirv
+namespace Emitter {
+
+bool IsImageTableSampleLod(const EmitterState& state, const IR::Inst& inst) {
+	(void)state;
+	(void)inst;
+	return false;
+}
+
+uint32_t EmitImageTableSampleLod(ValueEmitContext& ctx, const IR::Inst& sample, uint32_t key,
+                                 uint32_t u, uint32_t v, uint32_t lod) {
+	(void)sample; (void)key; (void)u; (void)v; (void)lod;
+	return ConstantU32CompositeZero(ctx.state, 4);
+}
+
+bool IsImageKeySampleLod(const EmitterState& state, const IR::Inst& inst) {
+	(void)state;
+	(void)inst;
+	return false;
+}
+
+uint32_t EmitImageSampleLodAtKey(ValueEmitContext& ctx, const IR::Inst& sample, uint32_t key,
+                                 uint32_t u, uint32_t v, uint32_t lod) {
+	(void)sample; (void)key; (void)u; (void)v; (void)lod;
+	return ConstantU32CompositeZero(ctx.state, 4);
+}
+
+} // namespace Emitter
+}

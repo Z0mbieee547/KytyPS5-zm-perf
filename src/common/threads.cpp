@@ -162,7 +162,23 @@ struct CondVarPrivate {
 static wait_poll_func_t g_cond_wait_poll_callback = nullptr;
 
 struct ThreadPrivate {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	static constexpr SIZE_T StackSizeBytes = 16u * 1024u * 1024u;
+
+	ThreadPrivate(thread_func_t f, void* a): func(f), arg(a) {
+		m_handle = CreateThread(nullptr, StackSizeBytes, &WinRun, this,
+		                        STACK_SIZE_PARAM_IS_A_RESERVATION, &m_win_tid);
+		EXIT_IF(m_handle == nullptr);
+	}
+
+	static DWORD WINAPI WinRun(LPVOID param) {
+		auto* t = static_cast<ThreadPrivate*>(param);
+		Run(t);
+		return 0;
+	}
+#else
 	ThreadPrivate(thread_func_t f, void* a): func(f), arg(a), m_thread(&Run, this) {}
+#endif
 
 	static void Run(ThreadPrivate* t) {
 		t->unique_id = Thread::GetThreadIdUnique();
@@ -176,7 +192,12 @@ struct ThreadPrivate {
 	std::atomic_bool auto_delete = false;
 	std::atomic_bool started     = false;
 	int              unique_id   = 0;
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	HANDLE           m_handle  = nullptr;
+	DWORD            m_win_tid = 0;
+#else
 	std::thread      m_thread;
+#endif
 };
 
 static thread_id_t      g_main_thread;
@@ -204,7 +225,15 @@ Thread::~Thread() {
 void Thread::Join() {
 	EXIT_IF(m_thread->finished || m_thread->auto_delete);
 
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	if (m_thread->m_handle != nullptr) {
+		WaitForSingleObject(m_thread->m_handle, INFINITE);
+		CloseHandle(m_thread->m_handle);
+		m_thread->m_handle = nullptr;
+	}
+#else
 	m_thread->m_thread.join();
+#endif
 
 	m_thread->finished = true;
 }
@@ -213,7 +242,14 @@ void Thread::Detach() {
 	EXIT_IF(m_thread->finished || m_thread->auto_delete);
 
 	m_thread->auto_delete = true;
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	if (m_thread->m_handle != nullptr) {
+		CloseHandle(m_thread->m_handle);
+		m_thread->m_handle = nullptr;
+	}
+#else
 	m_thread->m_thread.detach();
+#endif
 }
 
 void Thread::SleepMicro(uint32_t micros) {
@@ -241,9 +277,13 @@ bool Thread::IsMainThread() {
 }
 
 std::string Thread::GetId() const {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	return std::to_string(m_thread->m_win_tid);
+#else
 	std::stringstream ss;
 	ss << m_thread->m_thread.get_id();
 	return ss.str();
+#endif
 }
 
 int Thread::GetUniqueId() const {

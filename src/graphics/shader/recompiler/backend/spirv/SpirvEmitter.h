@@ -18,6 +18,7 @@ struct Profile {
 	uint32_t device_clock_period_ps = 0;
 	// Storage buffer elements past the descriptor range, to the byte, read zero and drop writes.
 	bool robust_buffer_access = false;
+	bool ray_query            = false;
 };
 
 inline constexpr Profile DefaultProfile {};
@@ -26,7 +27,8 @@ inline constexpr Profile DefaultProfile {};
 std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo input_info,
                                   uint32_t       push_data_start_dword = 0,
                                   const Profile& profile               = DefaultProfile,
-                                  bool           emit_debug_info       = false);
+                                  bool           emit_debug_info       = false,
+                                  bool           ray_stats             = false);
 
 // Optional image features of the device, set once by the device layer.
 struct HostImageFeatures {

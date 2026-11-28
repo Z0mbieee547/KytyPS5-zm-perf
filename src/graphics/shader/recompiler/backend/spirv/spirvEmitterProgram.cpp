@@ -141,6 +141,7 @@ void EmitReturn(ValueEmitContext& ctx) {
 		state.builder.AddFunction(spv::OpStore, state.object_primitive_id_variable,
 		                          EmitAddU32(state, object, primitive));
 	}
+	FlushOracleCounts(ctx.state);
 	ctx.state.builder.AddFunction(spv::OpReturn);
 }
 
@@ -1030,12 +1031,16 @@ void EmitProgram(EmitterState& state) {
 			    state.scratch_variable[half], spv::StorageClassFunction);
 		}
 	}
+	DeclareRayQueryVariables(state);
+	DeclareOracleVariables(state);
 	if (state.pixel_valid_mask_variable != 0) {
 		state.builder.AddFunction(spv::OpVariable,
 		                          TypePointer(state, spv::StorageClassFunction, TypeU32(state)),
 		                          state.pixel_valid_mask_variable, spv::StorageClassFunction);
 	}
 	DeclareBdaEntryShare(state); // KYTY_PERF_BDA_ENTRY_SHARE
+	InitializeRayQueryVariables(state);
+	InitializeOracleVariables(state);
 	state.loop_counter_variables.clear();
 	state.back_edge_counters.clear();
 	if (ShaderLoopLimitFor(state.program.shader_hash) != 0 && !state.program.dispatcher_fallback) {
