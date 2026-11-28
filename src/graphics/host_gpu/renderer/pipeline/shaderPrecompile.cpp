@@ -1951,6 +1951,8 @@ std::unordered_set<uint64_t> ShaderPrecompiler::LoadSuspects() {
 	return skipped;
 }
 
+static bool ShaderReuseOnDemand();
+
 void ShaderPrecompiler::LoadCompute(const std::unordered_set<uint64_t>& skipped, std::vector<Job>& jobs) {
 	const auto bytes     = ReadFileBytes(m_journal_path);
 	bool       header_ok = false;
@@ -1989,7 +1991,7 @@ void ShaderPrecompiler::LoadCompute(const std::unordered_set<uint64_t>& skipped,
 		} else if (m_warm != nullptr && m_warm->Contains(job.key, false)) {
 			// Its pipeline is in the saved driver cache already: a compile would only hit it. the shader reuse:
 			// it is still translated and compiled for the reuse store, without a pipeline.
-			if (ShaderReuseEnabled()) {
+			if (ShaderReuseEnabled() && !ShaderReuseOnDemand()) {
 				job.warm = true;
 			} else {
 				job.state = JobState::Dropped;
@@ -2103,7 +2105,7 @@ void ShaderPrecompiler::LoadGraphics(const std::unordered_set<uint64_t>& skipped
 		if (suspect) {
 			job.state = JobState::Dropped;
 			suspects++;
-		} else if (m_warm != nullptr && m_warm->Contains(key, true) && !ShaderReuseEnabled()) {
+		} else if (m_warm != nullptr && m_warm->Contains(key, true) && (!ShaderReuseEnabled() || ShaderReuseOnDemand())) {
 			// Its pipeline is in the saved driver cache already: its stages need no compile for it.
 			job.state = JobState::Dropped;
 			warm++;
@@ -2126,7 +2128,7 @@ void ShaderPrecompiler::LoadGraphics(const std::unordered_set<uint64_t>& skipped
 		auto& stage = m_stages.at(key);
 		if (stage.users != 0) continue;
 		orphans++;
-		if (!ShaderReuseEnabled() || skipped.contains(key)) continue;
+		if (!ShaderReuseEnabled() || ShaderReuseOnDemand() || skipped.contains(key)) continue;
 		stage.users = 1; // the job's (a miss while it is queued is pending)
 		Job job;
 		job.key        = key;
