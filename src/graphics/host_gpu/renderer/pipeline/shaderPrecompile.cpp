@@ -2919,6 +2919,14 @@ bool ShaderPrecompiler::AnyStageWanted(const PrecompileGraphicsRecord& record) {
 	return std::ranges::any_of(idle, [this](uint64_t key) { return ReuseWanted(key); });
 }
 
+static bool ShaderReuseOnDemand() {
+	static const bool enabled = [] {
+		const char* v = std::getenv("KYTY_SHADER_REUSE_ON_DEMAND");
+		return !(v != nullptr && v[0] == '0' && v[1] == '\0');
+	}();
+	return enabled;
+}
+
 void ShaderPrecompiler::StoreReuse(const PrecompileStageRecord& record, uint64_t key, uint64_t program,
                                    std::optional<ShaderRecompiler::IR::ResourcePlan> plan,
                                    std::vector<uint32_t> spirv, const ShaderRecompiler::IR::CompiledShaderInfo& info,
@@ -2930,6 +2938,15 @@ void ShaderPrecompiler::StoreReuse(const PrecompileStageRecord& record, uint64_t
 	if (m_reuse_taken.contains(key) || m_reuse.contains(key)) {
 		// The GPU thread needed it before this compile finished (and compiled it itself).
 		g_reuse.late.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+	if (ShaderReuseOnDemand() && m_disk != nullptr && ShaderReuseDiskMode() == 1 && m_disk->Contains(key)) {
+		m_disk_records.emplace(key, &record);
+		if (!m_reuse_programs_taken.contains(program) && m_disk->ContainsPlan(program)) {
+			m_disk_program_records.emplace(program, &record);
+		}
+		g_reuse.stored.fetch_add(1, std::memory_order_relaxed);
+		unused_plan = std::move(plan);
 		return;
 	}
 	if (plan.has_value() && (m_reuse_programs_taken.contains(program) || m_reuse_programs.contains(program))) {
@@ -3017,6 +3034,23 @@ bool ShaderPrecompiler::TakeReusedPlan(const PrecompileReuseIdentity&           
 		m_reuse_programs.erase(program);
 		g_reuse.held_bytes.store(m_reuse_bytes, std::memory_order_relaxed);
 	}
+	if (!found && m_disk != nullptr && ShaderReuseDiskMode() == 1) {
+		bool disk_match = false;
+		{
+			std::lock_guard lock(m_reuse_mutex);
+			if (const auto it = m_disk_program_records.find(program); it != m_disk_program_records.end()) {
+				disk_match = SameProgram(*it->second, identity);
+				m_disk_program_records.erase(it);
+			}
+		}
+		if (disk_match) {
+			ShaderRecompiler::IR::ResourcePlan loaded;
+			if (m_disk->LoadPlan(program, loaded)) {
+				plan.emplace(std::move(loaded));
+				found = true;
+			}
+		}
+	}
 	(found ? g_reuse.plan_hits : g_reuse.plan_misses).fetch_add(1, std::memory_order_relaxed);
 	return found;
 }
@@ -3057,6 +3091,31 @@ bool ShaderPrecompiler::TakeReusedCompile(uint64_t key, const PrecompileReuseIde
 		out.compile_ms   = taken->compile_ms;
 		g_reuse.found.fetch_add(1, std::memory_order_relaxed);
 		return true;
+	}
+	if (!taken.has_value() && m_disk != nullptr && ShaderReuseDiskMode() == 1) {
+		bool disk_match   = false;
+		bool disk_differs = false;
+		{
+			std::lock_guard lock(m_reuse_mutex);
+			if (const auto it = m_disk_records.find(key); it != m_disk_records.end()) {
+				const auto* rec = it->second;
+				if (SameProgram(*rec, identity) && rec->push_data_start == push_data_start &&
+				    rec->specialization == specialization) {
+					disk_match = true;
+				} else {
+					disk_differs = true;
+				}
+				m_disk_records.erase(it);
+			}
+		}
+		if (disk_match && m_disk->Load(key, out.spirv, out.info, out.translate_ms, out.compile_ms)) {
+			g_reuse.found.fetch_add(1, std::memory_order_relaxed);
+			return true;
+		}
+		if (disk_differs) {
+			g_reuse.misses[static_cast<uint32_t>(ReuseMiss::Differs)].fetch_add(1, std::memory_order_relaxed);
+			return false;
+		}
 	}
 	const auto reason = taken.has_value() ? ReuseMiss::Differs : ReuseMissReason(key, queued_dropped);
 	g_reuse.misses[static_cast<uint32_t>(reason)].fetch_add(1, std::memory_order_relaxed);
