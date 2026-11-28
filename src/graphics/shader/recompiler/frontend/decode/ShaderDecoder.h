@@ -893,6 +893,15 @@ struct Program {
 	std::span<const uint32_t> code;
 	std::vector<Instruction>  instructions;
 	bool                     has_swap_pc = false;
+	struct RayTracingSource {
+		uint32_t user_sgpr = 0;
+		uint32_t header_offset = 0;
+		uint32_t header_vsharp = 0xffffffffu;
+		uint32_t root = 0;
+		std::array<uint32_t, 4> layout {};
+		bool valid = false;
+	} ray_tracing_source;
+	std::vector<std::pair<uint32_t, uint32_t>> ray_tracing_reach;
 };
 
 // Code spans are trusted to contain complete instructions, valid branch targets, and 32-bit PCs.

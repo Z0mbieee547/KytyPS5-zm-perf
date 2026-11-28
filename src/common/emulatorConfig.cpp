@@ -37,6 +37,20 @@ void Load(const ConfigOptions& cfg) {
 	EXIT_IF(cfg.keyboard_player > static_cast<uint32_t>(MAX_PLAYERS));
 
 	*g_config = cfg;
+	// Allow environment overrides for native VK_KHR_ray_query RT (default on when GPU supports it; KYTY_NATIVE_RT=0 disables).
+	if (const char* v = std::getenv("KYTY_NATIVE_RT"); v != nullptr && v[0] != '\0') {
+		g_config->native_rt = (v[0] != '0');
+	} else {
+		g_config->native_rt = true;
+	}
+	if (const char* v = std::getenv("KYTY_RT_STATS"); v != nullptr && v[0] != '\0') {
+		g_config->rt_stats_enabled = (v[0] != '0');
+	}
+	if (const char* v = std::getenv("KYTY_RT_ORACLE"); v != nullptr && v[0] != '\0') {
+		g_config->rt_oracle = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+	} else {
+		g_config->rt_oracle = 1u; // OracleRemaining default (matches AnyKyty)
+	}
 	Common::DebugCounters::SetEnabled(cfg.perf_overlay_enabled);
 }
 
@@ -232,6 +246,30 @@ bool OcclusionQueriesEnabled() {
 	return g_config->occlusion_queries_enabled;
 }
 
+bool NativeRayTracingEnabled() {
+	return g_config->native_rt;
+}
+
+bool RayTracingStatsEnabled() {
+	return g_config->native_rt && g_config->rt_stats_enabled;
+}
+
+uint32_t RayTracingOracle() {
+	return g_config->native_rt ? g_config->rt_oracle : 0u;
+}
+
+uint32_t RayTracingCheckPeriod() {
+	return g_config->native_rt ? g_config->rt_check_period : 0u;
+}
+
+uint32_t RayTracingCheckPpm() {
+	return g_config->rt_check_ppm;
+}
+
+uint32_t RayTracingCheckStrikes() {
+	return std::max(g_config->rt_check_strikes, 1u);
+}
+
 bool TrophyEnabled() {
 	return g_config->trophy_enabled;
 }
@@ -297,10 +335,12 @@ void ConfigureGpuStageThread(GpuStageThread stage) {
 		return value == nullptr || std::string_view(value) != "0";
 	}();
 	if (stage == GpuStageThread::ResolveHelper) {
+		if (high_priority) Common::Thread::RaiseCurrentPriority();
 		Common::Thread::PinCurrent(cpus[static_cast<uint32_t>(GpuStageThread::Resolve)]);
 		return;
 	}
 	if (stage == GpuStageThread::ResolveHelper2) {
+		if (high_priority) Common::Thread::RaiseCurrentPriority();
 		// Project 15 N5.3: not pinned (the walk 10.11: with the plans 19.23 fps and 333 frames over 60 ms, against 18.97 and
 		// 527 on the first helper's SMT sibling): the scheduler gives it a core of its own.
 		return;

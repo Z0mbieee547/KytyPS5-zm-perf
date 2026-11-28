@@ -415,7 +415,7 @@ private:
 	bool                                   m_quitting  = false; // clean quit: the in-flight list is final
 	std::FILE*                             m_journal   = nullptr;
 	std::FILE*                             m_graphics_journal = nullptr;
-	std::vector<std::thread>               m_workers;
+	std::vector<void*>                     m_workers;
 	std::chrono::steady_clock::time_point  m_start {};
 	uint32_t                               m_thread_count = 0;
 	std::atomic<uint32_t>                  m_finished {0};

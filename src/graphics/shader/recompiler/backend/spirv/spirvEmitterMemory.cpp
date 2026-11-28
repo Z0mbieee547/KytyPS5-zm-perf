@@ -2902,10 +2902,13 @@ void DefineIndirectFormattedLoadFunctions(ValueEmitContext& ctx) {
 // part 2 frame 120.9 -> 110.1 and 115.9 -> 109.9 ms (two run pairs, warm caches). Inline in every program ran the
 // driver's compiler out of memory (CS fbdb4e82: 41 s, then "LLVM ERROR: out of memory"), hence the limit.
 static constexpr uint32_t RawInlineMaxLoads = 16;
+static constexpr uint32_t RawInlineMaxTotalInsts = 8000;
 static spv::FunctionControlMask IndirectRawControl(const EmitterState& state) {
 	uint32_t loads = 0;
+	uint32_t total_insts = 0;
 	for (const auto* block: state.program.blocks) {
 		for (const auto& inst: *block) {
+			++total_insts;
 			const auto op = inst.GetOpcode();
 			if (op != IR::ValueOpcode::LoadBufferU32 && op != IR::ValueOpcode::LoadBufferU32x2 &&
 			    op != IR::ValueOpcode::LoadBufferU32x3 && op != IR::ValueOpcode::LoadBufferU32x4)
@@ -2916,6 +2919,8 @@ static spv::FunctionControlMask IndirectRawControl(const EmitterState& state) {
 			if (mem.kind == IR::ResourceKind::IndirectBuffer && !mem.formatted) ++loads;
 		}
 	}
+	static const bool di_large = []{ const char* v = std::getenv("KYTY_SPIRV_DONTINLINE_LARGE"); return v && v[0] && v[0] != '0'; }();
+	if (di_large && total_insts > RawInlineMaxTotalInsts) return spv::FunctionControlDontInlineMask;
 	return loads <= RawInlineMaxLoads ? spv::FunctionControlInlineMask : spv::FunctionControlDontInlineMask;
 }
 
@@ -3818,10 +3823,26 @@ uint32_t EmitGetBufferResourceIndex(ValueEmitContext& ctx, const IR::Inst& inst)
 	                                 buffer.indirect_search_iterations, UINT32_MAX);
 }
 
+static void EmitLdsLaneSync(EmitterState& state, const IR::MemoryInfo& mem) {
+	static const bool enabled = [] {
+		const char* v = std::getenv("KYTY76_LDS_SYNC");
+		return v != nullptr && v[0] != '\0' && v[0] != '0';
+	}();
+	if (!enabled || state.program.stage != ShaderType::Compute || mem.kind != IR::ResourceKind::Lds ||
+	    state.lane_count != 2 || state.lds_storage_class != spv::StorageClassWorkgroup ||
+	    state.program.info.bvh_stack) {
+		return;
+	}
+	state.builder.AddFunction(
+	    spv::OpControlBarrier, ConstantU32(state, spv::ScopeSubgroup), ConstantU32(state, spv::ScopeWorkgroup),
+	    ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsWorkgroupMemoryMask));
+}
+
 void EmitLoadMemory(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto  op  = inst.GetOpcode();
 	const auto& mem = ctx.Memory(inst);
 	if (op == IR::ValueOpcode::LoadAddressU32 && mem.planning_only) return;
+	EmitLdsLaneSync(ctx.state, mem);
 	const auto buffer_components = IR::BufferComponentCount(op);
 	const auto shared_components = IR::SharedComponentCount(op);
 	const auto address_info      = IR::AddressOpcodeInfoOf(op);
@@ -3859,6 +3880,7 @@ void EmitLoadMemory(ValueEmitContext& ctx, const IR::Inst& inst) {
 void EmitStoreMemory(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto  op                = inst.GetOpcode();
 	const auto& mem               = ctx.Memory(inst);
+	EmitLdsLaneSync(ctx.state, mem);
 	const auto  buffer_components = IR::BufferComponentCount(op);
 	const auto  shared_components = IR::SharedComponentCount(op);
 	const auto  type              = inst.Arg(inst.NumArgs() - 2).GetType();
@@ -3969,6 +3991,208 @@ uint32_t EmitBpermuteU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	                           EmitSubgroupLocalInvocationId(state), ConstantU32(state, ~31u));
 	const auto target = Binary(state, spv::OpBitwiseOr, TypeU32(state), base, index);
 	return EmitDsMaskedLaneRead(state, source, target, ctx.Arg(inst, 2));
+}
+
+void EmitGuestRayCount(EmitterState& state, uint32_t count) {
+	(void)state;
+	(void)count;
+}
+
+void EmitRayMarkCount(EmitterState& state, uint32_t counter, uint32_t count) {
+	(void)state;
+	(void)counter;
+	(void)count;
+}
+
+uint32_t EmitGuestDwordLoad(ValueEmitContext& ctx, uint32_t address) {
+	return LoadBdaDword(ctx, Binary(ctx.state, spv::OpBitwiseAnd, TypeU64(ctx.state), address,
+	                                ConstantU64(ctx.state, ~uint64_t {3})));
+}
+
+GuestObject EmitGuestObject(ValueEmitContext& ctx, uint32_t address, uint32_t size) {
+	auto&      state  = ctx.state;
+	const auto wide   = TypeU64(state);
+	const auto inside = Binary(
+	    state, spv::OpULessThanEqual, TypeBool(state),
+	    Binary(state, spv::OpIAdd, wide,
+	           Binary(state, spv::OpBitwiseAnd, wide, address, ConstantU64(state, BufferCache::CACHING_PAGESIZE - 1)),
+	           ConstantU64(state, size)),
+	    ConstantU64(state, BufferCache::CACHING_PAGESIZE));
+	const auto host = EmitValueOrDefaultIfCondition(state, inside, wide, ConstantU64(state, 0),
+	                                                [&]() { return GetBdaPointer(state, address); });
+	return {address, host, inside};
+}
+
+uint32_t EmitGuestObjectDword(ValueEmitContext& ctx, const GuestObject& object, uint32_t offset) {
+	return EmitGuestObjectDwordAt(ctx, object, ConstantU32(ctx.state, offset & ~3u));
+}
+
+uint32_t EmitGuestObjectDwordAt(ValueEmitContext& ctx, const GuestObject& object, uint32_t offset_id) {
+	auto&      state = ctx.state;
+	const auto wide  = TypeU64(state);
+	const auto offset64 = Unary(state, spv::OpUConvert, wide, offset_id);
+	const auto fast  = EmitValueOrZeroIfCondition(
+	    state,
+	    AndCondition(state, object.inside,
+	                 Binary(state, spv::OpINotEqual, TypeBool(state), object.host, ConstantU64(state, 0))),
+	    [&]() {
+		    const auto pointer = state.builder.AllocateId();
+		    state.builder.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer,
+		                              Binary(state, spv::OpIAdd, wide, object.host, offset64));
+		    const auto value = state.builder.AllocateId();
+		    state.builder.AddFunction(spv::OpLoad, TypeU32(state), value, pointer, spv::MemoryAccessAlignedMask,
+		                              uint32_t {sizeof(uint32_t)});
+		    return value;
+	    });
+	const auto slow = EmitValueOrZeroIfCondition(state, Unary(state, spv::OpLogicalNot, TypeBool(state), object.inside), [&]() {
+		return EmitGuestDwordLoad(ctx, Binary(state, spv::OpIAdd, wide, object.address, offset64));
+	});
+	return Select(state, TypeU32(state), object.inside, fast, slow);
+}
+
+void EmitScalarBufferObject(ValueEmitContext& ctx, const std::array<uint32_t, 4>& vsharp, uint32_t offset,
+                            uint32_t size, ScalarBufferObject& object) {
+	auto&      state  = ctx.state;
+	const auto wide   = TypeU64(state);
+	const auto stride = EmitBitFieldUExtract(state, vsharp[1], ConstantU32(state, 16), ConstantU32(state, 14));
+	object.size = Binary(state, spv::OpIMul, wide,
+	                     Unary(state, spv::OpUConvert, wide, EmitUMax32(state, stride, ConstantU32(state, 1))),
+	                     Unary(state, spv::OpUConvert, wide, vsharp[2]));
+	object.offset = Unary(state, spv::OpUConvert, wide,
+	                      Binary(state, spv::OpBitwiseAnd, TypeU32(state), offset, ConstantU32(state, ~3u)));
+	const auto base = PackU64(
+	    state, Binary(state, spv::OpBitwiseAnd, TypeU32(state), vsharp[0], ConstantU32(state, ~3u)),
+	    Binary(state, spv::OpBitwiseAnd, TypeU32(state), vsharp[1], ConstantU32(state, 0xffffu)));
+	object.object = EmitGuestObject(ctx, Binary(state, spv::OpIAdd, wide, base, object.offset), size);
+}
+
+uint32_t EmitScalarBufferObjectDword(ValueEmitContext& ctx, const ScalarBufferObject& object, uint32_t offset) {
+	auto&      state = ctx.state;
+	const auto wide  = TypeU64(state);
+	const auto end   = Binary(state, spv::OpIAdd, wide, object.offset, ConstantU64(state, offset + sizeof(uint32_t)));
+	return EmitValueOrZeroIfCondition(state, Binary(state, spv::OpULessThanEqual, TypeBool(state), end, object.size),
+	                                  [&]() { return EmitGuestObjectDword(ctx, object.object, offset); });
+}
+
+uint32_t EmitScalarBufferDwordLoad(ValueEmitContext& ctx, const std::array<uint32_t, 4>& vsharp,
+                                   uint32_t offset) {
+	auto&      state  = ctx.state;
+	const auto wide   = TypeU64(state);
+	const auto stride = EmitBitFieldUExtract(state, vsharp[1], ConstantU32(state, 16), ConstantU32(state, 14));
+	const auto size   = Binary(state, spv::OpIMul, wide,
+	                           Unary(state, spv::OpUConvert, wide, EmitUMax32(state, stride, ConstantU32(state, 1))),
+	                           Unary(state, spv::OpUConvert, wide, vsharp[2]));
+	const auto byte   = Unary(state, spv::OpUConvert, wide,
+	                          Binary(state, spv::OpBitwiseAnd, TypeU32(state), offset, ConstantU32(state, ~3u)));
+	const auto end    = Binary(state, spv::OpIAdd, wide, byte, ConstantU64(state, sizeof(uint32_t)));
+	const auto dword_address = [&]() {
+		const auto base = PackU64(
+		    state, Binary(state, spv::OpBitwiseAnd, TypeU32(state), vsharp[0], ConstantU32(state, ~3u)),
+		    Binary(state, spv::OpBitwiseAnd, TypeU32(state), vsharp[1], ConstantU32(state, 0xffffu)));
+		return Binary(state, spv::OpIAdd, wide, base, byte);
+	};
+	return EmitValueOrZeroIfCondition(state, Binary(state, spv::OpULessThanEqual, TypeBool(state), end, size),
+	                                  [&]() { return LoadBdaDword(ctx, dword_address()); });
+}
+
+uint32_t EmitFormattedBufferLoadX(ValueEmitContext& ctx, const std::array<uint32_t, 4>& vsharp,
+                                  uint32_t index) {
+	auto&      state  = ctx.state;
+	const auto stride = EmitBitFieldUExtract(state, vsharp[1], ConstantU32(state, 16), ConstantU32(state, 14));
+	const auto offset = Binary(state, spv::OpIMul, TypeU32(state), index, EmitUMax32(state, stride, ConstantU32(state, 4)));
+	return EmitScalarBufferDwordLoad(ctx, vsharp, offset);
+}
+
+std::array<uint32_t, 3> EmitTriangleIndices(ValueEmitContext& ctx, const std::array<uint32_t, 4>& vsharp,
+                                            uint32_t first) {
+	auto&      state = ctx.state;
+	const auto u = TypeU32(state), b = TypeBool(state), wide = TypeU64(state);
+	const auto vector = TypeU32Vector(state, 3);
+	const auto field = [&](uint32_t word, uint32_t offset, uint32_t count) {
+		return EmitBitFieldUExtract(state, word, ConstantU32(state, offset), ConstantU32(state, count));
+	};
+	const auto equal = [&](uint32_t value, uint32_t constant) {
+		return Binary(state, spv::OpIEqual, b, value, ConstantU32(state, constant));
+	};
+	const auto format = field(vsharp[3], 12, 7);
+	const auto stride = field(vsharp[1], 16, 14);
+	const auto narrow = AndCondition(state, equal(format, static_cast<uint32_t>(Prospero::BufferFormat::k16UInt)),
+	                                 equal(stride, 2));
+	const auto dwords = AndCondition(state, equal(format, static_cast<uint32_t>(Prospero::BufferFormat::k32UInt)),
+	                                 equal(stride, 4));
+	const auto plain = AndCondition(
+	    state,
+	    AndCondition(state, AndCondition(state, equal(field(vsharp[1], 31, 1), 0), equal(field(vsharp[3], 23, 1), 0)),
+	                 equal(field(vsharp[3], 28, 2), 0)),
+	    equal(field(vsharp[3], 0, 3), 4));
+	const auto fast = AndCondition(state, plain, Binary(state, spv::OpLogicalOr, b, narrow, dwords));
+	const auto zero = ConstantU32CompositeZero(state, 3);
+	const auto compose = [&](const std::array<uint32_t, 3>& values) {
+		const auto result = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeConstruct, vector, result, values[0], values[1], values[2]);
+		return result;
+	};
+	const auto fast_values = EmitValueOrDefaultIfCondition(state, fast, vector, zero, [&]() {
+		const auto base    = PackU64(state, vsharp[0], field(vsharp[1], 0, 16));
+		const auto start   = Binary(state, spv::OpIAdd, wide, base,
+		                            Unary(state, spv::OpUConvert, wide, Binary(state, spv::OpIMul, u, first, stride)));
+		const auto aligned = Binary(state, spv::OpBitwiseAnd, wide, start, ConstantU64(state, ~uint64_t {3}));
+		const auto object  = EmitGuestObject(ctx, aligned, 16);
+		const auto bias    = Unary(state, spv::OpUConvert, u, Binary(state, spv::OpBitwiseAnd, wide, start, ConstantU64(state, 3)));
+		std::array<uint32_t, 3> values {};
+		for (uint32_t k = 0; k < 3; k++) {
+			const auto byte  = Binary(state, spv::OpIAdd, u, bias, Binary(state, spv::OpIMul, u, ConstantU32(state, k), stride));
+			const auto value = EmitGuestObjectDwordAt(ctx, object, Binary(state, spv::OpBitwiseAnd, u, byte, ConstantU32(state, ~3u)));
+			const auto shift = Binary(state, spv::OpShiftLeftLogical, u,
+			                          Binary(state, spv::OpBitwiseAnd, u, byte, ConstantU32(state, 3)), ConstantU32(state, 3));
+			const auto element =
+			    Select(state, u, narrow,
+			           Binary(state, spv::OpBitwiseAnd, u, Binary(state, spv::OpShiftRightLogical, u, value, shift),
+			                  ConstantU32(state, 0xffffu)),
+			           value);
+			const auto in_bounds =
+			    Binary(state, spv::OpULessThan, b, Binary(state, spv::OpIAdd, u, first, ConstantU32(state, k)), vsharp[2]);
+			values[k] = Select(state, u, in_bounds, element, ConstantU32(state, 0));
+		}
+		return compose(values);
+	});
+	const auto slow_values = EmitValueOrDefaultIfCondition(state, Unary(state, spv::OpLogicalNot, b, fast), vector, zero, [&]() {
+		const auto entry    = state.current_label;
+		const auto header   = state.builder.AllocateId();
+		const auto body     = state.builder.AllocateId();
+		const auto cont     = state.builder.AllocateId();
+		const auto merge    = state.builder.AllocateId();
+		const auto index    = state.builder.AllocateId();
+		const auto gathered = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpBranch, header);
+		EmitLabel(state, header);
+		const auto index_phi    = state.builder.AddDeferredPhi(u, index, 2);
+		const auto gathered_phi = state.builder.AddDeferredPhi(vector, gathered, 2);
+		const auto more         = Binary(state, spv::OpULessThan, b, index, ConstantU32(state, 3));
+		state.builder.AddFunction(spv::OpLoopMerge, merge, cont, spv::LoopControlDontUnrollMask);
+		state.builder.AddFunction(spv::OpBranchConditional, more, body, merge);
+		EmitLabel(state, body);
+		const auto value = EmitFormattedBufferLoadX(ctx, vsharp, Binary(state, spv::OpIAdd, u, first, index));
+		const auto next  = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpVectorInsertDynamic, vector, next, gathered, value, index);
+		state.builder.AddFunction(spv::OpBranch, cont);
+		EmitLabel(state, cont);
+		const auto next_index = Binary(state, spv::OpIAdd, u, index, ConstantU32(state, 1));
+		state.builder.AddFunction(spv::OpBranch, header);
+		state.builder.PatchDeferredPhi(index_phi, 0, ConstantU32(state, 0), entry);
+		state.builder.PatchDeferredPhi(index_phi, 1, next_index, cont);
+		state.builder.PatchDeferredPhi(gathered_phi, 0, zero, entry);
+		state.builder.PatchDeferredPhi(gathered_phi, 1, next, cont);
+		EmitLabel(state, merge);
+		return gathered;
+	});
+	const auto selected = Select(state, vector, fast, fast_values, slow_values);
+	std::array<uint32_t, 3> result {};
+	for (uint32_t k = 0; k < 3; k++) {
+		result[k] = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeExtract, u, result[k], selected, k);
+	}
+	return result;
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter

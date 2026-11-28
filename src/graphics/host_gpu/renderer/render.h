@@ -360,6 +360,7 @@ public:
 	void PeekAhead(ResolvedDraw* slot, const HW::Context& ctx, const HW::UserConfig& ucfg, const HW::Shader& shaders, bool indexed,
 	               uint32_t count, uint32_t instances, uint32_t index_type, uint32_t slice_offset, uint64_t indirect, uint32_t distance,
 	               uint64_t index_address = 0, const DrawIndirectGpuArgs* gpu_indirect = nullptr);
+	void PeekComputeAhead(ResolvedDraw* slot, uint32_t distance);
 	// N4.2b: hands the running draw's buffer plan entries to the buffer cache's check (null: none).
 	void PlanBuffersBegin();
 	// KYTY_DIAG_GPU_BURN_NS / KYTY_DIAG_GPU_BURN_AT (measurement only): GPU-thread spin at one of these places.
@@ -562,9 +563,18 @@ private:
 	// The plan flags (S2 step B.3): the image binding flags of the draw being prepared stay in its plan (not in the images)
 	// until its commit applies them.
 	struct PlanImageFlags {
+		static constexpr size_t IndexSlots = 128;
+		struct IndexSlot {
+			ImageId  id {};
+			uint32_t pos = 0;
+			uint32_t gen = 0;
+		};
 		std::vector<std::pair<ImageId, ImageBinding>> flags;
 		std::vector<ImageId>                          bound;
 		uint64_t                                      hash = 0;
+		std::array<IndexSlot, IndexSlots>             index {};
+		uint32_t                                      index_gen      = 1;
+		bool                                          index_overflow = false;
 	};
 	void                      BeginDrawPlan();
 	static PlanImageFlags&    SlotFlags(DrawSlot& slot);
@@ -590,12 +600,12 @@ private:
 	RenderContext&                        m_context;
 	uint64_t                              m_bindless_frame = UINT64_MAX;
 	std::vector<uint32_t>                 m_bindless_requests;
-		static inline thread_local std::vector<uint32_t> m_bindless_srt;
+	std::vector<uint32_t>                 m_bindless_srt;
 	// KYTY_PERF_SRT_GPU_WORDS (RebindBuffers): flat SRT words holding the device addresses of shader-only words, as
 	// {flat index, value}, and the guest addresses sorted into ranges.
-	static inline thread_local std::vector<std::pair<uint32_t, uint32_t>> m_gpu_word_patches;
-	static inline thread_local std::vector<std::pair<uint64_t, uint32_t>> m_gpu_word_addresses;
-	static inline thread_local std::vector<std::tuple<uint32_t, uint32_t, uint64_t>> m_gpu_word_values; // index, value, guest
+	std::vector<std::pair<uint32_t, uint32_t>> m_gpu_word_patches;
+	std::vector<std::pair<uint64_t, uint32_t>> m_gpu_word_addresses;
+	std::vector<std::tuple<uint32_t, uint32_t, uint64_t>> m_gpu_word_values; // index, value, guest
 	// The last bindless image lists CommitBindings walked, with the epochs of that walk.
 	struct BindlessLayoutMemo {
 		std::vector<ImageId> ids;
@@ -608,14 +618,18 @@ private:
 	uint64_t                          m_bound_hash = 0;
 	// Uniform const buffers (ShaderIR.h): words padded to whole uvec4 elements before an upload read as a uniform buffer.
 	// The soft-resolve flag below: set and reset around a soft resolve; read by its own image slots and table-set keys.
-	static inline thread_local std::vector<uint32_t> m_uniform_words;
+	std::vector<uint32_t>             m_uniform_words;
 	static inline thread_local bool                  m_soft_texture_resolve = false;
 	bool                                  m_bindless_cached      = false;
 	uint64_t                              m_bindless_draw             = 0;
 	std::vector<uint32_t>                 m_bindless_words;
 	std::unordered_map<uint64_t, uint64_t> m_bindless_refreshed; // image -> last refreshed frame
 	uint64_t                              m_bindless_stats_frame = 0;
-	std::vector<BindlessTable::Heap*>     m_bindless_draw_heaps; // heaps of the stage being prepared
+	std::vector<BindlessTable::Heap*>           m_bindless_draw_heaps; // heaps of the stage being prepared
+	std::vector<uint32_t>                       m_bindless_inherit_keys;
+	std::vector<uint8_t>                        m_table_exact;
+	std::vector<BufferCache::AppendBinding>     m_append_bindings;
+	std::vector<std::pair<uint64_t, uint64_t>>  m_append_unqualified;
 	// The bytes of the table being checked, the fields of the use being prepared, the
 	// translation stamp (TableSlotInfo::stamp) and the frames of the per-frame work.
 	std::vector<uint32_t>                 m_table_words;
@@ -647,6 +661,12 @@ private:
 	std::vector<ImageId>                  m_bound_images;
 	std::vector<vk::DescriptorImageInfo>  m_descriptor_images;
 	std::vector<vk::WriteDescriptorSet>   m_descriptor_writes;
+	vk::DescriptorSetLayout               m_indirect_td_desc_layout {};
+	vk::PipelineLayout                    m_indirect_td_pipe_layout {};
+	vk::Pipeline                          m_indirect_td_pipeline {};
+	std::unique_ptr<Buffer>               m_indirect_td_ring;
+	uint32_t                              m_indirect_td_cursor = 0;
+	void                                  EnsureIndirectThreadDimsPipeline();
 
 	friend class CommandProcessor;
 	friend struct RenderExecutorTestAccess;

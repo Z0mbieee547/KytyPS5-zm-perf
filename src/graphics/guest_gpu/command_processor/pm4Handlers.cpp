@@ -1852,6 +1852,17 @@ KYTY_CP_OP_PARSER(CpOpClearState) {
 	return 1;
 }
 
+KYTY_CP_OP_PARSER(CpOpContextControl) {
+	KYTY_PROFILER_FUNCTION();
+
+	const auto packet_size_dw = KYTY_PM4_LEN(cmd_id);
+	EXIT_NOT_IMPLEMENTED(packet_size_dw != 3u);
+	EXIT_NOT_IMPLEMENTED((buffer[0] & 0x7fffffffu) != 0);
+	EXIT_NOT_IMPLEMENTED((buffer[1] & 0x7fffffffu) != 0);
+
+	return packet_size_dw - 1u;
+}
+
 KYTY_CP_OP_PARSER(CpOpContextState) {
 	KYTY_PROFILER_FUNCTION();
 
@@ -2374,7 +2385,7 @@ KYTY_CP_OP_PARSER(CpOpPushMarker) {
 KYTY_CP_OP_PARSER(CpOpReleaseMem) {
 	KYTY_PROFILER_FUNCTION();
 
-	EXIT_NOT_IMPLEMENTED(cmd_id != 0xc0061060);
+	EXIT_NOT_IMPLEMENTED(cmd_id != 0xc0061060 && cmd_id != 0xc0064900);
 
 	uint32_t cache_policy       = (buffer[0] >> 25u) & 0x3u;
 	uint32_t eop_event_type     = buffer[0] & 0x3fu;
@@ -2594,6 +2605,12 @@ KYTY_CP_OP_PARSER(CpOpSetUconfigReg) {
 	if (Gen5::AgcIsInternalDataPacket(cmd_id, buffer)) {
 		return KYTY_PM4_LEN(cmd_id) - 1u;
 	}
+
+#if defined(ANYPS5_KYTY)
+	if (buffer[0] == 0x342u) {
+		return KYTY_PM4_LEN(cmd_id) - 1u;
+	}
+#endif
 
 	auto raw_cmd_offset = buffer[0];
 	auto cmd_offset     = NormalizeRegisterOffset(raw_cmd_offset);

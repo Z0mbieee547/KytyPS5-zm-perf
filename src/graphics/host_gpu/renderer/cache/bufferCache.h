@@ -68,8 +68,9 @@ public:
 	static constexpr uint32_t CACHING_PAGEBITS  = 14;
 	static constexpr uint64_t CACHING_PAGESIZE  = uint64_t {1} << CACHING_PAGEBITS;
 	static constexpr uint64_t CACHING_NUMPAGES  = (LOWER_ADDRESS_SIZE + LibKernel::Memory::kExtendedMemorySize) >> CACHING_PAGEBITS;
+	static constexpr uint64_t NATIVE_RT_CONTEXT_PAGE = CACHING_NUMPAGES;
 	static constexpr uint64_t BDA_PAGETABLE_SIZE =
-	    CACHING_NUMPAGES * sizeof(vk::DeviceAddress);
+	    (CACHING_NUMPAGES + 1) * sizeof(vk::DeviceAddress);
 	// The fault buffer: the read-fault page bitmap, the BDA store bitmap (KYTY_RECORD_KEYED_VERIFY), then a diagnostic
 	// tail (KYTY_DIAG_RT_TRIPS, FaultDiagTripsEnabled). Indices are 32-bit words of the buffer.
 	static constexpr uint64_t FAULT_BITMAP_BYTES = CACHING_NUMPAGES / 8;
@@ -112,17 +113,24 @@ public:
 	// release. Between them LookupBuffer answers FindBuffer(vaddr, size) when FindBuffer would find a buffer (a null id
 	// when it would create one), writing nothing; the buffer registry epoch it saw is DrawRepeat::g_buffer_registry_epoch,
 	// read under the same lock. GPU thread: the registry's page table and slots change only under this lock.
-	[[nodiscard]] bool     TryLockLookup() noexcept { return m_lookup_lock.try_lock(); }
-	// Project 15 way B W2.1: a helper's plan peek tries the lookup lock 4 times, 64 pauses apart (as the resolve's source
-	// build does): a single try lost every entry of the stage while the other helper held it (~8% of the acquisitions).
-	[[nodiscard]] bool     TryLockLookupSpin() noexcept {
-        for (uint32_t attempt = 0; attempt < 4u; attempt++) {
-            if (m_lookup_lock.try_lock()) return true;
-            for (uint32_t spin = 0; spin < 64u; spin++) Common::SpinPause();
-        }
-        return false;
+	[[nodiscard]] bool     TryLockLookup() noexcept {
+		uint32_t v = m_lookup_rw.load(std::memory_order_relaxed);
+		for (uint32_t tries = 0; tries < 8u; tries++) {
+			if ((v & 0x80000000u) != 0u) return false;
+			if (m_lookup_rw.compare_exchange_weak(v, v + 1u, std::memory_order_acquire, std::memory_order_relaxed)) {
+				return true;
+			}
+		}
+		return false;
 	}
-	void                   UnlockLookup() noexcept { m_lookup_lock.unlock(); }
+	[[nodiscard]] bool     TryLockLookupSpin() noexcept {
+		for (uint32_t attempt = 0; attempt < 4u; attempt++) {
+			if (TryLockLookup()) return true;
+			for (uint32_t spin = 0; spin < 64u; spin++) Common::SpinPause();
+		}
+		return false;
+	}
+	void                   UnlockLookup() noexcept { m_lookup_rw.fetch_sub(1u, std::memory_order_release); }
 	[[nodiscard]] BufferId LookupBuffer(uint64_t vaddr, uint64_t size) const;
 	// Project 15 S2a (N3, the read-only translator; design: the analysis session's n3-projekt.md section 4.1): what
 	// ObtainBuffer would answer, writing nothing. Ready: a registered buffer holds the range, it is CPU-clean and no image
@@ -136,7 +144,7 @@ public:
 		Class    klass = Create;
 		BufferId id {};
 		uint64_t offset       = 0;
-		uint64_t buffer_epoch = 0, image_sum = 0, region = 0;
+		uint64_t buffer_epoch = 0, image_sum = 0, image_global_epoch = 0, region = 0;
 		uint32_t epochs[2] {};
 		uint32_t regions = 0;
 		bool     bda     = false; // ObtainBdaRange's peek: no image in the proof
@@ -176,6 +184,8 @@ public:
 	// Batch 1: a direct-range word no listed GPU write may cover (WaitDirectGpuWrites would return at once with no overlay):
 	// read plainly. False: today's wait and overlay.
 	[[nodiscard]] bool DirectWordQuiet(uint64_t vaddr) const { return m_direct_gpu_writes.empty() || !DirectWritesMayOverlap(vaddr, 4); }
+	[[nodiscard]] bool DirectRangeQuiet(uint64_t vaddr, uint64_t size) const { return m_direct_gpu_writes.empty() || !DirectWritesMayOverlap(vaddr, size); }
+	[[nodiscard]] bool HasDirectNonCpWrites() const noexcept { return m_direct_non_cp_writes.load(std::memory_order_acquire) != 0u; }
 	// P1: the plan's answer for a binding (the same condition and work as ObtainBuffer's plan branch: the proof, Direct's
 	// mode, the touch of a Ready buffer); true when it answered.
 	[[nodiscard]] bool PlanAnswerBinding(PlanBuffer& entry, uint64_t vaddr, uint64_t size);
@@ -230,7 +240,13 @@ public:
 	bool WaitPendingReadbacks(uint64_t vaddr, uint64_t size);
 	// True when an eager readback overlapping the range is pending (WaitPendingReadbacks would publish it):
 	// guest memory there still holds the older bytes. Changes nothing; GPU thread only, like HasGpuDirtyBytes.
-	[[nodiscard]] bool HasPendingReadback(uint64_t vaddr, uint64_t size) const;
+	[[nodiscard]] bool HasPendingReadback(uint64_t vaddr, uint64_t size) const noexcept {
+		if (m_eager_readbacks.empty() || vaddr >= m_eager_max_end || vaddr + size <= m_eager_min_start) {
+			return false;
+		}
+		return HasPendingReadbackSlow(vaddr, size);
+	}
+	[[nodiscard]] bool HasPendingReadbackSlow(uint64_t vaddr, uint64_t size) const;
 	[[nodiscard]] bool IsRegionCpuModified(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsRegionGpuModified(uint64_t vaddr, uint64_t size);
 	// BAR reads: a draw or dispatch was recorded into the current command buffer; the
@@ -346,6 +362,8 @@ public:
 	void                      NoteRecordKeyedUnverified(uint64_t pages) noexcept { m_rk_unverified += pages; }
 	void                      VerifyBdaWrittenPage(uint64_t page_address, uint64_t first_frame, uint64_t last_frame);
 	void               RunGarbageCollector();
+	// v16-eager-dma-prefetch: issue async GPU DMA readbacks for dirty hot-read windows before submit flush.
+	bool               PrefetchEagerReadbacks() { return IssueEagerReadbacks(false); }
 	// Bytes of cached guest-memory buffers (KYTY_TRACE_PERF memory split).
 	[[nodiscard]] uint64_t UsedMemory() const noexcept { return m_total_used_memory; }
 	// Bytes of cached guest-memory buffers (KYTY_TRACE_PERF buffers=): unlike UsedMemory(), which the collector
@@ -456,6 +474,7 @@ public:
 	bool               WaitDirectGpuWrites(uint64_t vaddr, uint64_t size, bool cp_overlay = false);
 	void               ApplyDirectCpWrites(uint64_t vaddr, void* data, uint64_t size) const;
 	void               UnmapDirect(uint64_t vaddr, uint64_t size);
+	bool               TryAutoPromoteDirectRange(uint64_t start, uint64_t end, uint64_t hits);
 	// KYTY_FIX_VIRTUAL_GPU_CLOCK (virtualGpuClock.cpp), GPU thread: a value the GPU produced at an earlier, finished point
 	// of the command stream (an end-of-pipe clock value resolved once its command buffer completed) for [address,
 	// address + size).
@@ -748,7 +767,8 @@ private:
 	// Per direct range: the span of its listed GPU writes (a superset after removals; rebuilt with them), so a read outside
 	// every span needs no scan of the list (WaitDirectGpuWrites, ~1 M calls per second).
 	std::vector<std::pair<uint64_t, uint64_t>> m_direct_write_spans;
-	bool                                     m_direct_write_unspanned = false; // a listed write in no range: scan
+	bool                                     m_direct_write_unspanned = false;
+	std::atomic<uint64_t>                    m_direct_non_cp_writes {0}; // a listed write in no range: scan
 	void                                     RebuildDirectWriteSpans();
 	[[nodiscard]] bool                       DirectWritesMayOverlap(uint64_t vaddr, uint64_t size) const;
 	// The pending command-processor writes the last WaitDirectGpuWrites left to the reader.
@@ -810,7 +830,8 @@ private:
 	void        RecordHotRead(uint64_t vaddr);
 	void        BumpHotGeneration(uint64_t vaddr, uint64_t size);
 	void        ApplyEagerReadbacks(uint64_t vaddr, uint64_t size, bool wait);
-	void        IssueEagerReadbacks();
+	bool        IssueEagerReadbacks(bool advance_clock = true);
+	bool        m_in_eager_readbacks = false;
 	// KYTY_TRACE_SYNC_TIMELINE: write tick and GPU-dirty bytes of what the running reader request needs.
 	void        NoteSyncTimelineNeed(uint64_t vaddr, uint64_t size);
 
@@ -886,18 +907,62 @@ private:
 	// read the set while the GPU thread changes it).
 	void                                              GpuDirtyAdd(uint64_t vaddr, uint64_t size);
 	void                                              GpuDirtySubtract(uint64_t vaddr, uint64_t size);
-	std::shared_mutex                                 m_gpu_dirty_mutex;
+	// Writer-priority RW-spinlock: bit 31 = writer active/pending, bits 0..30 = concurrent readers.
+	// Eliminates Windows std::shared_mutex writer starvation (10-80 us stalls in GpuDirtyAdd).
+	mutable std::atomic<uint32_t>                     m_gpu_dirty_rw {0};
+	class GpuDirtyReadGuard {
+	public:
+		explicit GpuDirtyReadGuard(std::atomic<uint32_t>& rw): m_rw(rw) {
+			for (;;) {
+				uint32_t v = m_rw.load(std::memory_order_relaxed);
+				if ((v & 0x80000000u) != 0u) {
+					Common::SpinPause();
+					continue;
+				}
+				if (m_rw.compare_exchange_weak(v, v + 1u, std::memory_order_acquire, std::memory_order_relaxed)) {
+					return;
+				}
+			}
+		}
+		~GpuDirtyReadGuard() { m_rw.fetch_sub(1u, std::memory_order_release); }
+		GpuDirtyReadGuard(const GpuDirtyReadGuard&)            = delete;
+		GpuDirtyReadGuard& operator=(const GpuDirtyReadGuard&) = delete;
+	private:
+		std::atomic<uint32_t>& m_rw;
+	};
+	class GpuDirtyWriteGuard {
+	public:
+		explicit GpuDirtyWriteGuard(std::atomic<uint32_t>& rw): m_rw(rw) {
+			// Single writer (GPU thread): set writer bit immediately to block new readers, then drain active readers.
+			uint32_t v = m_rw.fetch_or(0x80000000u, std::memory_order_acquire);
+			while ((v & 0x7fffffffu) != 0u) {
+				Common::SpinPause();
+				v = m_rw.load(std::memory_order_acquire);
+			}
+		}
+		~GpuDirtyWriteGuard() { m_rw.fetch_and(0x7fffffffu, std::memory_order_release); }
+		GpuDirtyWriteGuard(const GpuDirtyWriteGuard&)            = delete;
+		GpuDirtyWriteGuard& operator=(const GpuDirtyWriteGuard&) = delete;
+	private:
+		std::atomic<uint32_t>& m_rw;
+	};
 	// Guards m_page_table and m_slot_buffers' insertions/erasures against the resolve thread's LookupBuffer; taken by the GPU thread
 	// only for those changes.
-	TrackingSpinLock                                  m_lookup_lock {PerfLockSiteBufferLookup};
-	// The GPU thread's guard for one registry change.
+	std::atomic<uint32_t>                             m_lookup_rw {0}; // bit 31 = writer, bits 0..30 = concurrent readers
+	uint64_t                                          m_gpu_dirty_clean_gen {1};
+	// The GPU thread's guard for one registry change (exclusive against helper readers).
 	class LookupWriteGuard {
 	public:
 		explicit LookupWriteGuard(BufferCache& cache): m_cache(cache) {
 			if (t_translator != 0) TranslatorNote(0); // project 15 S2a: a registry change inside a peek
-			m_cache.m_lookup_lock.lock();
+			uint32_t expected = 0u;
+			while (!m_cache.m_lookup_rw.compare_exchange_weak(expected, 0x80000000u,
+			                                                  std::memory_order_acquire, std::memory_order_relaxed)) {
+				expected = 0u;
+				Common::SpinPause();
+			}
 		}
-		~LookupWriteGuard() { m_cache.m_lookup_lock.unlock(); }
+		~LookupWriteGuard() { m_cache.m_lookup_rw.store(0u, std::memory_order_release); }
 		LookupWriteGuard(const LookupWriteGuard&)            = delete;
 		LookupWriteGuard& operator=(const LookupWriteGuard&) = delete;
 
@@ -941,8 +1006,33 @@ private:
 	void                        MakeRoomForBuffer(uint64_t vaddr, uint64_t size);
 	void                        NoteRetiredBytes(uint64_t bytes);
 	[[nodiscard]] uint64_t      RecentlyRetiredBytes();
-	std::vector<HotRead>       m_hot_reads;
-	std::vector<EagerReadback> m_eager_readbacks;
+	std::vector<HotRead>                 m_hot_reads;
+	std::unordered_map<uint64_t, size_t> m_hot_read_index;
+	size_t                               m_hot_evict_cursor = 0;
+	uint64_t                             m_hot_min_start = ~uint64_t {0};
+	uint64_t                             m_hot_max_end   = 0;
+	void                                 RecomputeHotBounds() noexcept {
+		uint64_t lo = ~uint64_t {0}, hi = 0;
+		for (const auto& h: m_hot_reads) {
+			if (h.start < lo) lo = h.start;
+			if (h.end > hi) hi = h.end;
+		}
+		m_hot_min_start = lo;
+		m_hot_max_end   = hi;
+	}
+	std::vector<EagerReadback>   m_eager_readbacks;
+	std::unordered_set<uint64_t> m_eager_starts;
+	uint64_t                     m_eager_min_start = ~uint64_t {0};
+	uint64_t                     m_eager_max_end   = 0;
+	void                       RecomputeEagerBounds() noexcept {
+		uint64_t lo = ~uint64_t {0}, hi = 0;
+		for (const auto& e: m_eager_readbacks) {
+			if (e.start < lo) lo = e.start;
+			if (e.end > hi) hi = e.end;
+		}
+		m_eager_min_start = lo;
+		m_eager_max_end   = hi;
+	}
 
 	// Write ticks are tracked per 64 KiB granule; buffers by creation tick.
 	void NoteGpuWriteTick(uint64_t vaddr, uint64_t size);
@@ -954,6 +1044,13 @@ private:
 		uint64_t end;
 		uint64_t tick;
 	};
+	struct RecentTick {
+		uint64_t begin = 0;
+		uint64_t end   = 0;
+		uint64_t tick  = 0;
+	};
+	std::array<RecentTick, 256>   m_recent_write_ticks {};
+	std::array<RecentTick, 256>   m_recent_write_frames {};
 	std::map<uint64_t, WriteTick> m_write_ticks;
 	std::map<uint64_t, WriteTick> m_write_frames; // data ring: game frame + 1 of the newest GPU write of each byte range
 	static void InsertTickRange(std::map<uint64_t, WriteTick>& ticks, uint64_t start, uint64_t end, uint64_t tick);
@@ -993,6 +1090,27 @@ private:
 	static constexpr uint64_t BarMaxBytes = uint64_t {1024} << 10u;
 	// Writable ranges obtained since the last recorded draw/dispatch (write tick not final yet).
 	std::vector<std::pair<uint64_t, uint64_t>> m_bar_pending_writes;
+	uint64_t                                   m_bar_pending_min = ~uint64_t {0};
+	uint64_t                                   m_bar_pending_max = 0;
+	void AddBarPendingWrite(uint64_t vaddr, uint64_t size) noexcept {
+		m_bar_pending_writes.emplace_back(vaddr, size);
+		if (vaddr < m_bar_pending_min) m_bar_pending_min = vaddr;
+		if (vaddr + size > m_bar_pending_max) m_bar_pending_max = vaddr + size;
+	}
+	void ClearBarPendingWrites() noexcept {
+		m_bar_pending_writes.clear();
+		m_bar_pending_min = ~uint64_t {0};
+		m_bar_pending_max = 0;
+	}
+	[[nodiscard]] bool HasBarPendingOverlap(uint64_t start, uint64_t end) const noexcept {
+		if (m_bar_pending_writes.empty() || end <= m_bar_pending_min || start >= m_bar_pending_max) {
+			return false;
+		}
+		for (const auto& w: m_bar_pending_writes) {
+			if (w.first < end && start < w.first + w.second) return true;
+		}
+		return false;
+	}
 	static constexpr uint64_t WriteTickKey(uint64_t address) noexcept { return address >> 16u; }
 	// The granule write ticks in two levels - 2^16 blocks
 	// of 4096 granules (256 MiB of guest addresses each, 32 KiB), a block allocated at its first write, consecutive

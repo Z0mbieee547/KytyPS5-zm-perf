@@ -87,6 +87,7 @@ std::string& CaptureDir() {
 constexpr uint64_t WindowBytes = 64ull << 10u;
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+#if defined(_MSC_VER)
 int HostCopyFilter(unsigned long code) {
 	return code == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH;
 }
@@ -100,6 +101,12 @@ bool GuardedHostCopy(void* destination, uint64_t source, uint64_t size) {
 		return false;
 	}
 }
+#else
+bool GuardedHostCopy(void* destination, uint64_t source, uint64_t size) {
+	std::memcpy(destination, reinterpret_cast<const void*>(source), static_cast<size_t>(size));
+	return true;
+}
+#endif
 #endif
 
 // Reads `size` bytes of guest memory from `address` through the backing store (the path of the scalar resource

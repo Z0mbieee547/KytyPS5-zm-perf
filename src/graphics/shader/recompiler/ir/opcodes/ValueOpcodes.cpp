@@ -97,7 +97,18 @@ bool HasSideEffects(ValueOpcode opcode) {
 		case ValueOpcode::MeshAllocate:
 		case ValueOpcode::StoreCompletion:
 		case ValueOpcode::DataCacheInvalidate:
+		case ValueOpcode::RayQueryInitialize:
+		case ValueOpcode::RayQueryProceed:
+		case ValueOpcode::RayQueryConfirm:
 		case ValueOpcode::Barrier:
+		case ValueOpcode::RayQueryInit:
+		case ValueOpcode::RayQueryNext:
+		case ValueOpcode::RayQueryMatch:
+		case ValueOpcode::RayQuerySelectedLeaf:
+		case ValueOpcode::RayQueryResult:
+		case ValueOpcode::RayQueryMark:
+		case ValueOpcode::RayQueryAlpha:
+		case ValueOpcode::RayQueryAlphaDistance:
 		case ValueOpcode::WaterfallRecord0Census: return true;
 		default: return false;
 	}

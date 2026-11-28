@@ -8,7 +8,10 @@
 #include "graphics/host_gpu/renderer/twinDispatch.h"
 #include "graphics/host_gpu/renderer/gpuTimer.h"
 #include "graphics/host_gpu/gpuCheckpoints.h"
+#include "common/alignment.h"
 #include "common/assert.h"
+#include "gpu_tiler_shaders/dispatch_thread_dims_spv.h"
+#include "graphics/host_gpu/vulkanCommon.h"
 #include "common/common.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
@@ -31,6 +34,7 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
+#include "graphics/host_gpu/renderer/rayTracing.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -253,6 +257,43 @@ bool RenderExecutor::TryConsumeComputeImageClear(const ShaderComputeInputInfo& i
 		     input.stage.program->shader_hash, descriptor.Base48(), size, packed_clear);
 	}
 	return true;
+}
+
+static bool PrepareNativeRayTracing(RenderContext& context, vk::CommandBuffer command,
+                                    const HW::ComputeShaderInfo& cs_regs, const PreparedBindings& bindings,
+                                    bool count_rays = false, bool note_guest = true) {
+	auto* native_rt = context.GetRayTracing();
+	if (native_rt == nullptr || !native_rt->Enabled() || bindings.runtime == nullptr || bindings.runtime->program == nullptr) {
+		return false;
+	}
+	const auto& program = *bindings.runtime->program;
+	const auto& info    = program.info;
+	if (RayTracing::TlasSource source; RayTracing::FindTlasSource(info, source)) {
+		const auto& user    = cs_regs.cs_user_sgpr.value;
+		const auto  pointer = RayTracing::UserPointer(
+		    source, uint64_t {user[source.user_sgpr]} | (uint64_t {user[source.user_sgpr + 1]} << 32u),
+		    [&](uint64_t address, uint64_t size) { return context.IsMapped(address, size); });
+		native_rt->Prepare(command, pointer, source, bindings.flattened_srt, context.GetGpu().GetFrameNum(),
+		                   program.shader_hash, count_rays);
+		return true;
+	}
+	if (info.bvh && note_guest) {
+		RayTracing::NoteGuestDispatch(RayTracing::GuestDispatch::Empty, program.shader_hash);
+	}
+	return false;
+}
+
+static void PrepareRayQuery(RenderContext& context, const ShaderStageRuntime& stage,
+                            PreparedBindings& bindings) {
+	const auto& program = *stage.program;
+	const auto  dword   = program.bindings.ray_query_dword;
+	if (dword == ShaderRecompiler::IR::PushData::NoStart) return;
+	const auto& flat       = stage.resources->flattened_srt;
+	const auto [low, high] = program.info.ray_query_tlas;
+	const auto address =
+	    context.GetRayTracing()->Prepare(flat[low] | uint64_t {flat[high]} << 32u, context.GetGpu().GetFrameNum());
+	bindings.shader_data[dword]     = static_cast<uint32_t>(address);
+	bindings.shader_data[dword + 1] = static_cast<uint32_t>(address >> 32u);
 }
 
 static void BindSharedMemory(RenderContext& context, ShaderComputeInputInfo& input,
@@ -495,6 +536,14 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	// KYTY_CHECK_CHUNKS=2 (project 15, the oracle v2): a chunk-member dispatch is prepared once more before its preparation;
 	// the two preparations' prints must be equal (renderDraw.cpp ChunkCheckFirst; the commit uses the second).
 	const bool chunk_check = ChunkCensus::CheckOn() && ChunkCensus::t_member;
+	const bool use_plan    = !ChunkCensus::CheckOn() && !BufferCache::PlanBufferCheck() && PlanPresent() && PlanProgramsHold();
+	struct PlanBuffersScope {
+		bool on;
+		~PlanBuffersScope() {
+			if (on) BufferCache::SetPlanBuffers(nullptr);
+		}
+	} const plan_buffers_scope {use_plan};
+	if (plan_buffers_scope.on) PlanBuffersBegin();
 	for (uint32_t preparation = chunk_check ? 0u : 1u; preparation < 2u; preparation++) {
 		// The first preparation (the oracle's) into bindings of its own.
 		auto&             prepared       = preparation == 0u ? ChunkScratchBindings(4) : bindings;
@@ -520,6 +569,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		}
 		RebindImages(prepared);
 		sub_timer.emplace(DispatchSub::SharedMemory);
+		PrepareRayQuery(m_context, input_info.stage, prepared);
 		BindSharedMemory(m_context, input_info, prepared);
 		sub_timer.emplace(DispatchSub::RebindBuffers);
 		RebindBuffers(prepared);
@@ -531,6 +581,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	floor_phase.Next(ChunkLead::FpD6);
 
 	auto              vk_buffer        = buffer.Handle();
+	PrepareNativeRayTracing(m_context, vk_buffer, cs_regs, bindings);
 	sub_timer.emplace(DispatchSub::CommitBindings);
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
@@ -850,6 +901,63 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	ResetBindings();
 }
 
+namespace {
+constexpr uint32_t IndirectTdRingSlots = 4096u;
+constexpr uint64_t IndirectTdRingBytes = uint64_t {IndirectTdRingSlots} * 16u;
+
+struct IndirectTdParams {
+	uint32_t src_word_offset;
+	uint32_t dst_word_offset;
+	uint32_t local_x;
+	uint32_t local_y;
+	uint32_t local_z;
+};
+} // namespace
+
+void RenderExecutor::EnsureIndirectThreadDimsPipeline() {
+	if (m_indirect_td_pipeline != nullptr) return;
+	auto& graphics = m_context.GetGraphics();
+	m_indirect_td_ring = std::make_unique<Buffer>(
+	    graphics, m_context.GetCommandScheduler(), MemoryUsage::DeviceLocal, 0,
+	    vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eIndirectBuffer |
+	        vk::BufferUsageFlagBits::eTransferSrc,
+	    IndirectTdRingBytes);
+	SetVulkanObjectNameF(graphics.device, m_indirect_td_ring->Handle(), "Kyty.IndirectThreadDimsRing");
+
+	const vk::DescriptorSetLayoutBinding bindings[] {
+	    {0, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute, nullptr},
+	    {1, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute, nullptr},
+	};
+	vk::DescriptorSetLayoutCreateInfo layout_info {};
+	layout_info.flags        = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
+	layout_info.bindingCount = std::size(bindings);
+	layout_info.pBindings    = bindings;
+	RequireVulkanSuccess(graphics.device.createDescriptorSetLayout(&layout_info, nullptr, &m_indirect_td_desc_layout),
+	                     "create indirect thread-dims descriptor layout");
+
+	const vk::PushConstantRange push_range {vk::ShaderStageFlagBits::eCompute, 0, sizeof(IndirectTdParams)};
+	vk::PipelineLayoutCreateInfo pl_info {};
+	pl_info.setLayoutCount         = 1;
+	pl_info.pSetLayouts            = &m_indirect_td_desc_layout;
+	pl_info.pushConstantRangeCount = 1;
+	pl_info.pPushConstantRanges    = &push_range;
+	RequireVulkanSuccess(graphics.device.createPipelineLayout(&pl_info, nullptr, &m_indirect_td_pipe_layout),
+	                     "create indirect thread-dims pipeline layout");
+
+	const auto module = CompileSPV(DISPATCH_THREAD_DIMS_SPV, graphics.device);
+	vk::PipelineShaderStageCreateInfo stage {};
+	stage.stage  = vk::ShaderStageFlagBits::eCompute;
+	stage.module = module;
+	stage.pName  = "main";
+	vk::ComputePipelineCreateInfo pipe_info {};
+	pipe_info.stage  = stage;
+	pipe_info.layout = m_indirect_td_pipe_layout;
+	const auto result = graphics.device.createComputePipelines(nullptr, 1, &pipe_info, nullptr, &m_indirect_td_pipeline);
+	graphics.device.destroyShaderModule(module, nullptr);
+	RequireVulkanSuccess(result, "create indirect thread-dims pipeline");
+	SetVulkanObjectNameF(graphics.device, m_indirect_td_pipeline, "Kyty.IndirectThreadDims");
+}
+
 void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
                                         uint64_t args_addr, uint32_t mode, bool async_compute) {
 	GpuBurnAt(async_compute ? GpuBurnSite::DispatchAsync : GpuBurnSite::DispatchGfx); // as DispatchDirect's
@@ -857,8 +965,8 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	DispatchCensusTimer census_timer(buffer.GetShaders().GetCs().cs_regs.data_addr, async_compute, true); // KYTY_TRACE_DISPATCH_CENSUS
 	m_context.GetCommandScheduler().NoteGpuCommand();
 	KYTY_PROFILER_BLOCK("Dispatch(indirect)");
-	EXIT_IF(buffer.IsInvalid() || args_addr == 0 || (args_addr & 3u) != 0 ||
-	        (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0);
+	EXIT_IF(buffer.IsInvalid() || args_addr == 0 || (args_addr & 3u) != 0);
+	const bool use_thread_dimensions = (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0;
 	m_context.GetCommandScheduler().PopPendingOperations();
 	buffer.SetDebugInfo(static_cast<uint32_t>(CommandBufferDebugOp::DispatchIndirect), submit_id,
 	                    static_cast<uint32_t>(args_addr), static_cast<uint32_t>(args_addr >> 32u),
@@ -888,7 +996,9 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		return;
 	}
 	ShaderComputeInputInfo input_info {};
-	input_info.async_compute = async_compute;
+	input_info.async_compute              = async_compute;
+	input_info.dispatch_thread_dimensions = use_thread_dimensions;
+	input_info.indirect_dispatch_threads  = use_thread_dimensions;
 	census_timer.Mark(1);
 	const auto compute_program = m_context.GetPipelineCache().GetComputeProgram(
 	    cs_regs, buffer.GetRegisters().GetShaderRegisters(), input_info);
@@ -896,7 +1006,9 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	TwinDispatch::Twin twin;
 	if (TwinDispatch::Enabled()) {
 		ShaderComputeInputInfo twin_info {};
-		twin_info.async_compute = async_compute;
+		twin_info.async_compute              = async_compute;
+		twin_info.dispatch_thread_dimensions = use_thread_dimensions;
+		twin_info.indirect_dispatch_threads  = use_thread_dimensions;
 		twin = TwinDispatch::LookUp(m_context, cs_regs, buffer.GetRegisters().GetShaderRegisters(),
 		                            input_info.stage.program->shader_hash, twin_info);
 	}
@@ -909,7 +1021,15 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	buffer.EndRendering();
 	census_timer.Mark(3);
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info, compute_program);
-	auto& bindings = m_compute_bindings;
+	auto&      bindings = m_compute_bindings;
+	const bool use_plan = !ChunkCensus::CheckOn() && !BufferCache::PlanBufferCheck() && PlanPresent() && PlanProgramsHold();
+	struct PlanBuffersScope {
+		bool on;
+		~PlanBuffersScope() {
+			if (on) BufferCache::SetPlanBuffers(nullptr);
+		}
+	} const plan_buffers_scope {use_plan};
+	if (plan_buffers_scope.on) PlanBuffersBegin();
 	PrepareBindings(input_info.stage, bindings);
 	census_timer.Mark(4);
 	PreparedBindings* descriptor_stage = &bindings;
@@ -918,6 +1038,7 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	if (program.info.uses_dma) {
 		m_context.PrepareBda();
 	}
+	PrepareRayQuery(m_context, input_info.stage, bindings);
 	BindSharedMemory(m_context, input_info, bindings, args_addr);
 	if (program.info.uses_image_heap) {
 		m_context.GetImageHeap().Rebind(*this);
@@ -929,9 +1050,63 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	EXIT_IF(args_buffer == nullptr || (args_offset & 3u) != 0);
 	RebindBuffers(bindings);
 	census_timer.Mark(5);
+	const auto vk_buffer = buffer.Handle();
+	PrepareNativeRayTracing(m_context, vk_buffer, cs_regs, bindings);
+	vk::Buffer     dispatch_args_handle = args_buffer->Handle();
+	vk::DeviceSize dispatch_args_offset = args_offset;
+	if (use_thread_dimensions) {
+		EnsureIndirectThreadDimsPipeline();
+		vk::MemoryBarrier pre_barrier {};
+		pre_barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite;
+		pre_barrier.dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eTransferRead;
+		vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eAllGraphics |
+		                              vk::PipelineStageFlagBits::eComputeShader |
+		                              vk::PipelineStageFlagBits::eTransfer,
+		                          vk::PipelineStageFlagBits::eComputeShader |
+		                              vk::PipelineStageFlagBits::eTransfer,
+		                          {}, 1, &pre_barrier, 0, nullptr, 0, nullptr);
+		if (program.bindings.dispatch_thread_dword != ShaderRecompiler::IR::PushData::NoStart) {
+			EXIT_IF(bindings.shader_data_buffer.buffer == nullptr);
+			const vk::BufferCopy copy {
+			    args_offset,
+			    bindings.shader_data_buffer.offset +
+			        static_cast<vk::DeviceSize>(program.bindings.dispatch_thread_dword) * sizeof(uint32_t),
+			    sizeof(vk::DispatchIndirectCommand)};
+			vk_buffer.copyBuffer(args_buffer->Handle(), bindings.shader_data_buffer.buffer, 1, &copy);
+		}
+		const auto alignment      = m_context.GetGraphics().StorageMinAlignment();
+		const auto binding_offset = Common::AlignDown(args_offset, alignment);
+		const auto binding_size   = args_offset - binding_offset + sizeof(vk::DispatchIndirectCommand);
+		const uint64_t slot_offset =
+		    static_cast<uint64_t>(m_indirect_td_cursor++ & (IndirectTdRingSlots - 1u)) * 16u;
+		const vk::DescriptorBufferInfo infos[] {
+		    {args_buffer->Handle(), binding_offset, binding_size},
+		    {m_indirect_td_ring->Handle(), 0, IndirectTdRingBytes},
+		};
+		std::array<vk::WriteDescriptorSet, 2> writes {};
+		for (uint32_t i = 0; i < writes.size(); ++i) {
+			writes[i].dstBinding      = i;
+			writes[i].descriptorCount = 1;
+			writes[i].descriptorType  = vk::DescriptorType::eStorageBuffer;
+			writes[i].pBufferInfo     = &infos[i];
+		}
+		const IndirectTdParams params {
+		    .src_word_offset = static_cast<uint32_t>((args_offset - binding_offset) / sizeof(uint32_t)),
+		    .dst_word_offset = static_cast<uint32_t>(slot_offset / sizeof(uint32_t)),
+		    .local_x         = std::max(cs_regs.cs_regs.num_thread_x, 1u),
+		    .local_y         = std::max(cs_regs.cs_regs.num_thread_y, 1u),
+		    .local_z         = std::max(cs_regs.cs_regs.num_thread_z, 1u),
+		};
+		vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, m_indirect_td_pipeline);
+		vk_buffer.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_indirect_td_pipe_layout, 0, writes);
+		vk_buffer.pushConstants(m_indirect_td_pipe_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(params),
+		                        &params);
+		vk_buffer.dispatch(1, 1, 1);
+		dispatch_args_handle = m_indirect_td_ring->Handle();
+		dispatch_args_offset = slot_offset;
+	}
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
-	const auto vk_buffer = buffer.Handle();
 	const bool has_storage_writes = bindings.shared_memory.buffer != nullptr ||
 	    HasShaderBufferWrites(input_info.stage) ||
 	    program.has_address_writes || program.info.uses_dma ||
@@ -948,25 +1123,28 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	}
 	vk::MemoryBarrier barrier {};
 	barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite;
-	barrier.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead;
+	barrier.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead |
+	                        (use_thread_dimensions ? vk::AccessFlagBits::eUniformRead : vk::AccessFlags {});
+	const auto dst_stage  = vk::PipelineStageFlagBits::eDrawIndirect |
+	                        (use_thread_dimensions ? vk::PipelineStageFlagBits::eComputeShader : vk::PipelineStageFlags {});
 	vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eAllGraphics |
 	                              vk::PipelineStageFlagBits::eComputeShader |
 	                              vk::PipelineStageFlagBits::eTransfer,
-	                          vk::PipelineStageFlagBits::eDrawIndirect, {},
+	                          dst_stage, {},
 	                          1, &barrier, 0, nullptr, 0, nullptr);
 	census_timer.Mark(6);
 	// KYTY_TRACE_REF_CAPTURE: the group counts are GPU-side: a GPU copy of the arguments goes to the capture
 	// (dispatch_args.bin).
 	if (ref_capture) {
 		RefCapture::BeforeIndirect(m_context, vk_buffer, cs_regs, input_info, program, bindings,
-		                           *input_info.stage.resources, args_buffer->Handle(), args_offset);
+		                           *input_info.stage.resources, dispatch_args_handle, dispatch_args_offset);
 	}
 	if (DebugCaptureFrame().load()) ComputeTrace::CapturePreIndirect(m_context, buffer, vk_buffer, program, *input_info.stage.resources);
 	// KYTY_DIAG_TWIN_DISPATCH: B first, between copies of what the dispatch writes; A below runs on the originals.
 	const bool twin_open =
 	    twin.program != nullptr &&
 	    TwinDispatch::Begin(m_context, vk_buffer, twin, program, pipeline, bindings, *input_info.stage.resources,
-	                        [command = vk_buffer, args = args_buffer->Handle(), offset = args_offset] {
+	                        [command = vk_buffer, args = dispatch_args_handle, offset = dispatch_args_offset] {
 		                        command.dispatchIndirect(args, offset);
 	                        });
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
@@ -974,7 +1152,7 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	if (BarrierEveryCmdEnabled()) FullMemoryBarrier(vk_buffer);
 	if (GpuTimer::LabelsEnabled()) GpuTimer::LabelBegin(vk_buffer, 'c', program.shader_hash, 1);
 	const uint32_t gpu_time = GpuTimer::BeginCommand(vk_buffer);
-	vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
+	vk_buffer.dispatchIndirect(dispatch_args_handle, dispatch_args_offset);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 	if (GpuTimer::LabelsEnabled()) GpuTimer::LabelEnd(vk_buffer);
 	if (gpu_time != ~0u) GpuTimer::EndCommand(vk_buffer, gpu_time, 'c', program.shader_hash, 1);

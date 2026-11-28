@@ -255,6 +255,16 @@ void MoveRegistersIntoCopy(CONTEXT& c, uint64_t original, uint64_t copy, uint64_
 // Runs after the thread was resumed (the lookups may take loader locks). A bad frame ends the walk (SEH).
 size_t UnwindCopiedStack(const CONTEXT& context, const uint64_t* stack, size_t words, uint64_t base, uint64_t end,
                          uint32_t* frames, size_t max_frames) {
+#if !defined(_MSC_VER)
+	static_cast<void>(context);
+	static_cast<void>(stack);
+	static_cast<void>(words);
+	static_cast<void>(base);
+	static_cast<void>(end);
+	static_cast<void>(frames);
+	static_cast<void>(max_frames);
+	return 0;
+#else
 	size_t count = 0;
 	__try {
 		CONTEXT        walk     = context;
@@ -293,6 +303,7 @@ size_t UnwindCopiedStack(const CONTEXT& context, const uint64_t* stack, size_t w
 	} __except (EXCEPTION_EXECUTE_HANDLER) {
 	}
 	return count;
+#endif
 }
 
 } // namespace

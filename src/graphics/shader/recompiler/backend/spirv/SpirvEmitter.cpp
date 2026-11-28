@@ -280,7 +280,7 @@ void SetSpirvFormattedSwitchReference(bool enabled) {
 
 std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo input_info,
                                   uint32_t push_data_start_dword, const Profile& profile,
-                                  bool emit_debug_info) {
+                                  bool emit_debug_info, bool ray_stats) {
 	using namespace Emitter;
 
 	if (program.stage != ShaderType::Compute && program.stage != ShaderType::Vertex &&
@@ -300,6 +300,7 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 	IR::ValidateProgram(program);
 	program.bindings = {.push_data_start_dword = push_data_start_dword};
 	EmitterState state(program, input_info, profile);
+	state.ray_stats = ray_stats && program.info.ray_query;
 	PlanCompactFunctionLds(state);
 	if (emit_debug_info) {
 		char name[64];

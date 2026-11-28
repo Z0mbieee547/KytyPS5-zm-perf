@@ -319,6 +319,55 @@ add_custom_command(
 	VERBATIM
 )
 list(APPEND kyty_emulator_src "${dcc_clear_shader_header}")
+
+# GPU indirect thread-dimension compute dispatch + native VK_KHR_ray_query shaders (merged from AnyKyty-Perf)
+set(dispatch_td_shader_source "${gpu_tiler_shader_dir}/dispatch_thread_dims.comp")
+set(dispatch_td_shader_spv "${gpu_tiler_generated_dir}/dispatch_thread_dims.spv")
+set(dispatch_td_shader_header "${gpu_tiler_generated_dir}/dispatch_thread_dims_spv.h")
+add_custom_command(
+	OUTPUT "${dispatch_td_shader_header}"
+	COMMAND ${CMAKE_COMMAND} -E make_directory "${gpu_tiler_generated_dir}"
+	COMMAND "${KYTY_GLSLANG_VALIDATOR}" -V --target-env vulkan1.3 -Os
+	        "-I${gpu_tiler_shader_dir}" -o "${dispatch_td_shader_spv}" "${dispatch_td_shader_source}"
+	COMMAND ${CMAKE_COMMAND} -DINPUT=${dispatch_td_shader_spv} -DOUTPUT=${dispatch_td_shader_header}
+	        -DSYMBOL=DISPATCH_THREAD_DIMS_SPV -P "${KYTY_SOURCE_DIR}/embed_spirv.cmake"
+	DEPENDS "${dispatch_td_shader_source}"
+	VERBATIM
+)
+list(APPEND kyty_emulator_src "${dispatch_td_shader_header}")
+
+set(rt_check_shader_source "${gpu_tiler_shader_dir}/rt_check_compare.comp")
+set(rt_check_shader_spv "${gpu_tiler_generated_dir}/rt_check_compare.spv")
+set(rt_check_shader_header "${gpu_tiler_generated_dir}/rt_check_compare_spv.h")
+add_custom_command(
+	OUTPUT "${rt_check_shader_header}"
+	COMMAND ${CMAKE_COMMAND} -E make_directory "${gpu_tiler_generated_dir}"
+	COMMAND "${KYTY_GLSLANG_VALIDATOR}" -V --target-env vulkan1.3 -Os
+	        "-I${gpu_tiler_shader_dir}" -o "${rt_check_shader_spv}" "${rt_check_shader_source}"
+	COMMAND ${CMAKE_COMMAND} -DINPUT=${rt_check_shader_spv} -DOUTPUT=${rt_check_shader_header}
+	        -DSYMBOL=RT_CHECK_COMPARE_SPV -P "${KYTY_SOURCE_DIR}/embed_spirv.cmake"
+	DEPENDS "${rt_check_shader_source}"
+	VERBATIM
+)
+list(APPEND kyty_emulator_src "${rt_check_shader_header}")
+
+foreach(rt_name IN ITEMS rt_tlas_walk rt_blas_walk hle_tlas hle_blas_refit)
+	set(rt_src "${gpu_tiler_shader_dir}/${rt_name}.comp")
+	set(rt_spv "${gpu_tiler_generated_dir}/${rt_name}.spv")
+	set(rt_hdr "${gpu_tiler_generated_dir}/${rt_name}_spv.h")
+	string(TOUPPER "${rt_name}_SPV" rt_sym)
+	add_custom_command(
+		OUTPUT "${rt_hdr}"
+		COMMAND ${CMAKE_COMMAND} -E make_directory "${gpu_tiler_generated_dir}"
+		COMMAND "${KYTY_GLSLANG_VALIDATOR}" -V --target-env vulkan1.3 -Os
+		        -DCACHING_PAGEBITS=14 "-I${gpu_tiler_shader_dir}" -o "${rt_spv}" "${rt_src}"
+		COMMAND ${CMAKE_COMMAND} -DINPUT=${rt_spv} -DOUTPUT=${rt_hdr}
+		        -DSYMBOL=${rt_sym} -P "${KYTY_SOURCE_DIR}/embed_spirv.cmake"
+		DEPENDS "${rt_src}" "${gpu_tiler_shader_dir}/rt_common.inc"
+		VERBATIM
+	)
+	list(APPEND kyty_emulator_src "${rt_hdr}")
+endforeach()
 list(APPEND kyty_emulator_src ${gpu_tiler_shader_headers})
 
 set(gpu_blit_generated_dir "${PROJECT_BINARY_DIR}/gpu_blit_shaders")

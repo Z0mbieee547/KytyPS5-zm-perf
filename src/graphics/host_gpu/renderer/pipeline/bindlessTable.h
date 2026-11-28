@@ -516,7 +516,9 @@ public:
 		std::array<uint32_t, 8> memo_resource {};
 		uint64_t    memo_address    = 0;
 		uint64_t    memo_size       = 0;
-		uint64_t    memo_page_sum   = 0; // DrawRepeat::ImagePageEpochSumExact
+		uint64_t    memo_page_sum      = 0; // DrawRepeat::ImagePageEpochSumExact
+		uint64_t    memo_global_epoch  = 0; // v20-global-epoch-everywhere
+		uint64_t    event_global_epoch = 0; // v20-global-epoch-everywhere
 		// Refresh events: the last refresh replayed (only touched the image; event_valid, above) for a table
 		// of this view (event_view, above); while the image's change serial and the range's page epochs stay, the next
 		// refresh would replay again.
@@ -755,6 +757,12 @@ private:
 	uint32_t                                          m_region_limit    = ShaderRecompiler::IR::WatchdogReportBase;
 	uint32_t                                          m_table_arena_end = 0; // 0 = no arena (bindless off)
 	std::unordered_map<TableKey, Table, TableKeyHash> m_tables;
+	// v15-pipeline-bindless-opt: 64-slot O(1) direct-mapped cache over m_tables (cleared on erase).
+	struct TableFastSlot {
+		TableKey key {};
+		Table*   table = nullptr;
+	};
+	std::array<TableFastSlot, 64> m_table_fast {};
 	std::vector<Table*>                               m_draw_tables;  // read by the draw being prepared
 	std::vector<std::pair<uint32_t, uint32_t>>        m_table_free;   // {start, length}, sorted, merged
 	std::vector<RetiringRange>                        m_table_retiring; // regions freed once their tick completed

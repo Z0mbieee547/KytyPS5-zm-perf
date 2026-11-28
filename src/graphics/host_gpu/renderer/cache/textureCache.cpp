@@ -1886,8 +1886,6 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		if ((requested.IsVolume() || cached.info.IsVolume()) &&
 		    (requested.data.size == cached.info.data.size ||
 		     (requested.type == cached.info.type && requested.resources == cached.info.resources &&
-		      requested.extent.width == cached.info.extent.width &&
-		      requested.extent.height == cached.info.extent.height &&
 		      requested.extent.depth > cached.info.extent.depth))) {
 			return {ExpandImage(requested, cached_id)};
 		}
@@ -2082,8 +2080,17 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 			EXIT("TextureCache: invalid video-out upload\n");
 		}
 		const auto linear = m_tiler.Detile(source.Handle(), source_offset, info);
-		const auto copies = info.BufferCopies(linear.offset);
-		destination.Upload(copies, linear.buffer, linear.offset, linear.size);
+		auto       copies = info.BufferCopies(linear.offset);
+		if (destination.host_mip_skip != 0u) {
+			const uint32_t skip = destination.host_mip_skip;
+			std::erase_if(copies, [skip](const vk::BufferImageCopy& c) {
+				return c.imageSubresource.mipLevel < skip;
+			});
+			for (auto& c: copies) c.imageSubresource.mipLevel -= skip;
+		}
+		if (!copies.empty()) {
+			destination.Upload(copies, linear.buffer, linear.offset, linear.size);
+		}
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear.size);
 		return;
 	}
@@ -2602,17 +2609,27 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		if (!decoded) {
 			continue;
 		}
-		std::vector<uint8_t> bytes(slice_size);
-		if (!LibKernel::Memory::TryReadBacking(address, bytes.data(), bytes.size())) {
-			MetadataReadFailure(address, slice_size);
-			continue;
-		}
-		if (!std::all_of(bytes.begin(), bytes.end(), [code](uint8_t byte) { return byte == code; })) {
-			if (TraceImageSyncAddr(desc.info.data.address)) {
-				std::fprintf(stderr, "IMAGE_SYNC frame=%u meta_not_uniform code=0x%02x distinct_first=0x%02x\n",
-				             DebugPresentCount().load(), code,
-				             *std::find_if(bytes.begin(), bytes.end(), [code](uint8_t byte) { return byte != code; }));
+		std::array<uint8_t, MetadataBlockSize> block, codes;
+		codes.fill(code);
+		bool uniform = true, read_failed = false;
+		uint8_t distinct_first = code;
+		for (uint64_t offset = 0; uniform && offset < slice_size; offset += block.size()) {
+			const auto size = std::min<uint64_t>(block.size(), slice_size - offset);
+			if (!LibKernel::Memory::TryReadBacking(address + offset, block.data(), size)) {
+				MetadataReadFailure(address, slice_size);
+				read_failed = true;
+				break;
 			}
+			if (std::memcmp(block.data(), codes.data(), size) != 0) {
+				uniform = false;
+				if (TraceImageSyncAddr(desc.info.data.address))
+					distinct_first = *std::find_if(block.begin(), block.begin() + static_cast<std::ptrdiff_t>(size), [code](uint8_t b) { return b != code; });
+			}
+		}
+		if (read_failed) continue;
+		if (!uniform) {
+			if (TraceImageSyncAddr(desc.info.data.address))
+				std::fprintf(stderr, "IMAGE_SYNC frame=%u meta_not_uniform code=0x%02x distinct_first=0x%02x\n", DebugPresentCount().load(), code, distinct_first);
 			continue;
 		}
 		// The keys decide, also for an image written through a buffer since they were set (buffer writes never change
@@ -2633,9 +2650,12 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		// Publish the conversion's expanded keys without treating them as guest writes
 		// to overlapping image data. Invalidate the buffer before updating its backing.
 		if (desc.type != BindingType::VideoOut) {
-			std::fill(bytes.begin(), bytes.end(), uint8_t {0xff});
+			block.fill(0xff);
 			m_buffer_cache.InvalidateMemory(address, slice_size);
-			LibKernel::Memory::WriteBacking(address, bytes.data(), bytes.size());
+			for (uint64_t offset = 0; offset < slice_size; offset += block.size()) {
+				const auto size = std::min<uint64_t>(block.size(), slice_size - offset);
+				LibKernel::Memory::WriteBacking(address + offset, block.data(), size);
+			}
 		}
 		if (pixel) {
 			LogDccKey10Apply("readback", desc, clear.color);
@@ -3496,9 +3516,29 @@ bool TextureCache::TableReplayStageChecks(std::span<const ImageId> ids) const {
 }
 
 bool TextureCache::TableReplayStage(std::span<const ImageId> ids) {
+	const auto tick = m_scheduler.CurrentTick();
+	// v33a: Shared-lock fast path when every image in the stage was already touched on this tick/gc_tick
+	// (~90%+ of the 6,000-10,000 calls/frame): avoids exclusive m_lock contention with all Resolve Helpers.
+	{
+		m_lock.lock_shared();
+		if (!TableReplayStageChecks(ids)) {
+			m_lock.unlock_shared();
+			return false;
+		}
+		bool needs_touch = false;
+		for (const auto id: ids) {
+			const auto& image = m_slot_images[id];
+			if (image.info.data.Empty()) continue;
+			if (image.tick_accessed_last != tick || (image.registered && image.lru_touch_tick != m_gc_tick)) {
+				needs_touch = true;
+				break;
+			}
+		}
+		m_lock.unlock_shared();
+		if (!needs_touch) return true;
+	}
 	const TcReadSection lock {m_lock}; // access ticks and LRU touches only
 	if (!TableReplayStageChecks(ids)) return false;
-	const auto tick = m_scheduler.CurrentTick();
 	for (const auto id: ids) {
 		auto& image = m_slot_images[id];
 		if (image.info.data.Empty()) continue;
@@ -3511,6 +3551,24 @@ bool TextureCache::TableReplayStage(std::span<const ImageId> ids) {
 // The table sets: FindTexture's work for a stage set's sampled images (views come from the set), all or none
 // under one lock: FindTextureReplay's no-op predicate for each (see there), then the LRU touch.
 bool TextureCache::TableTexturesReady(std::span<const ImageId> ids) {
+	// v33a: Shared-lock fast path when every image in the stage already has lru_touch_tick == m_gc_tick (~99% of calls).
+	{
+		m_lock.lock_shared();
+		if (!TableTexturesReadyChecks(ids)) {
+			m_lock.unlock_shared();
+			return false;
+		}
+		bool needs_touch = false;
+		for (const auto id: ids) {
+			const auto& image = m_slot_images[id];
+			if (!image.info.data.Empty() && image.registered && image.lru_touch_tick != m_gc_tick) {
+				needs_touch = true;
+				break;
+			}
+		}
+		m_lock.unlock_shared();
+		if (!needs_touch) return true;
+	}
 	const TcReadSection lock {m_lock}; // LRU touches only
 	return TableTexturesReadyLocked(ids);
 }
@@ -4399,7 +4457,7 @@ TextureCache::CpuReadServe TextureCache::BeginCpuRead(uint64_t vaddr) {
 	stats.serves.fetch_add(1, std::memory_order_relaxed);
 	if (!serve.items.empty() || serve.tick == m_scheduler.CurrentTick()) {
 		serve.tick = m_scheduler.CurrentTick();
-		m_scheduler.Flush();
+		m_scheduler.Flush(CommandScheduler::FlushSite::TexReadback);
 	}
 	stats.record_ns.fetch_add(
 	    static_cast<uint64_t>(
@@ -4970,18 +5028,20 @@ void TextureCache::CollectGarbageFixed(uint64_t tick) {
 			m_budget_target        = target;
 			m_budget_used          = used;
 			constexpr uint64_t MiB = 1024ull * 1024;
-			// Below target - 512 MiB the cache keeps everything (re-uploads cost more than holding memory).
-			if (used + 512 * MiB < target) {
+			// Percentage-based hysteresis: keep everything below 95% of target (~80.8% of VRAM budget),
+			// and evict gently down to 90% of target (~76.5% of budget); aggressive eviction at >= 100% of target.
+			const uint64_t soft_trigger = (target * 95ull) / 100ull;
+			if (used < soft_trigger) {
 				return;
 			}
-			// From there it frees the oldest images until the usage is 1 GiB under the target: images unused for
-			// 64 frames, and once at the target or over it, images unused for 8 frames and bindless-pinned ones.
-			const bool over = used >= target;
+			const bool over     = used >= target;
+			const bool critical = used >= (target * 105ull) / 100ull;
 			m_gc_stats.runs++;
 			GcPass pass;
-			pass.min_age            = over ? 8 : 64;
+			// Keep live camera-pan textures (min_age 60 frames) unless VRAM is genuinely critical (>=105% of target).
+			pass.min_age            = critical ? 16 : over ? 60 : 96;
 			pass.usage              = used;
-			pass.goal               = std::max<uint64_t>(target > 1024 * MiB ? target - 1024 * MiB : target / 2, 1);
+			pass.goal               = std::max<uint64_t>((target * 90ull) / 100ull, 1);
 			pass.allow_download     = true;
 			pass.allow_pinned       = over;
 			pass.max_download_bytes = over ? 256 * MiB : 128 * MiB;

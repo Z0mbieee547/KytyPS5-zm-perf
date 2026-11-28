@@ -13,6 +13,7 @@
 #include "common/threads.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/rayTracing.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/shaderCompiler.h"
 #include "kytyGitVersion.h"
@@ -23,6 +24,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <cwchar>
 #include <fstream>
 #include <functional>
@@ -40,7 +42,9 @@ namespace {
 
 // Defined at the end of the file: windows.h stays out of everything above.
 void LowerCurrentThreadPriority();
-void RaiseThreadPriority(std::thread& thread);
+void RaiseThreadPriority(void* worker);
+void* SpawnWorkerThread(void (*entry)(void*), void* arg);
+void JoinWorkerThread(void*& worker);
 
 // The warm list's environment fingerprint (PrecompileWarmList::Entry): XXH3 of NAME=value over the Common::ShaderEnv
 // names (common/shaderEnv.h: the settings that change what a journal record makes) that have an effective value
@@ -395,7 +399,7 @@ void WriteInput(Writer& w, const ShaderComputeInputInfo& in) {
 	for (const auto value: in.dispatch_threads_num) w.U32(value);
 	for (const auto value: in.workgroup_counts) w.U32(value);
 	for (const auto value: in.group_id) w.U32(value ? 1u : 0u);
-	w.U32(in.dispatch_thread_dimensions ? 1u : 0u);
+	w.U32((in.dispatch_thread_dimensions ? 1u : 0u) | (in.indirect_dispatch_threads ? 2u : 0u));
 	w.U32(in.lds_storage ? 1u : 0u);
 	w.U32(static_cast<uint32_t>(in.thread_ids_num));
 	w.U32(static_cast<uint32_t>(in.workgroup_register));
@@ -413,7 +417,9 @@ void ReadInput(Reader& r, ShaderComputeInputInfo& in) {
 	for (auto& value: in.dispatch_threads_num) value = r.U32();
 	for (auto& value: in.workgroup_counts) value = r.U32();
 	for (auto& value: in.group_id) value = r.U32() != 0u;
-	in.dispatch_thread_dimensions = r.U32() != 0u;
+	const uint32_t dt_flags       = r.U32();
+	in.dispatch_thread_dimensions = (dt_flags & 1u) != 0u;
+	in.indirect_dispatch_threads  = (dt_flags & 2u) != 0u;
 	in.lds_storage                = r.U32() != 0u;
 	in.thread_ids_num             = static_cast<int>(r.U32());
 	in.workgroup_register         = static_cast<int>(r.U32());
@@ -1780,6 +1786,9 @@ ShaderPrecompiler::ShaderPrecompiler(GraphicContext& graphics, vk::PipelineCache
 	std::vector<Job>  graphics_jobs;
 	std::vector<Job>  stage_jobs;
 	LoadCompute(skipped, compute_jobs);
+	std::ranges::stable_sort(compute_jobs, [&](const Job& a, const Job& b) {
+		return m_compute_records[a.record].code.size() > m_compute_records[b.record].code.size();
+	});
 	if (GraphicsEnabled()) {
 		LoadGraphics(skipped, graphics_jobs, stage_jobs);
 	}
@@ -1841,8 +1850,13 @@ void ShaderPrecompiler::Start(uint32_t requested_threads) {
 		// --precompile-threads (the launcher's precompile run).
 		threads = std::clamp(requested_threads, 1u, 64u);
 	} else if (const char* value = Common::EnvOrDefault("KYTY_SHADER_PRECOMPILE_THREADS"); value != nullptr) {
-		// Default from Common::EnvDefaults: 8 threads (6 until 8.11); 4 with KYTY_ENV_DEFAULTS=0.
-		threads = static_cast<uint32_t>(std::clamp(std::atoi(value), 0, 16));
+		// Hardware-agnostic default ("auto"): scale to half of logical cores clamped to [4, 16].
+		if (std::strcmp(value, "auto") == 0 || value[0] == '\0') {
+			const uint32_t hw = std::thread::hardware_concurrency();
+			threads = hw > 0u ? std::clamp(hw / 2u, 4u, 16u) : 8u;
+		} else {
+			threads = static_cast<uint32_t>(std::clamp(std::atoi(value), 0, 32));
+		}
 	}
 	// Only the jobs left to compile need workers (suspects and pipelines already in the driver cache are dropped).
 	const auto queued = static_cast<uint32_t>(
@@ -1861,8 +1875,18 @@ void ShaderPrecompiler::Start(uint32_t requested_threads) {
 	g_progress.threads.store(threads, std::memory_order_relaxed);
 	g_progress.done.store(threads == 0, std::memory_order_relaxed);
 	g_progress.started.store(true, std::memory_order_release);
+	struct WorkerArg {
+		ShaderPrecompiler* self;
+		uint32_t           index;
+	};
 	for (uint32_t i = 0; i < threads; i++) {
-		m_workers.emplace_back([this, i] { Worker(i); });
+		auto* arg = new WorkerArg {this, i};
+		m_workers.push_back(SpawnWorkerThread(
+		    [](void* p) {
+			    std::unique_ptr<WorkerArg> owned(static_cast<WorkerArg*>(p));
+			    owned->self->Worker(owned->index);
+		    },
+		    arg));
 	}
 }
 
@@ -1877,7 +1901,7 @@ void ShaderPrecompiler::RequestStop() {
 void ShaderPrecompiler::Stop() {
 	RequestStop();
 	for (auto& worker: m_workers) {
-		if (worker.joinable()) worker.join();
+		JoinWorkerThread(worker);
 	}
 }
 
@@ -2328,8 +2352,12 @@ bool ShaderPrecompiler::CompileModule(const PrecompileStageRecord& record, uint6
 	options.user_data   = record.user_data;
 	options.back_code   = record.back_code;
 	options.dump_ir     = Config::GetShaderLogDirection() != Config::LogDirection::Silent;
-	options.early_dump  = options.dump_ir;
-	options.dump_label  = StageLabel(record.stage);
+	options.early_dump         = options.dump_ir;
+	options.emit_debug_info    = Config::GraphicsDebugDumpEnabled();
+	options.native_ray_tracing = RayTracing::NativeTraversals();
+	options.ray_stats          = options.native_ray_tracing && Config::RayTracingStatsEnabled();
+	options.rt_oracle          = options.native_ray_tracing ? Config::RayTracingOracle() : 0u;
+	options.dump_label         = StageLabel(record.stage);
 	options.input_info  = stage_input;
 	SetStageCompileOptions(options);
 	// The profile of the GPU thread's compiles (ProgramCache: maintenance8, AMD native min/max), so a module made here is the
@@ -3309,8 +3337,37 @@ namespace {
 void LowerCurrentThreadPriority() {
 	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 }
-void RaiseThreadPriority(std::thread& thread) {
-	SetThreadPriority(static_cast<HANDLE>(thread.native_handle()), THREAD_PRIORITY_NORMAL);
+void RaiseThreadPriority(void* worker) {
+	if (worker != nullptr) {
+		SetThreadPriority(static_cast<HANDLE>(worker), THREAD_PRIORITY_NORMAL);
+	}
+}
+struct WinWorkerTrampoline {
+	void (*entry)(void*);
+	void* arg;
+};
+DWORD WINAPI WinWorkerProc(LPVOID param) {
+	std::unique_ptr<WinWorkerTrampoline> owned(static_cast<WinWorkerTrampoline*>(param));
+	owned->entry(owned->arg);
+	return 0;
+}
+void* SpawnWorkerThread(void (*entry)(void*), void* arg) {
+	constexpr SIZE_T StackSizeBytes = 16u * 1024u * 1024u;
+	auto*            trampoline     = new WinWorkerTrampoline {entry, arg};
+	HANDLE h = CreateThread(nullptr, StackSizeBytes, &WinWorkerProc, trampoline,
+	                        STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+	if (h == nullptr) {
+		delete trampoline;
+		return nullptr;
+	}
+	return static_cast<void*>(h);
+}
+void JoinWorkerThread(void*& worker) {
+	if (worker != nullptr) {
+		WaitForSingleObject(static_cast<HANDLE>(worker), INFINITE);
+		CloseHandle(static_cast<HANDLE>(worker));
+		worker = nullptr;
+	}
 }
 } // namespace
 } // namespace Libs::Graphics
@@ -3320,7 +3377,18 @@ extern char** environ; // NOLINT(readability-redundant-declaration)
 namespace Libs::Graphics {
 namespace {
 void LowerCurrentThreadPriority() {}
-void RaiseThreadPriority(std::thread& /*thread*/) {}
+void RaiseThreadPriority(void* /*worker*/) {}
+void* SpawnWorkerThread(void (*entry)(void*), void* arg) {
+	return new std::thread(entry, arg);
+}
+void JoinWorkerThread(void*& worker) {
+	if (worker != nullptr) {
+		auto* t = static_cast<std::thread*>(worker);
+		if (t->joinable()) t->join();
+		delete t;
+		worker = nullptr;
+	}
+}
 } // namespace
 } // namespace Libs::Graphics
 #endif

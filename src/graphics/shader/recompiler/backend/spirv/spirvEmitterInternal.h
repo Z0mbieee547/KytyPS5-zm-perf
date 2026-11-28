@@ -93,6 +93,37 @@ struct ImageDefinition {
 	uint32_t sampled_type = 0;
 };
 
+struct OracleLaneVariables {
+	uint32_t query         = 0;
+	uint32_t state         = 0;
+	uint32_t leaf          = 0;
+	uint32_t entry         = 0;
+	uint32_t t             = 0;
+	uint32_t blas          = 0;
+	uint32_t root          = 0;
+	uint32_t proposed      = 0;
+	uint32_t proposed_blas = 0;
+	uint32_t proposed_root = 0;
+};
+
+struct OracleVariables {
+	std::array<OracleLaneVariables, 2> lanes {};
+	std::array<uint32_t, 2>            results {};
+	uint32_t                           valid    = 0;
+	uint32_t                           context  = 0;
+	uint32_t                           header   = 0;
+	uint32_t                           tlas     = 0;
+	uint32_t                           nodes    = 0;
+	uint32_t                           slots    = 0;
+	uint32_t                           root     = 0;
+	uint32_t                           counting = 0;
+	uint32_t                           per_lane = 0;
+	uint32_t                           served   = 0;
+	uint32_t                           returned = 0;
+	uint32_t                           proposed = 0;
+	uint32_t                           resumed  = 0;
+};
+
 struct EmitterState {
 	EmitterState(IR::Program& program_, ShaderStageInputInfo input_info_, const Profile& profile_)
 	    : builder(program_.stage == ShaderType::Mesh ? 0x00010400u : 0x00010300u),
@@ -174,9 +205,43 @@ struct EmitterState {
 	uint32_t                                         indirect_raw_store_function = 0;
 	uint32_t                                         indirect_raw_store_coherent_function = 0; // GLC accesses (MemoryInfo::coherent)
 	uint32_t                                         bvh_intersect_function  = 0;
+	uint32_t                                         bvh_triangle_function   = 0;
 	uint32_t                                         bvh8_result_type       = 0; // upstream 5eab0ec73
 	uint32_t                                         bvh8_intersect_function = 0;
 	uint32_t                                         bvh_stack_function      = 0; // upstream bfd4c34b8
+	int                                              bvh_guest_lanes         = -1;
+	std::array<uint32_t, 2>                          ray_query_mirror_variables {};
+	std::array<std::array<uint32_t, 2>, 4>           ray_query_variables {};
+	std::array<std::array<uint32_t, 2>, 4>           ray_query_states {};
+	std::array<std::array<uint32_t, 2>, 4>           ray_query_nodes {};
+	std::array<std::array<uint32_t, 2>, 4>           ray_query_slots {};
+	std::array<std::array<uint32_t, 2>, 4>           ray_query_lists {};
+	std::array<std::array<uint32_t, 2>, 4>           ray_query_counts {};
+	std::array<std::array<uint32_t, 2>, 4>           ray_query_currents {};
+	std::array<std::array<uint32_t, 2>, 4>           ray_query_bases {};
+	std::array<std::array<uint32_t, 2>, 4>           ray_query_inline_records {};
+	std::array<std::array<uint32_t, 2>, 4>           ray_query_result_t {};
+	std::array<std::array<uint32_t, 2>, 4>           ray_query_result_word {};
+	std::array<std::array<uint32_t, 2>, 4>           ray_query_result_instance {};
+	std::array<std::array<uint32_t, 2>, 4>           ray_query_result_u {};
+	std::array<std::array<uint32_t, 2>, 4>           ray_query_result_v {};
+	std::array<std::array<uint32_t, 2>, 4>           ray_query_result_node {};
+	std::array<uint32_t, 4>                          ray_query_selected_instance {};
+	std::array<uint32_t, 4>                          ray_query_selected_leaf {};
+	std::array<std::array<uint32_t, 2>, 4>           ray_query_alpha {};
+	std::array<std::array<uint32_t, 2>, 4>           ray_query_alpha_cache {};
+	std::array<std::array<uint32_t, 2>, 4>           ray_query_alpha_distance {};
+	std::array<bool, 4>                              ray_query_alpha_sites {};
+	std::array<bool, 4>                              ray_query_alpha_lane {};
+	std::array<bool, 4>                              ray_query_alpha_factor {};
+	std::array<bool, 4>                              ray_query_geometry_opacity {};
+	std::array<uint32_t, 4>                          ray_query_alpha_format {};
+	const IR::Inst*                                  ray_query_alpha_sample = nullptr;
+	std::array<bool, 4>                              ray_query_alpha_entry {};
+	std::array<const IR::Inst*, 2>                   ray_query_entry_samples {};
+	OracleVariables                                  oracle;
+	bool                                             ray_stats              = false;
+	std::array<uint32_t, 4>                          ray_stats_first_half {};
 	uint32_t                                         gds_variable            = 0;
 	uint32_t                                         gds_length              = 0;
 	uint32_t                                         push_constant_variable  = 0;
@@ -277,6 +342,7 @@ uint32_t TypeStorageBufferElementPointer(EmitterState& state, uint32_t bits = 32
 // The block type of a storage buffer alias (runtime array of `bits`-bit elements), made on first use.
 uint32_t StorageBufferType(EmitterState& state, BufferDefinition& buffer, uint32_t bits);
 uint32_t TypePhysicalU32Pointer(EmitterState& state);
+uint32_t TypePhysicalU32BufferPointer(EmitterState& state);
 uint32_t TypePushConstantElementPointer(EmitterState& state);
 uint32_t TypeU32ArrayPointer(EmitterState& state, spv::StorageClass storage_class, uint32_t dwords);
 uint32_t TypeU32ElementPointer(EmitterState& state, spv::StorageClass storage_class);
@@ -821,6 +887,46 @@ void DefineBvhIntersect(EmitterState& state);
 // Upstream bfd4c34b8 / 5eab0ec73 (spirvEmitterTrinityBvh.cpp): BVH8 intersections and the BVH stack.
 void DefineTrinityBvhIntersect(EmitterState& state);
 void DefineTrinityFunctions(EmitterState& state); // spirvEmitterTrinity.cpp: the BVH stack and the BVH8 intersect
+void DeclareRayQueryVariables(EmitterState& state);
+void InitializeRayQueryVariables(EmitterState& state);
+bool ProgramUsesOracle(const IR::Program& program);
+void DeclareOracleVariables(EmitterState& state);
+void InitializeOracleVariables(EmitterState& state);
+void FlushOracleCounts(EmitterState& state);
+void EmitGuestRayCount(EmitterState& state, uint32_t count);
+void EmitRayMarkCount(EmitterState& state, uint32_t dword, uint32_t count);
+uint32_t BvhNode(EmitterState& state, uint32_t address);
+uint32_t BvhNodeWord(EmitterState& state, uint32_t block, uint32_t word);
+uint32_t EmitGuestDwordLoad(ValueEmitContext& ctx, uint32_t address);
+uint32_t EmitScalarBufferDwordLoad(ValueEmitContext& ctx, const std::array<uint32_t, 4>& vsharp,
+                                   uint32_t offset);
+uint32_t EmitFormattedBufferLoadX(ValueEmitContext& ctx, const std::array<uint32_t, 4>& vsharp,
+                                  uint32_t index);
+struct GuestObject {
+	uint32_t address = 0;
+	uint32_t host    = 0;
+	uint32_t inside  = 0;
+};
+GuestObject EmitGuestObject(ValueEmitContext& ctx, uint32_t address, uint32_t size);
+uint32_t EmitGuestObjectDword(ValueEmitContext& ctx, const GuestObject& object, uint32_t offset);
+uint32_t EmitGuestObjectDwordAt(ValueEmitContext& ctx, const GuestObject& object, uint32_t offset_id);
+std::array<uint32_t, 3> EmitTriangleIndices(ValueEmitContext& ctx, const std::array<uint32_t, 4>& vsharp,
+                                            uint32_t first);
+struct ScalarBufferObject {
+	uint32_t    size   = 0;
+	uint32_t    offset = 0;
+	GuestObject object;
+};
+void     EmitScalarBufferObject(ValueEmitContext& ctx, const std::array<uint32_t, 4>& vsharp, uint32_t offset,
+                                uint32_t size, ScalarBufferObject& object);
+uint32_t EmitScalarBufferObjectDword(ValueEmitContext& ctx, const ScalarBufferObject& object, uint32_t offset);
+bool     IsImageTableSampleLod(const EmitterState& state, const IR::Inst& inst);
+uint32_t EmitImageTableSampleLod(ValueEmitContext& ctx, const IR::Inst& sample, uint32_t key,
+                                 uint32_t u, uint32_t v, uint32_t lod);
+bool     IsImageKeySampleLod(const EmitterState& state, const IR::Inst& inst);
+uint32_t EmitImageSampleLodAtKey(ValueEmitContext& ctx, const IR::Inst& sample, uint32_t key,
+                                 uint32_t u, uint32_t v, uint32_t lod);
+
 uint32_t EmitBvhTriangle(EmitterState& state, const std::array<std::array<uint32_t, 3>, 3>& positions,
                          std::array<uint32_t, 3> origin, std::array<uint32_t, 3> direction,
                          uint32_t remap, uint32_t triangle_id, uint32_t bary);

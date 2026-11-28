@@ -29,6 +29,7 @@
 #include "graphics/host_gpu/renderer/pipeline/shaderPrecompile.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/rayTracing.h"
 #include "graphics/host_gpu/renderer/stageFLookup.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
@@ -393,7 +394,8 @@ ShaderRecompiler::Spirv::Profile ShaderCompileProfile(const GraphicContext& grap
 	return {.maintenance8           = graphics.maintenance8_enabled,
 	        .native_float_min_max   = graphics.physical_device_properties.vendorID == 0x1002u,
 	        .device_clock_period_ps = graphics.device_clock_period_ps,
-	        .robust_buffer_access   = graphics.robust_buffer_access_enabled};
+	        .robust_buffer_access   = graphics.robust_buffer_access_enabled,
+	        .ray_query              = graphics.ray_query_enabled};
 }
 
 namespace {
@@ -784,9 +786,65 @@ struct PipelineCache::ProgramCache {
 		};
 	}
 
+	static bool AsyncGraphicsVariantsEnabled() {
+		static const bool enabled = [] {
+			const char* value = std::getenv("KYTY_ASYNC_GRAPHICS_VARIANTS");
+			return value == nullptr || value[0] != '0';
+		}();
+		return enabled;
+	}
+
+	static bool StagePlanWritesMemory(const ShaderRecompiler::IR::ResourcePlan& plan,
+	                                  const ShaderRecompiler::IR::ResourceSnapshot& resources) {
+		if (!plan.resource_tracking_complete) return true;
+		if (std::ranges::any_of(plan.info.buffers, [](const auto& b) { return b.written; })) return true;
+		if (std::ranges::any_of(plan.info.images, [](const auto& img) { return img.written; })) return true;
+		return std::ranges::any_of(resources.indirect_ranges, [](const auto& r) { return r.written; });
+	}
+
+	struct PendingVariantJob {
+		const char*                                    stage_name = nullptr;
+		const char*                                    label = nullptr;
+		ShaderType                                     stage = ShaderType::Unknown;
+		uint64_t                                       shader_hash = 0;
+		std::vector<uint32_t>                          code;
+		std::vector<uint32_t>                          back_code;
+		std::vector<uint32_t>                          user_data;
+		ShaderVertexInputInfo                          vertex_input {};
+		ShaderPixelInputInfo                           pixel_input {};
+		ShaderRecompiler::IR::ResourceSpecialization   specialization;
+		std::optional<ShaderRecompiler::TranslateResult> translated;
+		uint32_t                                       push_data_start = 0;
+		bool                                           dump_ir = false;
+		bool                                           emit_debug_info = false;
+		bool                                           native_ray_tracing = false;
+		bool                                           ray_stats = false;
+		uint32_t                                       rt_oracle = 0;
+		Permutation                                    permutation;
+		double                                         compile_ms = 0.0;
+		double                                         module_ms = 0.0;
+		size_t                                         spirv_words = 0;
+		uint64_t                                       spirv_hash = 0;
+		std::atomic<bool>                              done {false};
+	};
+
+	static void ReportAsyncVariants(uint64_t queued, uint64_t ready, uint64_t skipped, size_t pending) {
+		static std::atomic<int64_t> last_ms {0};
+		if (!Common::EnvRead::PerfLines()) return;
+		const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+		                     std::chrono::steady_clock::now().time_since_epoch()).count();
+		int64_t prev = last_ms.load(std::memory_order_relaxed);
+		if (now - prev < 5000 || !last_ms.compare_exchange_strong(prev, now, std::memory_order_relaxed)) return;
+		std::fprintf(stderr, "PERF async_graphics_variants queued=%llu ready=%llu skipped=%llu pending=%zu\n",
+		             static_cast<unsigned long long>(queued), static_cast<unsigned long long>(ready),
+		             static_cast<unsigned long long>(skipped), pending);
+	}
+
 	template <typename InputInfo>
 	ShaderProgram Get(const ShaderParams& params, InputInfo& input_info,
-	                  uint32_t& push_data_cursor) {
+	                  uint32_t& push_data_cursor,
+	                  bool allow_async = false,
+	                  const std::function<void(std::function<void()>)>& enqueue_async = {}) {
 		ShaderType stage;
 		if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
 			stage = input_info.logical_stage;
@@ -809,6 +867,7 @@ struct PipelineCache::ProgramCache {
 			const DispatchSubTimer key_timer(std::is_same_v<InputInfo, ShaderComputeInputInfo> ? DispatchSub::KeyFind
 			                                                                                   : DispatchSub::GLookup);
 			BuildStageStaticKey(input_info, lookup_key.static_state);
+	AppendNativeRayTracingKey(lookup_key.stage, lookup_key.static_state);
 			entry = programs.find(lookup_key);
 		}
 		ShaderRecompiler::IR::SrtRuntime             runtime {
@@ -863,16 +922,19 @@ struct PipelineCache::ProgramCache {
 				}
 				if (!resolved) {
 					KYTY_PROFILER_BLOCK("MaterializeResources");
-					const auto walk_begin = std::chrono::steady_clock::now(); // PERF_RESOLVE_STAGES
+					const bool perf_walk  = Common::EnvRead::PerfLines();
+					const auto walk_begin = perf_walk ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 					EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(entry->second.resource_plan, runtime, out_resources,
 					                                                    out_specialization));
-					const size_t kind = std::is_same_v<InputInfo, ShaderComputeInputInfo> ? 1u : 0u;
-					g_resolve_stats.walks[kind][static_cast<size_t>(take)].fetch_add(1, std::memory_order_relaxed);
-					g_resolve_stats.walk_ns[kind][static_cast<size_t>(take)].fetch_add(
-					    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-					                              std::chrono::steady_clock::now() - walk_begin)
-					                              .count()),
-					    std::memory_order_relaxed);
+					if (perf_walk) {
+						const size_t kind = std::is_same_v<InputInfo, ShaderComputeInputInfo> ? 1u : 0u;
+						g_resolve_stats.walks[kind][static_cast<size_t>(take)].fetch_add(1, std::memory_order_relaxed);
+						g_resolve_stats.walk_ns[kind][static_cast<size_t>(take)].fetch_add(
+						    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+						                              std::chrono::steady_clock::now() - walk_begin)
+						                              .count()),
+						    std::memory_order_relaxed);
+					}
 				}
 				if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) { // KYTY_TRACE_DISPATCH_CENSUS
 					t_compute_program_path = resolved ? 3u : 2u;
@@ -925,6 +987,9 @@ struct PipelineCache::ProgramCache {
 		options.dump_ir     = Config::GetShaderLogDirection() != Config::LogDirection::Silent;
 		options.early_dump  = options.dump_ir;
 		options.emit_debug_info = Config::GraphicsDebugDumpEnabled();
+		options.native_ray_tracing = RayTracing::NativeTraversals();
+		options.ray_stats          = options.native_ray_tracing && Config::RayTracingStatsEnabled();
+		options.rt_oracle          = options.native_ray_tracing ? Config::RayTracingOracle() : 0u;
 		options.dump_label  = label;
 		options.input_info  = stage_input;
 		// User-data base and wave size by stage (KYTY_SHADER_PRECOMPILE's background compiles set theirs with it).
@@ -1090,6 +1155,137 @@ struct PipelineCache::ProgramCache {
 		                        precompiler->TakeReusedCompile(precompile_key, reuse_identity, compile_push_start,
 		                                                       entry->second.specialization, queued_dropped, reused);
 		const bool skip_translation = use_reused && !translated.has_value();
+		// Async graphics shader variant compilation (KYTY_ASYNC_GRAPHICS_VARIANTS, default 1):
+		// Offload first-time non-writing graphics stage variant compilation to background workers so
+		// brand-new open-world areas do not stall the GPU execution thread for 100-465 ms.
+		if constexpr (!std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+			if (allow_async && enqueue_async && !use_reused && !entry->second.call_source &&
+			    !StagePlanWritesMemory(entry->second.resource_plan, entry->second.Resources())) {
+				const uint64_t variant_key = precompile_key != 0
+				    ? precompile_key
+				    : PrecompileKey(stage, params.hash, params.user_data_count,
+				                    static_cast<uint32_t>(params.code.size()), lookup_key.static_state,
+				                    push_data_cursor, entry->second.specialization);
+				if (auto pending_it = pending_variants.find(variant_key); pending_it != pending_variants.end()) {
+					auto& job = *pending_it->second;
+					if (!job.done.load(std::memory_order_acquire)) {
+						async_variant_skipped++;
+						ReportAsyncVariants(async_variant_queued, async_variant_ready, async_variant_skipped,
+						                    pending_variants.size());
+						return {};
+					}
+					ShaderRecompiler::IR::NoteNullShareVariant(entry->second.resource_plan,
+					                                           entry->second.specialization);
+					job.permutation.handle.id = ++next_shader_id;
+					last_compile_ms           = job.compile_ms;
+					last_module_ms            = job.module_ms;
+					last_spirv_words          = job.spirv_words;
+					last_spirv_hash           = job.spirv_hash;
+					ChunkCensus::t_shaders++;
+					{
+						std::unique_lock append_lock(programs_mutex);
+						entry->second.permutations.push_back(std::move(job.permutation));
+					}
+					pending_variants.erase(pending_it);
+					async_variant_ready++;
+					ReportAsyncVariants(async_variant_queued, async_variant_ready, async_variant_skipped,
+					                    pending_variants.size());
+					const auto& permutation = entry->second.permutations.back();
+					input_info.stage = {.program = &permutation.program, .resources = &entry->second.Resources()};
+					permutation.program.bindings.AdvancePushData(push_data_cursor);
+					if (precompile_key != 0) {
+						RecordPrecompileStage(stage, params, input_info, compile_push_start, permutation,
+						                      precompile_key);
+					}
+					return permutation.handle;
+				}
+				auto job                = std::make_shared<PendingVariantJob>();
+				job->stage_name         = stage_name;
+				job->label              = label;
+				job->stage              = stage;
+				job->shader_hash        = params.hash;
+				job->code.assign(params.code.begin(), params.code.end());
+				job->back_code.assign(params.back_code.begin(), params.back_code.end());
+				job->user_data.assign(user_data.begin(), user_data.end());
+				if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
+					job->vertex_input       = input_info;
+					job->vertex_input.stage = {};
+				} else {
+					job->pixel_input       = input_info;
+					job->pixel_input.stage = {};
+				}
+				job->specialization     = entry->second.specialization;
+				job->push_data_start    = push_data_cursor;
+				job->dump_ir            = options.dump_ir;
+				job->emit_debug_info    = options.emit_debug_info;
+				job->native_ray_tracing = options.native_ray_tracing;
+				job->ray_stats          = options.ray_stats;
+				job->rt_oracle          = options.rt_oracle;
+				if (translated.has_value()) {
+					job->translated = std::move(*translated);
+				}
+				pending_variants.emplace(variant_key, job);
+				async_variant_queued++;
+				async_variant_skipped++;
+				ReportAsyncVariants(async_variant_queued, async_variant_ready, async_variant_skipped,
+				                    pending_variants.size());
+				const auto* prof_ptr   = &profile;
+				const auto  vk_dev     = device;
+				const bool  want_hash  = precompiler != nullptr;
+				enqueue_async([job, prof_ptr, vk_dev, want_hash] {
+					ShaderRecompiler::CompileOptions opts;
+					opts.stage              = job->stage;
+					opts.profile            = prof_ptr;
+					opts.shader_hash        = job->shader_hash;
+					opts.user_data          = job->user_data;
+					opts.back_code          = job->back_code;
+					opts.dump_ir            = job->dump_ir;
+					opts.early_dump         = job->dump_ir;
+					opts.emit_debug_info    = job->emit_debug_info;
+					opts.native_ray_tracing = job->native_ray_tracing;
+					opts.ray_stats          = job->ray_stats;
+					opts.rt_oracle          = job->rt_oracle;
+					opts.dump_label         = job->label;
+					if (job->stage == ShaderType::Pixel) {
+						opts.input_info.pixel = &job->pixel_input;
+					} else {
+						opts.input_info.vertex = &job->vertex_input;
+					}
+					SetStageCompileOptions(opts);
+					if (!job->translated.has_value()) {
+						job->translated = ShaderRecompiler::TranslateProgram(job->code, opts);
+					}
+					const auto compile_begin = std::chrono::steady_clock::now();
+					auto       result        = ShaderRecompiler::CompileProgram(
+                        std::move(*job->translated), opts, job->specialization, job->push_data_start);
+					job->translated.reset();
+					auto program     = std::move(result.program).TakeCompiledInfo();
+					job->compile_ms  = MillisecondsSince(compile_begin);
+					job->spirv_words = result.spirv.size();
+					if (want_hash) {
+						job->spirv_hash = XXH3_64bits(result.spirv.data(), result.spirv.size() * sizeof(uint32_t));
+					}
+					if (!PipelineTrace::ValidateShaderSpirv(opts.dump_label, opts.shader_hash, result.spirv,
+					                                        opts.profile->maintenance8)) {
+						PipelineTrace::DumpShaderSpirv(job->stage_name, opts.shader_hash, result.spirv);
+						EXIT("%s failed hash=0x%016" PRIx64 ": SPIR-V validation failed\n", opts.dump_label,
+						     opts.shader_hash);
+					}
+					const auto module_begin = std::chrono::steady_clock::now();
+					const auto module       = CompileSPV(result.spirv, vk_dev);
+					job->module_ms          = MillisecondsSince(module_begin);
+					EXIT_IF(module == nullptr);
+					job->permutation = {
+					    .function_code  = {},
+					    .specialization = job->specialization,
+					    .program        = std::move(program),
+					    .handle         = {.id = 0, .module = module},
+					};
+					job->done.store(true, std::memory_order_release);
+				});
+				return {};
+			}
+		}
 		if (!use_reused && !translated.has_value()) {
 			translate();
 		}
@@ -1239,6 +1435,7 @@ struct PipelineCache::ProgramCache {
 		ahead_key.user_data_count = params.user_data_count;
 		ahead_key.code_size       = static_cast<uint32_t>(params.code.size());
 		BuildStageStaticKey(input_info, ahead_key.static_state);
+	AppendNativeRayTracingKey(ahead_key.stage, ahead_key.static_state);
 		SourceEntry* entry = nullptr;
 		{
 			std::shared_lock lock(programs_mutex);
@@ -1379,6 +1576,13 @@ struct PipelineCache::ProgramCache {
 		lookup_key.static_state.reserve(MaxStaticKeyWords);
 	}
 	~ProgramCache() {
+		for (auto& [key, job]: pending_variants) {
+			(void)key;
+			if (job->done.load(std::memory_order_acquire) && job->permutation.handle.module != nullptr) {
+				graphics.device.destroyShaderModule(job->permutation.handle.module, nullptr);
+			}
+		}
+		pending_variants.clear();
 		for (const auto& [key, entry]: programs) {
 			(void)key;
 			for (const auto& permutation: entry.permutations) {
@@ -1411,7 +1615,11 @@ struct PipelineCache::ProgramCache {
 	std::unordered_map<uint64_t, PrecompileStage> precompile_stages;
 	// Inserts into `programs` and appends to a program's permutations take it exclusively (execution thread), the resolve
 	// thread's finds and permutation searches shared. The execution thread's own reads are unlocked: it is the only writer.
-	std::shared_mutex                                           programs_mutex;
+	std::unordered_map<uint64_t, std::shared_ptr<PendingVariantJob>> pending_variants;
+	uint64_t                                                         async_variant_queued  = 0;
+	uint64_t                                                         async_variant_ready   = 0;
+	uint64_t                                                         async_variant_skipped = 0;
+	std::shared_mutex                                                programs_mutex;
 };
 
 // KYTY_PERF_TABLE_ASYNC: one queued pipeline creation (GetGraphicsPipelineAsync). Its inputs are copies (the draw's
@@ -1500,6 +1708,24 @@ private:
 	std::vector<std::thread>          m_threads;
 };
 
+void AppendNativeRayTracingKey(ShaderType stage, std::vector<uint32_t>& key, bool native) {
+	if (native && stage == ShaderType::Pixel && RayTracing::NativeTraversals() && Config::RayTracingOracle() != 0) {
+		key.push_back(0x52544f00u | Config::RayTracingOracle());
+		if (Config::RayTracingStatsEnabled()) {
+			key.push_back(0x52545354u);
+		}
+	}
+	if (native && stage == ShaderType::Compute && RayTracing::NativeTraversals()) {
+		key.push_back(0x52545041u);
+		if (Config::RayTracingStatsEnabled()) {
+			key.push_back(0x52545354u);
+		}
+		if (const auto oracle = Config::RayTracingOracle(); oracle != 0) {
+			key.push_back(0x52544f00u | oracle);
+		}
+	}
+}
+
 PipelineCache::PipelineCache(GraphicContext&                         graphics,
                              ShaderRecompiler::IR::ImageHeapSource* image_heap)
     : m_graphics(graphics), m_program_cache(std::make_unique<ProgramCache>(graphics, image_heap)) {
@@ -1530,13 +1756,17 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 			                             summary);
 			return;
 		}
-		if (const auto& hints = Config::GetPrecompileImportHints(); Config::PrecompileOnly() && !hints.empty()) {
-			// --import-hints: the records found are added to the journals before the precompiler loads them.
+		if (const auto& hints = Config::GetPrecompileImportHints(); !hints.empty()) {
+			// --import-hints / KYTY_IMPORT_HINTS: the records found are added to the journals before the precompiler loads them.
 			std::string summary;
 			m_hints_failed = !PrecompileHintsImport(m_graphics, hints, Config::GetGameDir(), journal, graphics_journal,
 			                                        summary);
 			m_hints_line   = fmt::format("PRECOMPILE_HINTS kind=import status={} {}", m_hints_failed ? "failed" : "ok",
 			                             summary);
+			if (!Config::PrecompileOnly()) {
+				std::fprintf(stderr, "%s\n", m_hints_line.c_str());
+				std::fflush(stderr);
+			}
 		}
 		m_precompiler = std::make_unique<ShaderPrecompiler>(m_graphics, m_driver_cache, journal, graphics_journal,
 		                                                    m_precompiled_since_save, m_warm.get());
@@ -1546,7 +1776,8 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 
 // The renderer is complete once the GPU thread asks for a pipeline (the bindless table is built after this cache).
 void PipelineCache::StartBackgroundCompiles() {
-	if (m_precompiler == nullptr) return;
+	if (m_background_started || m_precompiler == nullptr) return;
+	m_background_started = true;
 	m_precompiler->Start();
 	// KYTY_SHADER_PRECOMPILE_WAIT (default 1, 11.11): the first time, the game waits here until the precompile of the
 	// recorded shaders is done (the window title shows its percent), so gameplay never starts while the workers still
@@ -1560,8 +1791,14 @@ void PipelineCache::StartBackgroundCompiles() {
 		return value == nullptr || value[0] != '0';
 	}();
 	if (!wait) return;
+	static const int64_t wait_limit_sec = [] {
+		const char* value = std::getenv("KYTY_SHADER_PRECOMPILE_WAIT_SEC");
+		if (value == nullptr || value[0] == '\0') return int64_t {180};
+		const long long parsed = std::strtoll(value, nullptr, 10);
+		return parsed > 0 ? static_cast<int64_t>(parsed) : int64_t {180};
+	}();
 	const auto begin = std::chrono::steady_clock::now();
-	while (m_precompiler->Busy() && std::chrono::steady_clock::now() - begin < std::chrono::seconds(180)) {
+	while (m_precompiler->Busy() && std::chrono::steady_clock::now() - begin < std::chrono::seconds(wait_limit_sec)) {
 		const auto progress = GetPrecompileProgress();
 		const int  percent  = progress.queued != 0 ? static_cast<int>(std::min<uint64_t>(99u, uint64_t {progress.finished} * 100u / progress.queued)) : 0;
 		g_precompile_wait_percent.store(percent, std::memory_order_relaxed);
@@ -1842,6 +2079,10 @@ void PipelineCache::InitializeDriverCache() {
 // session that ends abnormally keeps its compiled pipelines.
 void PipelineCache::SaveIfDue() {
 	if (m_driver_cache == nullptr) {
+		return;
+	}
+	// v15-pipeline-bindless-opt: throttle steady_clock::now() on the 70k+/s pipeline lookup hot path.
+	if ((++m_save_check_calls & 4095u) != 0u) {
 		return;
 	}
 	const auto now = std::chrono::steady_clock::now();
@@ -2190,6 +2431,8 @@ static void GraphicsProgramInputs(const GraphicContext& graphics, const HW::Vert
 	    pixel_active ? ShaderRecompiler::IR::PushData::FromEndCursor(push_data_cursor, end) : push_data_cursor;
 }
 
+namespace { uint32_t TableAsyncThreads(); }
+
 PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
     const HW::VertexShaderInfo& vertex_regs, const HW::PixelShaderInfo& pixel_regs,
     const HW::ShaderRegisters& sh, const HW::Context& context, const HW::UserConfig& user_config,
@@ -2204,11 +2447,22 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 	const bool tess_active = user_config.GetPrimType() == Prospero::PrimitiveType::kPatch;
 	GraphicsPrograms  result;
 	KYTY_PROFILER_BLOCK("GraphicsPrograms::Get");
+	const bool allow_async = ProgramCache::AsyncGraphicsVariantsEnabled() && !m_table_workers_stopped;
+	const auto enqueue_async = [this](std::function<void()> fn) {
+		if (m_table_workers == nullptr) {
+			m_table_workers = std::make_unique<TableCompileWorkers>(TableAsyncThreads());
+			std::fprintf(stderr, "PERF_TABLE_ASYNC workers=%u\n", TableAsyncThreads());
+		}
+		m_table_workers->Push(std::move(fn));
+	};
 	if (pixel_active) {
-		result.pixel = m_program_cache->Get(pixel_params, pixel_info, push_data_cursor);
+		result.pixel = m_program_cache->Get(pixel_params, pixel_info, push_data_cursor, allow_async, enqueue_async);
+		if (!result.pixel) return result;
 	}
 	for (uint32_t i = 0; i < (tess_active ? 3u : 1u); i++) {
-		result.vertex[i] = m_program_cache->Get(vertex_params[i], vertex_info[i], push_data_cursor);
+		result.vertex[i] =
+		    m_program_cache->Get(vertex_params[i], vertex_info[i], push_data_cursor, allow_async, enqueue_async);
+		if (!result.vertex[i]) return result;
 	}
 	return result;
 }
@@ -2223,7 +2477,8 @@ ShaderProgram PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs
 	input_info.lds_storage = input_info.lds_size_dwords * 4u >
 	    m_graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize;
 	input_info.compute_variant = 0;
-	uint32_t          push_data_cursor = 0;
+	uint32_t          push_data_cursor =
+	    input_info.indirect_dispatch_threads ? ShaderRecompiler::IR::PushData::NoStart : 0u;
 	return m_program_cache->Get(params, input_info, push_data_cursor);
 }
 
@@ -2236,7 +2491,8 @@ ShaderProgram PipelineCache::GetComputeProgramTwin(const HW::ComputeShaderInfo& 
 	input_info.lds_storage        = input_info.lds_size_dwords * 4u >
 	    m_graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize;
 	input_info.compute_variant = variant_xor;
-	uint32_t push_data_cursor  = 0;
+	uint32_t push_data_cursor  =
+	    input_info.indirect_dispatch_threads ? ShaderRecompiler::IR::PushData::NoStart : 0u;
 	return m_program_cache->Get(params, input_info, push_data_cursor);
 }
 
@@ -2285,14 +2541,15 @@ void PipelineCache::ResolveDispatchPrograms(RenderContext& renderer, const HW::C
 	    regs.cs_regs.user_sgpr > HW::UserSgprInfo::SGPRS_MAX || !ShaderLookupMapped(regs.cs_regs.data_addr, nullptr, nullptr)) {
 		return;
 	}
-	const bool use_thread_dimensions      = !indirect && (mode & DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0;
+	const bool use_thread_dimensions      = (mode & DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0;
 	input_info                            = {};
 	input_info.dispatch_thread_dimensions = use_thread_dimensions;
+	input_info.indirect_dispatch_threads  = indirect && use_thread_dimensions;
 	input_info.async_compute              = async_compute;
 	input_info.workgroup_counts[0]        = indirect ? 0u : groups_x;
 	input_info.workgroup_counts[1]        = indirect ? 0u : groups_y;
 	input_info.workgroup_counts[2]        = indirect ? 0u : groups_z;
-	if (use_thread_dimensions) {
+	if (!indirect && use_thread_dimensions) {
 		const uint32_t group_sizes[] = {regs.cs_regs.num_thread_x, regs.cs_regs.num_thread_y, regs.cs_regs.num_thread_z};
 		for (uint32_t axis = 0; axis < 3u; ++axis) {
 			const auto size    = std::max(group_sizes[axis], 1u);
@@ -2307,7 +2564,8 @@ void PipelineCache::ResolveDispatchPrograms(RenderContext& renderer, const HW::C
 	input_info.lds_storage     = input_info.lds_size_dwords * 4u > m_graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize;
 	input_info.compute_variant = 0;
 	results.adoptable          = !indirect;
-	uint32_t push_data_cursor  = 0;
+	uint32_t push_data_cursor  =
+	    input_info.indirect_dispatch_threads ? ShaderRecompiler::IR::PushData::NoStart : 0u;
 	m_program_cache->Resolve(renderer, params, input_info, push_data_cursor, results, program);
 	ReportResolveStats(results.count);
 }
@@ -2870,7 +3128,9 @@ struct TableAsyncStats {
 uint32_t TableAsyncThreads() {
 	static const uint32_t threads = [] {
 		const char* value = std::getenv("KYTY_PERF_TABLE_ASYNC_THREADS");
-		return value == nullptr ? 4u : static_cast<uint32_t>(std::clamp(std::atoi(value), 1, 16));
+		if (value != nullptr && value[0] != '\0') return static_cast<uint32_t>(std::clamp(std::atoi(value), 1, 16));
+		const uint32_t hw = std::thread::hardware_concurrency();
+		return hw > 0u ? std::clamp(hw / 3u, 4u, 12u) : 4u;
 	}();
 	return threads;
 }
@@ -3030,11 +3290,21 @@ PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info,
 
 	EXIT_IF(!compute_program);
 
+	// v15-pipeline-bindless-opt: O(1) 256-slot direct-mapped fast path before unordered_map lookup.
+	auto& fast_slot = m_compute_fast[static_cast<size_t>((compute_program.id * 11400714819323198485ull) >> 56)];
+	if (fast_slot.pipe != nullptr && fast_slot.id == compute_program.id) {
+		auto& found     = *fast_slot.pipe;
+		found.last_used = static_cast<uint32_t>(DebugPresentCount().load(std::memory_order_relaxed));
+		if (found.pipeline == nullptr) [[unlikely]] RecreateComputePipeline(found, input_info, compute_program);
+		return found;
+	}
+
 	if (auto iter = m_compute_pipelines.find(compute_program.id);
 	    iter != m_compute_pipelines.end()) {
 		auto& found     = *iter->second;
-		found.last_used = static_cast<uint32_t>(DebugPresentCount().load());
-		if (found.pipeline == nullptr) RecreateComputePipeline(found, input_info, compute_program);
+		fast_slot       = {compute_program.id, &found};
+		found.last_used = static_cast<uint32_t>(DebugPresentCount().load(std::memory_order_relaxed));
+		if (found.pipeline == nullptr) [[unlikely]] RecreateComputePipeline(found, input_info, compute_program);
 		return found;
 	}
 
@@ -3065,6 +3335,7 @@ PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info,
 	cached->last_used     = static_cast<uint32_t>(DebugPresentCount().load());
 	auto [iter, inserted] = m_compute_pipelines.emplace(compute_program.id, std::move(cached));
 	EXIT_IF(!inserted);
+	fast_slot = {compute_program.id, iter->second.get()};
 	// (Upstream 959bee479 checkpoints the driver cache here; ours saves it with SaveIfDue, m_pipelines_since_save.)
 
 	return *iter->second;

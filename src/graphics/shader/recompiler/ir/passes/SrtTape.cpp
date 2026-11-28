@@ -441,6 +441,25 @@ Reason Builder::Run() {
 	for (uint32_t i = 0; i < m_tape.fill_words; ++i) {
 		m_tape.fill_roots[i] = Build(m_plan.uniform_fill.values[i]);
 	}
+	const auto resolve_fusable = [&](uint32_t root) -> uint32_t {
+		if (root >= m_tape.nodes.size()) return SrtTape::None;
+		const auto* node = &m_tape.nodes[root];
+		if (node->op == SrtOp::ReadConst) {
+			if ((node->flags & SrtNode::FlagClean) != 0u) return SrtTape::None;
+			root = node->args[0];
+			if (root >= m_tape.nodes.size()) return SrtTape::None;
+			node = &m_tape.nodes[root];
+		}
+		return node->op == SrtOp::RawRead && node->args[3] != SrtTape::None ? root : SrtTape::None;
+	};
+	for (auto& slot: m_tape.slots) {
+		slot.fusable_read =
+		    (slot.flat_clean || slot.gpu_hi != SrtTape::None) ? SrtTape::None : resolve_fusable(slot.root);
+	}
+	m_tape.descriptor_fusable_reads.resize(m_tape.descriptor_roots.size());
+	for (size_t i = 0; i < m_tape.descriptor_roots.size(); ++i) {
+		m_tape.descriptor_fusable_reads[i] = resolve_fusable(m_tape.descriptor_roots[i]);
+	}
 	return m_reason;
 }
 
@@ -714,10 +733,10 @@ uint32_t SrtTapeWalker::FusableRead(uint32_t root) const {
 //    GPU-dirty decision of the ordinary-read hook covers the same page it covered per DWORD;
 //  * entries that are already memoized (or become so while the operands evaluate) end the run.
 template <typename At>
-void SrtTapeWalker::PrefetchRun(size_t count, At&& at) {
+size_t SrtTapeWalker::PrefetchRun(size_t count, At&& at) {
 	constexpr size_t MaxRun = 16;
 	const uint32_t   lead_id = at(size_t {0});
-	if (lead_id == SrtTape::None || m_memo[lead_id].generation == m_generation) return;
+	if (lead_id == SrtTape::None || m_memo[lead_id].generation == m_generation) return 0;
 	const auto&    lead     = m_tape.nodes[lead_id];
 	const uint32_t group    = lead.args[3];
 	const auto     lead_imm = static_cast<int64_t>(lead.imm);
@@ -733,16 +752,16 @@ void SrtTapeWalker::PrefetchRun(size_t count, At&& at) {
 		}
 		ids[run] = id;
 	}
-	if (run < 2u) return;
+	if (run < 2u) return 0;
 
 	// The operands, in the order ReadRaw evaluates them for the first entry.
 	const auto& handle = m_tape.nodes[lead.args[0]];
 	const bool  buffer = (lead.flags & SrtNode::FlagBuffer) != 0u;
 	uint64_t    low = 0, high = 0, offset = 0, records = 0, word3 = 0;
-	if (!Eval(handle.args[0], low) || !Eval(handle.args[1], high) || !Eval(lead.args[1], offset)) return;
+	if (!Eval(handle.args[0], low) || !Eval(handle.args[1], high) || !Eval(lead.args[1], offset)) return 0;
 	if (buffer && ((handle.flags & SrtNode::FlagHandle4) == 0u || !Eval(handle.args[2], records) ||
 	               !Eval(handle.args[3], word3))) {
-		return;
+		return 0;
 	}
 	const auto base     = ((high << 32u) | static_cast<uint32_t>(low)) & AddressMask;
 	uint64_t   address0 = 0;
@@ -768,13 +787,13 @@ void SrtTapeWalker::PrefetchRun(size_t count, At&& at) {
 		}
 		if (fused == 0u) {
 			// The null page is never read (ReadRaw's own rule); such entries stay on the single path.
-			if (address < 0x10000u) return;
+			if (address < 0x10000u) return 0;
 			address0 = address;
 		} else if (address != address0 + fused * sizeof(uint32_t) || (address >> 12u) != (address0 >> 12u)) {
 			break;
 		}
 	}
-	if (fused < 2u) return;
+	if (fused < 2u) return 0;
 
 	std::array<uint32_t, MaxRun> words;
 	// KYTY_TRACE_SRT_CLASSES: the run's class (3 when it mixes CPU-needed and shader-only words).
@@ -790,9 +809,15 @@ void SrtTapeWalker::PrefetchRun(size_t count, At&& at) {
 		m_memo[ids[index]] = {words[index], m_generation};
 	}
 	CountFusedRun(fused);
+	return fused;
 }
 
 bool SrtTapeWalker::Eval(uint32_t index, uint64_t& result) {
+	const auto& entry = m_memo[index];
+	if (entry.generation == m_generation) {
+		result = entry.value;
+		return true;
+	}
 	const auto& node = m_tape.nodes[index];
 	if (node.op == SrtOp::Imm) {
 		result = node.imm;
@@ -800,10 +825,6 @@ bool SrtTapeWalker::Eval(uint32_t index, uint64_t& result) {
 	}
 	if (node.op == SrtOp::Fail) {
 		return false;
-	}
-	if (m_memo[index].generation == m_generation) {
-		result = m_memo[index].value;
-		return true;
 	}
 	uint64_t out = 0;
 	// Failures are not memoized: the walker re-evaluates (and re-reads) them on the next request.
@@ -1234,14 +1255,20 @@ bool SrtTapeWalker::EvaluateDescriptor(uint32_t source, DescriptorValue& result)
 	}
 	result             = {};
 	result.dword_count = count;
-	const uint32_t* roots = m_tape.descriptor_roots.data() + first;
+	const uint32_t* roots         = m_tape.descriptor_roots.data() + first;
+	const uint32_t* fusable_roots = m_tape.descriptor_fusable_reads.data() + first;
+	const bool      has_clean     = m_clean_evaluator != nullptr;
+	uint32_t        prefetched_until = 0;
 	for (uint32_t index = 0; index < count; ++index) {
-		if (m_fuse) {
+		if (m_fuse && index >= prefetched_until) {
 			// The DWORDs are evaluated in this order whatever the earlier ones return (a failure aborts).
-			PrefetchRun(count - index, [&](size_t offset) { return FusableRead(roots[index + offset]); });
+			const size_t fused = PrefetchRun(count - index, [&](size_t offset) {
+				return has_clean ? fusable_roots[index + offset] : FusableRead(roots[index + offset]);
+			});
+			if (fused > 0u) prefetched_until = index + static_cast<uint32_t>(fused);
 		}
 		uint64_t wide = 0;
-		if (!Eval(m_tape.descriptor_roots[first + index], wide)) {
+		if (!Eval(roots[index], wide)) {
 			return false;
 		}
 		result.dwords[index] = static_cast<uint32_t>(wide);
@@ -1298,23 +1325,27 @@ bool SrtTapeWalker::RefreshFlatBuffer(const ResourcePlan& program, std::vector<u
 		}
 		return ok;
 	};
+	const bool has_clean = m_clean_evaluator != nullptr;
 	// The scalar read refresh(slot) evaluates through this walker (clean slots go to the clean evaluator).
-	const auto fusable = [&](uint32_t slot) {
+	const auto fusable = [&](uint32_t slot) -> uint32_t {
 		if (slot >= m_tape.slots.size()) return SrtTape::None;
 		const auto& read = m_tape.slots[slot];
-		return read.flat_clean || read.gpu_hi != SrtTape::None || read.flat_offset >= flat.size()
-		           ? SrtTape::None
-		           : FusableRead(read.root);
+		if (read.flat_offset >= flat.size()) return SrtTape::None;
+		if (has_clean) return read.fusable_read;
+		return read.flat_clean || read.gpu_hi != SrtTape::None ? SrtTape::None : FusableRead(read.root);
 	};
 	auto& scratch = program.ThreadScratch();
 	auto& active  = scratch.active_sources;
 	if (program.control_flow.empty()) {
 		active.clear();
 		flat.resize(SrtFlatWords(program));
-		const auto slot_count = static_cast<uint32_t>(program.srt_reads.size());
+		const auto slot_count       = static_cast<uint32_t>(program.srt_reads.size());
+		uint32_t   prefetched_until = 0;
 		for (uint32_t slot = 0; slot < slot_count; ++slot) {
-			if (m_fuse) {
-				PrefetchRun(slot_count - slot, [&](size_t offset) { return fusable(slot + static_cast<uint32_t>(offset)); });
+			if (m_fuse && slot >= prefetched_until) {
+				const size_t fused = PrefetchRun(
+				    slot_count - slot, [&](size_t offset) { return fusable(slot + static_cast<uint32_t>(offset)); });
+				if (fused > 0u) prefetched_until = slot + static_cast<uint32_t>(fused);
 			}
 			if (!refresh(slot)) return false;
 		}
@@ -1337,10 +1368,13 @@ bool SrtTapeWalker::RefreshFlatBuffer(const ResourcePlan& program, std::vector<u
 		visited[index] = 1u;
 		const auto& block = program.control_flow[index];
 		for (const auto source: block.sources) active[source] = 1u;
-		const auto& list = block.srt_reads;
+		const auto& list             = block.srt_reads;
+		size_t      prefetched_until = 0;
 		for (size_t position = 0; position < list.size(); ++position) {
-			if (m_fuse) {
-				PrefetchRun(list.size() - position, [&](size_t offset) { return fusable(list[position + offset]); });
+			if (m_fuse && position >= prefetched_until) {
+				const size_t fused =
+				    PrefetchRun(list.size() - position, [&](size_t offset) { return fusable(list[position + offset]); });
+				if (fused > 0u) prefetched_until = position + fused;
 			}
 			if (!refresh(list[position])) return false;
 		}

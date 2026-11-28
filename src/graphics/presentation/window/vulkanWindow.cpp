@@ -1,7 +1,9 @@
 #include <unordered_map>
 #include <mutex>
+#if !defined(ANYPS5_KYTY)
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
+#endif
 
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/gpuCheckpoints.h"
@@ -21,6 +23,7 @@
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/rayTracing.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/presentation/openxrHeadset.h"
 #include "graphics/presentation/presenter.h"
@@ -33,8 +36,6 @@
 #include "libs/controller.h"
 #include "loader/systemContent.h"
 
-#include <SDL3/SDL.h>
-#include <SDL3/SDL_vulkan.h>
 #include <algorithm>
 #include <cmath>
 #include <chrono>
@@ -142,7 +143,9 @@ static bool CheckFormat(vk::PhysicalDevice device, vk::Format format, bool tile,
 
 static uint32_t VulkanFindQueueFamily(vk::PhysicalDevice device, vk::SurfaceKHR surface) {
 	EXIT_IF(device == nullptr);
+#if !defined(ANYPS5_KYTY)
 	EXIT_IF(surface == nullptr);
+#endif
 
 	uint32_t queue_family_count = 0;
 	device.getQueueFamilyProperties(&queue_family_count, nullptr);
@@ -153,6 +156,11 @@ static uint32_t VulkanFindQueueFamily(vk::PhysicalDevice device, vk::SurfaceKHR 
 	for (uint32_t family = 0; family < queue_family_count; family++) {
 		const auto& properties             = queue_families[family];
 		vk::Bool32  presentation_supported = VK_FALSE;
+#if defined(ANYPS5_KYTY)
+		if (surface == nullptr) {
+			presentation_supported = VK_TRUE;
+		} else
+#endif
 		RequireVulkanSuccess(device.getSurfaceSupportKHR(family, surface, &presentation_supported),
 		                     "vkGetPhysicalDeviceSurfaceSupportKHR");
 
@@ -176,7 +184,9 @@ static void VulkanFindPhysicalDevice(vk::Instance instance, vk::SurfaceKHR surfa
                                      vk::PhysicalDevice& out_device, uint32_t& out_queue_family,
                                      std::string& out_rejections) {
 	EXIT_IF(instance == nullptr);
+#if !defined(ANYPS5_KYTY)
 	EXIT_IF(surface == nullptr);
+#endif
 
 	auto devices = EnumerateVulkan<vk::PhysicalDevice>(
 	    "vkEnumeratePhysicalDevices", [&](uint32_t* count, vk::PhysicalDevice* values) {
@@ -388,7 +398,11 @@ static void VulkanFindPhysicalDevice(vk::Instance instance, vk::SurfaceKHR surfa
 		}
 
 		SurfaceCapabilities candidate_capabilities;
+#if defined(ANYPS5_KYTY)
+		if (!skip_device && surface != nullptr) {
+#else
 		if (!skip_device) {
+#endif
 			GetSurfaceCapabilities(device, surface, candidate_capabilities);
 
 			if (!(candidate_capabilities.capabilities.supportedUsageFlags &
@@ -452,6 +466,14 @@ static void VulkanFindPhysicalDevice(vk::Instance instance, vk::SurfaceKHR surfa
 	if (best_device != nullptr) {
 		out_capabilities = std::move(best_capabilities);
 	}
+}
+
+bool PipelineBinaryCacheEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_PIPELINE_BINARY_CACHE");
+		return value != nullptr && value[0] != '\0' && value[0] != '0';
+	}();
+	return enabled;
 }
 
 static vk::Device VulkanCreateDevice(GraphicContext& graphics,
@@ -556,6 +578,19 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 		supported_barycentric.pNext = supported_features2.pNext;
 		supported_features2.pNext   = &supported_barycentric;
 	}
+	const bool ray_query_extensions =
+	    Config::NativeRayTracingEnabled() &&
+	    HasExtension(device_extensions, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) &&
+	    HasExtension(device_extensions, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
+	    HasExtension(device_extensions, VK_KHR_RAY_QUERY_EXTENSION_NAME);
+	vk::PhysicalDeviceAccelerationStructureFeaturesKHR supported_accel {};
+	vk::PhysicalDeviceRayQueryFeaturesKHR supported_ray_query {};
+	if (ray_query_extensions) {
+		supported_accel.pNext = supported_features2.pNext;
+		supported_features2.pNext = &supported_accel;
+		supported_ray_query.pNext = supported_features2.pNext;
+		supported_features2.pNext = &supported_ray_query;
+	}
 	physical_device.getFeatures2(&supported_features2);
 	const bool barycentric_supported =
 	    barycentric_extension && supported_barycentric.fragmentShaderBarycentric == VK_TRUE;
@@ -567,6 +602,13 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	graphics.shader_image_int64_atomics_enabled = image_atomic_int64.shaderImageInt64Atomics;
 	graphics.conditional_rendering_enabled =
 	    conditional_rendering_extension && conditional_rendering.conditionalRendering == VK_TRUE;
+	const bool ray_query_enabled =
+	    ray_query_extensions && supported_accel.accelerationStructure == VK_TRUE && supported_ray_query.rayQuery == VK_TRUE;
+	graphics.ray_query_enabled          = ray_query_enabled;
+	graphics.native_ray_tracing_enabled = ray_query_enabled;
+	LOGF("Vulkan ray query: %s, native ray tracing: %s\n", ray_query_enabled ? "true" : "false",
+	     graphics.native_ray_tracing_enabled ? "true" : "false");
+	RayTracing::SetDeviceSupport(graphics.native_ray_tracing_enabled);
 
 	auto features12 = WindowContext::RequiredVulkan12Features();
 	features12.shaderSharedInt64Atomics = supported_features12.shaderSharedInt64Atomics;
@@ -913,6 +955,53 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 		extended_dynamic_state.pNext = const_cast<void*>(create_info.pNext);
 		create_info.pNext = &extended_dynamic_state;
 	}
+	vk::PhysicalDeviceAccelerationStructureFeaturesKHR accel_features {};
+	vk::PhysicalDeviceRayQueryFeaturesKHR ray_query_features {};
+	if (ray_query_enabled) {
+		accel_features.accelerationStructure = VK_TRUE;
+		accel_features.pNext = const_cast<void*>(create_info.pNext);
+		create_info.pNext = &accel_features;
+		ray_query_features.rayQuery = VK_TRUE;
+		ray_query_features.pNext = const_cast<void*>(create_info.pNext);
+		create_info.pNext = &ray_query_features;
+	}
+	vk::PhysicalDevicePipelineBinaryFeaturesKHR pipeline_binary_features {};
+	graphics.pipeline_binary_enabled = false;
+	if (PipelineBinaryCacheEnabled() && HasExtension(enabled_extensions, VK_KHR_PIPELINE_BINARY_EXTENSION_NAME)) {
+		vk::PhysicalDevicePipelineBinaryFeaturesKHR supported_pb {};
+		vk::PhysicalDeviceFeatures2 pb_query {};
+		pb_query.pNext = &supported_pb;
+		physical_device.getFeatures2(&pb_query);
+		if (supported_pb.pipelineBinaries == VK_TRUE) {
+			pipeline_binary_features.pipelineBinaries = VK_TRUE;
+			pipeline_binary_features.pNext = const_cast<void*>(create_info.pNext);
+			create_info.pNext = &pipeline_binary_features;
+			graphics.pipeline_binary_enabled = true;
+		} else {
+			std::erase_if(enabled_extensions, [](const char* n) { return std::strcmp(n, VK_KHR_PIPELINE_BINARY_EXTENSION_NAME) == 0; });
+		}
+	}
+	LOGF("Vulkan pipeline binary cache (KYTY_PIPELINE_BINARY_CACHE=%d): %s\n", PipelineBinaryCacheEnabled() ? 1 : 0, graphics.pipeline_binary_enabled ? "enabled" : "disabled");
+	vk::PhysicalDeviceMemoryPriorityFeaturesEXT memory_priority_features {};
+	graphics.memory_priority_ext_enabled = false;
+	if (HasExtension(enabled_extensions, VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME)) {
+		vk::PhysicalDeviceMemoryPriorityFeaturesEXT supported_mp {};
+		vk::PhysicalDeviceFeatures2 mp_query {};
+		mp_query.pNext = &supported_mp;
+		physical_device.getFeatures2(&mp_query);
+		if (supported_mp.memoryPriority == VK_TRUE) {
+			memory_priority_features.memoryPriority = VK_TRUE;
+			memory_priority_features.pNext = const_cast<void*>(create_info.pNext);
+			create_info.pNext = &memory_priority_features;
+			graphics.memory_priority_ext_enabled = true;
+		} else {
+			std::erase_if(enabled_extensions, [](const char* n) {
+				return std::strcmp(n, VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME) == 0;
+			});
+		}
+	}
+	LOGF("Vulkan memory priority (VK_EXT_memory_priority): %s\n",
+	     graphics.memory_priority_ext_enabled ? "enabled" : "disabled");
 	create_info.pQueueCreateInfos       = &queue_create_info;
 	create_info.queueCreateInfoCount    = 1;
 	create_info.enabledExtensionCount   = static_cast<uint32_t>(enabled_extensions.size());
@@ -934,12 +1023,16 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 }
 
 static void VulkanGetExtensions(VulkanExtensions& r) {
+#if defined(ANYPS5_KYTY)
+	EXIT_NOT_IMPLEMENTED(r.required_extensions.empty());
+#else
 	uint32_t required_extensions_count = 0;
 
 	const char* const* extensions = SDL_Vulkan_GetInstanceExtensions(&required_extensions_count);
 	EXIT_NOT_IMPLEMENTED(extensions == nullptr);
 	EXIT_NOT_IMPLEMENTED(required_extensions_count == 0);
 	r.required_extensions.assign(extensions, extensions + required_extensions_count);
+#endif
 
 	r.available_extensions =
 	    EnumerateVulkan<vk::ExtensionProperties>( // @suppress("Ambiguous problem")
@@ -1129,22 +1222,34 @@ static void VulkanCheckInstanceVersion() {
 }
 
 void WindowContext::CreateVulkan() {
+#if !defined(ANYPS5_KYTY)
 	EXIT_IF(window == nullptr);
+#endif
 	EXIT_IF(graphic_ctx.instance != nullptr);
 	EXIT_IF(graphic_ctx.physical_device != nullptr);
 	EXIT_IF(graphic_ctx.device != nullptr);
 	EXIT_IF(surface != nullptr);
 
+#if defined(ANYPS5_KYTY)
+	auto get_instance_proc_addr = host_get_instance_proc_addr;
+	if (get_instance_proc_addr == nullptr) {
+		EXIT("Could not load Vulkan\n");
+	}
+#else
 	auto get_instance_proc_addr =
 	    reinterpret_cast<PFN_vkGetInstanceProcAddr>(SDL_Vulkan_GetVkGetInstanceProcAddr());
 	if (get_instance_proc_addr == nullptr) {
 		EXIT("Could not load Vulkan: %s\n", SDL_GetError());
 	}
+#endif
 	VULKAN_HPP_DEFAULT_DISPATCHER.init(get_instance_proc_addr);
 
 	Vr::OpenXrInit();
 
 	VulkanExtensions r;
+#if defined(ANYPS5_KYTY)
+	r.required_extensions = host_extensions;
+#endif
 	VulkanGetExtensions(r);
 	Vr::OpenXrAppendExtensions(r.required_extensions, r.available_extensions, false);
 	VulkanCheckInstanceVersion();
@@ -1237,12 +1342,14 @@ void WindowContext::CreateVulkan() {
 		}
 	}
 
+#if !defined(ANYPS5_KYTY)
 	vk::SurfaceKHR::CType native_surface = VK_NULL_HANDLE;
 	if (!SDL_Vulkan_CreateSurface(window, static_cast<vk::Instance::CType>(graphic_ctx.instance),
 	                              nullptr, &native_surface)) {
 		EXIT("Could not create a Vulkan surface");
 	}
 	surface = native_surface;
+#endif
 
 	std::vector<const char*> device_extensions = {
 	    VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME,
@@ -1335,6 +1442,9 @@ void WindowContext::CreateVulkan() {
 			device_extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 			graphic_ctx.memory_budget_ext_enabled = true;
 		}
+		if (HasExtension(available_extensions, VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME)) {
+			device_extensions.push_back(VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME);
+		}
 		// KYTY_FIX_DCC_GPU_CLEAR_CHECK / KYTY_PERF_DCC_GPU_ALL: conditional rendering for the GPU-side DCC clear
 		// check; the default device stays identical without the switches.
 		if ((Common::EnvRead::DccGpuClearCheck() != 0u || Common::EnvRead::DccGpuAll() != 0) &&
@@ -1367,6 +1477,17 @@ void WindowContext::CreateVulkan() {
 		    HasExtension(available_extensions, VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME)) {
 			device_extensions.push_back(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
 			device_extensions.push_back(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
+		}
+		if (Config::NativeRayTracingEnabled() &&
+		    HasExtension(available_extensions, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) &&
+		    HasExtension(available_extensions, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
+		    HasExtension(available_extensions, VK_KHR_RAY_QUERY_EXTENSION_NAME)) {
+			device_extensions.push_back(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+			device_extensions.push_back(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
+			device_extensions.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);
+		}
+		if (PipelineBinaryCacheEnabled() && HasExtension(available_extensions, VK_KHR_PIPELINE_BINARY_EXTENSION_NAME)) {
+			device_extensions.push_back(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME);
 		}
 		Vr::OpenXrAppendExtensions(device_extensions, available_extensions, true);
 	}
@@ -1403,12 +1524,21 @@ void WindowContext::RecreateSurface() {
 		graphic_ctx.instance.destroySurfaceKHR(surface, nullptr);
 		surface = nullptr;
 	}
+#if defined(ANYPS5_KYTY)
+	vk::SurfaceKHR::CType native_surface =
+	    host_create_surface(host_context, static_cast<vk::Instance::CType>(graphic_ctx.instance));
+	if (native_surface == VK_NULL_HANDLE) {
+		EXIT("Could not create the Vulkan surface\n");
+	}
+	surface = native_surface;
+#else
 	vk::SurfaceKHR::CType native_surface = VK_NULL_HANDLE;
 	if (!SDL_Vulkan_CreateSurface(window, static_cast<vk::Instance::CType>(graphic_ctx.instance),
 	                              nullptr, &native_surface)) {
 		EXIT("Could not recreate the Vulkan surface: %s\n", SDL_GetError());
 	}
 	surface = native_surface;
+#endif
 }
 
 WindowContext::~WindowContext() {
@@ -1438,11 +1568,13 @@ WindowContext::~WindowContext() {
 		graphic_ctx.instance        = nullptr;
 		graphic_ctx.physical_device = nullptr;
 	}
+#if !defined(ANYPS5_KYTY)
 	if (window != nullptr) {
 		SDL_DestroyWindow(window);
 		window = nullptr;
 	}
 	SDL_QuitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD);
+#endif
 }
 
 } // namespace Libs::Graphics

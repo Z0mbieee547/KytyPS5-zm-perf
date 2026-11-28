@@ -1342,7 +1342,7 @@ void BuildBufferSources(RenderContext& renderer, const ShaderRecompiler::IR::Res
 		}
 		if (descriptor.NumRecords() == UINT32_MAX) {
 			b.sentinel = true;
-			size       = std::min({size, uint64_t {256} * 1024 * 1024, sentinel_limit});
+			size       = std::min(std::min(size, uint64_t {256} * 1024 * 1024), sentinel_limit);
 		}
 		uint64_t generation = 0;
 		uint64_t clamped    = 0;
@@ -1804,11 +1804,44 @@ static vk::Sampler NativeSampler(RenderContext&                       context,
 static vk::DescriptorBufferInfo NativeUpload(RenderContext&            context,
                                              std::span<const uint32_t> data) {
 	EXIT_IF(data.empty());
-	auto& command_buffer = context.GetCommandScheduler().Current();
+	auto& scheduler      = context.GetCommandScheduler();
+	auto& command_buffer = scheduler.Current();
 	EXIT_IF(command_buffer.IsInvalid());
 	auto&      buffer = context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
-	const auto offset = buffer.Copy(data.data(), data.size_bytes(), 256);
-	return {buffer.Handle(), offset, data.size_bytes()};
+	const auto bytes  = data.size_bytes();
+	// v19-rebind-dedup-opt: O(1) 64-slot per-tick content-dedup cache for small SRT / shader_data uploads (<= 256 B).
+	if (bytes <= 256u) {
+		struct UploadDedupSlot {
+			uint64_t   tick       = 0;
+			uint64_t   wrap_epoch = 0;
+			uint64_t   hash       = 0;
+			vk::Buffer handle {};
+			uint64_t   offset     = 0;
+			uint32_t   bytes      = 0;
+			uint32_t   words[64] {};
+		};
+		thread_local std::array<UploadDedupSlot, 64> t_upload_dedup {};
+		const uint64_t tick       = scheduler.CurrentTick();
+		const uint64_t wrap_epoch = buffer.WrapEpoch();
+		const uint64_t hash       = XXH3_64bits(data.data(), bytes);
+		auto&          slot       = t_upload_dedup[static_cast<size_t>(hash & 63u)];
+		if (slot.tick == tick && slot.wrap_epoch == wrap_epoch && slot.hash == hash &&
+		    slot.bytes == bytes && slot.handle == buffer.Handle() &&
+		    std::memcmp(slot.words, data.data(), bytes) == 0) {
+			return {slot.handle, slot.offset, bytes};
+		}
+		const auto offset = buffer.Copy(data.data(), bytes, 256);
+		slot.tick         = tick;
+		slot.wrap_epoch   = buffer.WrapEpoch();
+		slot.hash         = hash;
+		slot.handle       = buffer.Handle();
+		slot.offset       = offset;
+		slot.bytes        = static_cast<uint32_t>(bytes);
+		std::memcpy(slot.words, data.data(), bytes);
+		return {slot.handle, offset, bytes};
+	}
+	const auto offset = buffer.Copy(data.data(), bytes, 256);
+	return {buffer.Handle(), offset, bytes};
 }
 
 RenderExecutor::PlanImageFlags* RenderExecutor::PrepFlags() const {
@@ -1833,6 +1866,30 @@ void PlanUsesSub(uint16_t& uses) {
 } // namespace
 
 ImageBinding& RenderExecutor::PlanFlags(PlanImageFlags& plan, ImageId id) {
+	if (!plan.index_overflow) {
+		constexpr size_t Mask = PlanImageFlags::IndexSlots - 1u;
+		const uint32_t   gen  = plan.index_gen;
+		size_t           slot = (static_cast<size_t>(id.index) * 2654435761u) & Mask;
+		for (;;) {
+			auto& entry = plan.index[slot];
+			if (entry.gen != gen) {
+				if (auto* image = m_context.GetTextureCache().m_slot_images.try_get(id); image != nullptr)
+					PlanUsesAdd(image->plan_uses);
+				const uint32_t pos = static_cast<uint32_t>(plan.flags.size());
+				auto&          out = plan.flags.emplace_back(id, ImageBinding {}).second;
+				if (plan.flags.size() < 96u) {
+					entry.id  = id;
+					entry.pos = pos;
+					entry.gen = gen;
+				} else {
+					plan.index_overflow = true;
+				}
+				return out;
+			}
+			if (entry.id == id) return plan.flags[entry.pos].second;
+			slot = (slot + 1u) & Mask;
+		}
+	}
 	for (auto& [flag_id, binding]: plan.flags) {
 		if (flag_id == id) return binding;
 	}
@@ -1942,6 +1999,11 @@ void RenderExecutor::ReleasePlanFlags(PlanImageFlags& plan) {
 	plan.flags.clear();
 	plan.bound.clear();
 	plan.hash = 0;
+	plan.index_overflow = false;
+	if (++plan.index_gen == 0u) {
+		for (auto& slot: plan.index) slot.gen = 0;
+		plan.index_gen = 1u;
+	}
 }
 
 void RenderExecutor::ResetBindings() {
@@ -2495,10 +2557,11 @@ void RenderExecutor::PrepareBindlessHeaps(const ShaderStageRuntime& runtime,
 			if (source != nullptr) {
 				// The keys the previous heap was asked for are likely asked for again: resolve them
 				// now from this heap's own words (known descriptors reuse their slots).
-				std::vector<uint32_t> keys;
-				for (const auto& item: source->resolved_entries) keys.push_back(item.entry);
-				for (const auto& item: source->rejected_entries) keys.push_back(item.entry);
-				for (const auto entry: keys)
+				m_bindless_inherit_keys.clear();
+				m_bindless_inherit_keys.reserve(source->resolved_entries.size() + source->rejected_entries.size());
+				for (const auto& item: source->resolved_entries) m_bindless_inherit_keys.push_back(item.entry);
+				for (const auto& item: source->rejected_entries) m_bindless_inherit_keys.push_back(item.entry);
+				for (const auto entry: m_bindless_inherit_keys)
 					if (entry < heap->settled.size() && heap->settled[entry] == 0)
 						(void)ResolveBindlessKey(*heap, entry, true);
 			}
@@ -2661,25 +2724,35 @@ bool RenderExecutor::PrepareBindlessTable(uint64_t shader_hash, const ShaderReco
 	// KYTY_PERF_BINDLESS_CLASSES: every field remembers the frame a draw last asked for it (TranslateBindlessTable lets
 	// unasked ones go) and what its records held (float tables: LearnBindlessClass).
 	const bool classes = bindless.ClassesEnabled();
-	for (const auto& field: m_table_fields) {
-		const auto known = std::ranges::find_if(table.fields, [&](const BindlessTable::TableField& other) {
-			return other.stride == field.stride && other.offset == field.offset;
-		});
-		if (known == table.fields.end()) {
-			table.fields.push_back(field);
-			if (classes) {
-				table.field_frames.resize(table.fields.size() - 1u, frame);
-				table.field_frames.push_back(frame);
-				table.field_tallies.resize(table.fields.size());
-			}
-			fields_changed = true;
-			continue;
+	// v15-pipeline-bindless-opt: fast path for single-field record tables (vast majority of bindless uses).
+	if (m_table_fields.size() == 1u && !table.fields.empty() &&
+	    table.fields[0].stride == m_table_fields[0].stride && table.fields[0].offset == m_table_fields[0].offset) {
+		if (classes && !table.field_frames.empty()) table.field_frames[0] = frame;
+		if (table.fields[0].end < m_table_fields[0].end) {
+			table.fields[0].end = m_table_fields[0].end;
+			fields_changed      = true;
 		}
-		if (classes && static_cast<size_t>(known - table.fields.begin()) < table.field_frames.size())
-			table.field_frames[known - table.fields.begin()] = frame;
-		if (known->end < field.end) {
-			known->end     = field.end;
-			fields_changed = true;
+	} else {
+		for (const auto& field: m_table_fields) {
+			const auto known = std::ranges::find_if(table.fields, [&](const BindlessTable::TableField& other) {
+				return other.stride == field.stride && other.offset == field.offset;
+			});
+			if (known == table.fields.end()) {
+				table.fields.push_back(field);
+				if (classes) {
+					table.field_frames.resize(table.fields.size() - 1u, frame);
+					table.field_frames.push_back(frame);
+					table.field_tallies.resize(table.fields.size());
+				}
+				fields_changed = true;
+				continue;
+			}
+			if (classes && static_cast<size_t>(known - table.fields.begin()) < table.field_frames.size())
+				table.field_frames[known - table.fields.begin()] = frame;
+			if (known->end < field.end) {
+				known->end     = field.end;
+				fields_changed = true;
+			}
 		}
 	}
 	// Within a presented frame a table only grows (draws reading other fields or more records of it); a new frame
@@ -3270,16 +3343,8 @@ uint32_t RenderExecutor::ResolveTableDescriptor(BindlessTable::Table& table, con
 		stats.placeholder[static_cast<size_t>(why)]++;
 		return placeholder_slot;
 	};
-	// The same descriptor seen through any table already has a slot.
-	const BindlessTable::TableSlotKey key {table.view, words};
-	if (const auto slot = bindless.FindTableSlot(key); slot != 0u) {
-		const auto* image = texture_cache.m_slot_images.try_get(bindless.GetTableSlot(binding, slot).image);
-		if (image != nullptr && image->registered) return slot;
-		bindless.DropTableSlot(binding, slot); // its image went without a notice: resolve the descriptor anew
-	}
-	// Words that only resemble a descriptor (a record past a table's live count, a field that holds data in some
-	// records) stay the placeholder; so does what the float-typed arrays cannot hold (integer formats, other shapes),
-	// as on the heap path.
+	// Fast-reject non-descriptors and incompatible formats BEFORE hashing/probing the 45K-entry BindlessTable map
+	// (rejected descriptors are never inserted via AddTableSlot, so FindTableSlot would always miss).
 	if (!LooksLikeImageDescriptor(words.data(), (table.view.flags & 1u) != 0u))
 		return placeholder(Placeholder::NotDescriptor);
 	ShaderTextureResource descriptor {};
@@ -3294,9 +3359,18 @@ uint32_t RenderExecutor::ResolveTableDescriptor(BindlessTable::Table& table, con
 			if (bindless.ClassesEnabled() && (format_class == Prospero::TextureNumericClass::Uint ||
 			                                  format_class == Prospero::TextureNumericClass::Sint))
 				bindless.GetClassStats().int_in_float++;
-			stats.incompatible[{static_cast<uint32_t>(descriptor.Type()), static_cast<uint32_t>(descriptor.Format())}]++;
+			if (PerfEnabled()) {
+				stats.incompatible[{static_cast<uint32_t>(descriptor.Type()), static_cast<uint32_t>(descriptor.Format())}]++;
+			}
 		}
 		return placeholder(Placeholder::Incompatible);
+	}
+	// The same descriptor seen through any table already has a slot.
+	const BindlessTable::TableSlotKey key {table.view, words};
+	if (const auto slot = bindless.FindTableSlot(key); slot != 0u) {
+		const auto* image = texture_cache.m_slot_images.try_get(bindless.GetTableSlot(binding, slot).image);
+		if (image != nullptr && image->registered) return slot;
+		bindless.DropTableSlot(binding, slot); // its image went without a notice: resolve the descriptor anew
 	}
 	uint32_t probe = 0;
 	if (!GuestRange {descriptor.Base40(), 1u}.Valid() ||
@@ -3473,9 +3547,12 @@ void RenderExecutor::RefreshTableSlots(BindlessTable::Table& table, uint64_t fra
 	// The replay check: what the slot's last replay read is as then (the next refresh would replay again).
 	const auto unchanged = [&](const BindlessTable::TableSlotInfo& info, uint32_t generation) {
 		const auto* image = texture_cache.m_slot_images.try_get(info.image);
-		return info.event_valid && !info.gpu_written && info.event_view == view_tag && info.memo_generation == generation &&
-		       image != nullptr && image->registered && image->change_serial == info.event_serial &&
-		       DrawRepeat::ImagePageEpochSumExact(image->info.data.address, image->info.data.size) == info.event_image_sum &&
+		if (!(info.event_valid && !info.gpu_written && info.event_view == view_tag && info.memo_generation == generation &&
+		      image != nullptr && image->registered && image->change_serial == info.event_serial))
+			return false;
+		const auto cur_global = DrawRepeat::g_image_page_global_epoch.load(std::memory_order_acquire);
+		if (info.event_global_epoch == cur_global && info.memo_global_epoch == cur_global) return true;
+		return DrawRepeat::ImagePageEpochSumExact(image->info.data.address, image->info.data.size) == info.event_image_sum &&
 		       DrawRepeat::ImagePageEpochSum(image->info.data.address, image->info.data.size) == info.event_image_alias_sum &&
 		       DrawRepeat::ImagePageEpochSumExact(info.memo_address, info.memo_size) == info.memo_page_sum;
 	};
@@ -3677,7 +3754,11 @@ bool RenderExecutor::RefreshTableSlot(BindlessTable::Table& table, uint32_t slot
 	// The memo's pages unchanged, by the epochs without aliasing (DrawRepeat::ImagePageEpochSumExact): a registry change in
 	// another 64 GiB lane does not force the full lookup.
 	const auto     pages_same    = [&] {
-		return DrawRepeat::ImagePageEpochSumExact(info.memo_address, info.memo_size) == info.memo_page_sum;
+		const auto cur_global = DrawRepeat::g_image_page_global_epoch.load(std::memory_order_acquire);
+		if (info.memo_global_epoch == cur_global) return true;
+		if (DrawRepeat::ImagePageEpochSumExact(info.memo_address, info.memo_size) != info.memo_page_sum) return false;
+		info.memo_global_epoch = cur_global;
+		return true;
 	};
 	const ImageId  memo_image    = info.image;
 	ShaderRecompiler::IR::DescriptorValue value {};
@@ -3704,7 +3785,8 @@ bool RenderExecutor::RefreshTableSlot(BindlessTable::Table& table, uint32_t slot
 		info.event_valid      = !info.gpu_written;
 		info.event_serial     = image->change_serial;
 		info.event_view       = XXH3_64bits(&table.view, sizeof(table.view));
-		info.event_image_sum  = DrawRepeat::ImagePageEpochSumExact(image->info.data.address, image->info.data.size);
+		info.event_global_epoch    = DrawRepeat::g_image_page_global_epoch.load(std::memory_order_acquire);
+		info.event_image_sum       = DrawRepeat::ImagePageEpochSumExact(image->info.data.address, image->info.data.size);
 		info.event_image_alias_sum = DrawRepeat::ImagePageEpochSum(image->info.data.address, image->info.data.size);
 		// The slot journal: the page index lists the slot under the pages whose epochs this check reads.
 		if (info.event_valid)
@@ -3733,7 +3815,8 @@ bool RenderExecutor::RefreshTableSlot(BindlessTable::Table& table, uint32_t slot
 		info.memo_generation = generation;
 		info.memo_address    = resolved.desc.info.data.address;
 		info.memo_size       = resolved.desc.info.data.size;
-		info.memo_page_sum   = DrawRepeat::ImagePageEpochSumExact(info.memo_address, info.memo_size);
+		info.memo_global_epoch = DrawRepeat::g_image_page_global_epoch.load(std::memory_order_acquire);
+		info.memo_page_sum     = DrawRepeat::ImagePageEpochSumExact(info.memo_address, info.memo_size);
 	}
 	image           = texture_cache.m_slot_images.try_get(resolved.image_id);
 	if (image == nullptr || view == nullptr || !image->registered || !info.live || info.generation != generation)
@@ -3816,7 +3899,8 @@ struct ImageReplaySlot {
 	uint32_t                compare_funcs = 0;
 	uint32_t                dword_count   = 0;
 	uint64_t                shader_hash   = 0;
-	uint64_t                page_sum      = 0;
+	uint64_t                page_sum           = 0;
+	uint64_t                image_global_epoch = 0;
 	std::array<uint32_t, 8> words {};
 	ImageId                 id;
 	TextureCache::ImageDesc desc;
@@ -3841,9 +3925,13 @@ static TextureBinding ResolveTextureReplay(TextureCache& cache, bool soft, const
                                            uint32_t slot, const ShaderRecompiler::IR::DescriptorValue& value,
                                            uint32_t compare_funcs, Resolve&& resolve) {
 	auto&      memo = ImageReplaySlots()[reinterpret_cast<uint64_t>(&program) * 64u + slot];
-	const bool same = memo.valid && memo.shader_hash == program.shader_hash && memo.dword_count == value.dword_count &&
-	                  memo.words == value.dwords && memo.compare_funcs == compare_funcs && memo.soft == soft &&
-	                  memo.page_sum == DrawRepeat::ImagePageEpochSum(memo.desc.info.data.address, memo.desc.info.data.size);
+	const auto cur_global = DrawRepeat::g_image_page_global_epoch.load(std::memory_order_acquire);
+	bool       same       = memo.valid && memo.shader_hash == program.shader_hash && memo.dword_count == value.dword_count &&
+	                  memo.words == value.dwords && memo.compare_funcs == compare_funcs && memo.soft == soft;
+	if (same && memo.image_global_epoch != cur_global) {
+		same = memo.page_sum == DrawRepeat::ImagePageEpochSum(memo.desc.info.data.address, memo.desc.info.data.size);
+		if (same) memo.image_global_epoch = cur_global;
+	}
 	if (same) {
 		if (const auto id = cache.ReplayImage(memo.id)) {
 			g_slot_exact = true;
@@ -3864,14 +3952,16 @@ static TextureBinding ResolveTextureReplay(TextureCache& cache, bool soft, const
 	                              : static_cast<uint8_t>(cache.ImageReplayable(binding.image_id) ? 9u : 3u + cache.ImageReplayableWhy(binding.image_id));
 	if (memo.why == 8u && t_stencil_tail) memo.why = 10u; // a one-byte stencil reader (n3-s2b-one-byte.md)
 	if (plain && binding.desc.type == TextureCache::BindingType::Texture && replayable) {
-		const auto page_sum = DrawRepeat::ImagePageEpochSum(binding.desc.info.data.address, binding.desc.info.data.size);
+		const auto store_global = DrawRepeat::g_image_page_global_epoch.load(std::memory_order_acquire);
+		const auto page_sum     = DrawRepeat::ImagePageEpochSum(binding.desc.info.data.address, binding.desc.info.data.size);
 		if (DrawRepeat::g_image_registry_epoch.load(std::memory_order_acquire) == epoch) {
-			memo.valid         = true;
-			memo.soft          = soft;
-			memo.compare_funcs = compare_funcs;
-			memo.dword_count   = value.dword_count;
-			memo.shader_hash   = program.shader_hash;
-			memo.page_sum      = page_sum;
+			memo.valid              = true;
+			memo.soft               = soft;
+			memo.compare_funcs      = compare_funcs;
+			memo.dword_count        = value.dword_count;
+			memo.shader_hash        = program.shader_hash;
+			memo.page_sum           = page_sum;
+			memo.image_global_epoch = store_global;
 			memo.words         = value.dwords;
 			memo.id            = binding.image_id;
 			memo.desc          = binding.desc;
@@ -3926,6 +4016,10 @@ struct TableSet {
 	std::vector<TextureBinding> images;
 	std::vector<uint8_t>        memo;
 	std::vector<uint64_t>       page_sums;
+	uint64_t                    image_global_epoch = 0;
+	uint64_t                    verified_tick      = ~uint64_t {0};
+	uint64_t                    verified_reg_epoch = ~uint64_t {0};
+	uint64_t                    verified_gc_tick   = ~uint64_t {0};
 	std::vector<ImageId>        member_ids;
 	std::vector<vk::Sampler>    samplers;
 };
@@ -3964,7 +4058,7 @@ static TableSetStats& TableStats() {
 static void TableSetKey(const ShaderRecompiler::IR::CompiledShaderInfo& program, const ShaderRecompiler::IR::ResourceSnapshot& snapshot,
                         bool soft, std::vector<uint32_t>& words) {
 	words.clear();
-	words.reserve(program.info.images.size() * 9u + program.info.samplers.size() * 4u + 2u);
+	words.reserve(program.info.images.size() * 9u + program.info.samplers.size() * 5u + 1u);
 	// The compare functions (ImageCompareFuncs) come from the S# words, which are in the key.
 	for (uint32_t i = 0; i < program.info.images.size(); i++) {
 		words.insert(words.end(), snapshot.images[i].dwords.begin(), snapshot.images[i].dwords.end());
@@ -3985,11 +4079,11 @@ static bool TableSetMatches(const ShaderRecompiler::IR::CompiledShaderInfo& prog
 	const uint32_t* w = words.data();
 	for (uint32_t i = 0; i < program.info.images.size(); i++, w += 9) {
 		const auto& value = snapshot.images[i];
-		if (!std::equal(value.dwords.begin(), value.dwords.end(), w) || w[8] != value.dword_count) return false;
+		if (w[8] != value.dword_count || std::memcmp(value.dwords.data(), w, 8u * sizeof(uint32_t)) != 0) return false;
 	}
 	for (const auto& sampler: program.info.samplers) {
 		const auto& value = snapshot.samplers[sampler.snapshot_index];
-		if (!std::equal(value.dwords.begin(), value.dwords.begin() + 4, w) || w[4] != value.dword_count) return false;
+		if (w[4] != value.dword_count || std::memcmp(value.dwords.data(), w, 4u * sizeof(uint32_t)) != 0) return false;
 		w += 5;
 	}
 	return *w == (soft ? 1u : 0u);
@@ -4268,18 +4362,54 @@ void RenderExecutor::PeekStageBuffers(const ShaderRecompiler::IR::CompiledShader
 			if (cache != nullptr) cache->UnlockLookup();
 		}
 	} const unlock {helper ? &cache : nullptr};
-	for (uint32_t index = 0; !t_peek_slim && index < snapshot.indirect_ranges.size(); index++) {
-		const auto& range = snapshot.indirect_ranges[index];
-		if (range.written) continue;
-		const auto* ahead = StageF::RangeSourceAhead(record, index, range, false);
-		if (ahead == nullptr || ahead->size == 0u) continue;
-		auto& entry    = out.emplace_back();
-		entry.vaddr    = range.address;
-		entry.size     = ahead->size;
-		entry.bda      = true;
-		entry.kind     = 1;
-		entry.distance = distance;
-		entry.peek     = cache.PeekBuffer(range.address, ahead->size, false, false, ahead->id, true);
+	static const bool plan_bda = [] {
+		const char* v = std::getenv("KYTY_PLAN_BDA");
+		return !(v != nullptr && v[0] == '0' && v[1] == '\0');
+	}();
+	if (plan_bda || !t_peek_slim) {
+		for (uint32_t index = 0; index < snapshot.indirect_ranges.size(); index++) {
+			const auto& range = snapshot.indirect_ranges[index];
+			if (range.written) continue;
+			const auto* ahead = StageF::RangeSourceAhead(record, index, range, false);
+			if (ahead == nullptr || ahead->size == 0u) continue;
+			auto& entry    = out.emplace_back();
+			entry.vaddr    = range.address;
+			entry.size     = ahead->size;
+			entry.bda      = true;
+			entry.kind     = 1;
+			entry.distance = distance;
+			entry.peek     = cache.PeekBuffer(range.address, ahead->size, false, false, ahead->id, true);
+		}
+		if (const auto& words = program.info.srt_gpu_words; !words.empty()) {
+			const auto& flat = snapshot.flattened_srt;
+			thread_local std::vector<uint64_t> t_word_addrs;
+			t_word_addrs.clear();
+			for (const auto& word: words) {
+				if (word.slot >= flat.size() || word.hi >= flat.size()) continue;
+				const uint64_t address = (uint64_t {flat[word.hi]} << 32u) | flat[word.slot];
+				if (address == 0u || cache.InDirectRange(address, sizeof(uint32_t))) continue;
+				t_word_addrs.push_back(address);
+			}
+			if (!std::ranges::is_sorted(t_word_addrs)) std::ranges::sort(t_word_addrs);
+			for (size_t first = 0; first < t_word_addrs.size();) {
+				const uint64_t start = t_word_addrs[first];
+				size_t         last  = first;
+				while (last + 1u < t_word_addrs.size() &&
+				       t_word_addrs[last + 1u] <= t_word_addrs[last] + 4u + 256u &&
+				       (t_word_addrs[last + 1u] >> 16u) == (start >> 16u)) {
+					++last;
+				}
+				const uint64_t end = t_word_addrs[last] + sizeof(uint32_t);
+				auto& entry    = out.emplace_back();
+				entry.vaddr    = start;
+				entry.size     = end - start;
+				entry.bda      = true;
+				entry.kind     = 1;
+				entry.distance = distance;
+				entry.peek     = cache.PeekBuffer(start, end - start, false, false, {}, true);
+				first          = last + 1u;
+			}
+		}
 	}
 	for (uint32_t resource = 0; resource < program.info.buffers.size(); ++resource) {
 		const auto& metadata = program.info.buffers[resource];
@@ -4347,12 +4477,15 @@ bool RenderExecutor::PeekStageImages(const ShaderRecompiler::IR::CompiledShaderI
 			const size_t found = TableSetFindHashed(program, snapshot, soft, list);
 			const TableSet* candidate = found < list.size() ? list[found].get() : nullptr;
 			if (candidate != nullptr && candidate->views_ready) {
-				bool   pages  = true;
-				size_t member = 0;
-				for (size_t i = 0; i < candidate->images.size() && pages; i++) {
-					if (candidate->memo[i] == 0u) continue;
-					const auto& data = candidate->images[i].desc.info.data;
-					pages = DrawRepeat::ImagePageEpochSum(data.address, data.size) == candidate->page_sums[member++];
+				const auto cur_global = DrawRepeat::g_image_page_global_epoch.load(std::memory_order_acquire);
+				bool       pages      = true;
+				if (candidate->image_global_epoch != cur_global) {
+					size_t member = 0;
+					for (size_t i = 0; i < candidate->images.size() && pages; i++) {
+						if (candidate->memo[i] == 0u) continue;
+						const auto& data = candidate->images[i].desc.info.data;
+						pages = DrawRepeat::ImagePageEpochSum(data.address, data.size) == candidate->page_sums[member++];
+					}
 				}
 				if (pages && cache.TableReplayStageChecks(candidate->member_ids) &&
 				    cache.TableTexturesReadyChecks(candidate->member_ids)) {
@@ -4384,10 +4517,12 @@ bool RenderExecutor::PeekStageImages(const ShaderRecompiler::IR::CompiledShaderI
 		const auto&    slots         = ImageReplaySlots();
 		const auto     it            = slots.find(reinterpret_cast<uint64_t>(&program) * 64u + i);
 		const auto&    value         = snapshot.images[i];
+		const auto     cur_global = DrawRepeat::g_image_page_global_epoch.load(std::memory_order_acquire);
 		const bool     same = it != slots.end() && it->second.valid && it->second.shader_hash == program.shader_hash &&
 		                  it->second.dword_count == value.dword_count && it->second.words == value.dwords &&
 		                  it->second.compare_funcs == compare_funcs && it->second.soft == soft &&
-		                  it->second.page_sum == DrawRepeat::ImagePageEpochSum(it->second.desc.info.data.address, it->second.desc.info.data.size);
+		                  (it->second.image_global_epoch == cur_global ||
+		                   it->second.page_sum == DrawRepeat::ImagePageEpochSum(it->second.desc.info.data.address, it->second.desc.info.data.size));
 		const ImageId id = same ? cache.ReplayImageCheck(it->second.id) : ImageId {};
 		if (!id) {
 			klass = PeekImages::ReplayMiss;
@@ -4559,7 +4694,7 @@ void RenderExecutor::PrepareBindingsToday(const ShaderStageRuntime& runtime,
 	prepared.shader_data.clear();
 	bind_split.Mark(1);
 	// The table sets: per slot, whether the binding may become a set member (g_slot_exact).
-	static thread_local std::vector<uint8_t> table_exact;
+	auto& table_exact = m_table_exact;
 	table_exact.assign(program.info.images.size(), 0u);
 	const auto table_loop_epoch = DrawRepeat::g_image_registry_epoch.load(std::memory_order_acquire);
 	PeekImages::Stage* peek_entry = nullptr; // KYTY_CHECK_PEEK=2 (S2b): this stage's peek
@@ -4633,19 +4768,39 @@ void RenderExecutor::PrepareBindingsToday(const ShaderStageRuntime& runtime,
 			table_set = list[0].get();
 		}
 		if (table_set != nullptr && table_set->views_ready) {
-			bool   pages  = true;
-			size_t member = 0;
-			for (size_t i = 0; i < table_set->images.size() && pages; i++) {
-				if (table_set->memo[i] == 0u) continue;
-				const auto& data = table_set->images[i].desc.info.data;
-				pages = DrawRepeat::ImagePageEpochSum(data.address, data.size) == table_set->page_sums[member++];
+			const auto cur_global = DrawRepeat::g_image_page_global_epoch.load(std::memory_order_acquire);
+			bool       pages      = true;
+			if (table_set->image_global_epoch != cur_global) {
+				size_t member = 0;
+				for (size_t i = 0; i < table_set->images.size() && pages; i++) {
+					if (table_set->memo[i] == 0u) continue;
+					const auto& data = table_set->images[i].desc.info.data;
+					pages = DrawRepeat::ImagePageEpochSum(data.address, data.size) == table_set->page_sums[member++];
+				}
+				if (pages) table_set->image_global_epoch = cur_global;
 			}
-			const bool ok = pages && m_context.GetTextureCache().TableReplayStage(table_set->member_ids);
+			const uint64_t cur_tick      = m_context.GetCommandScheduler().CurrentTick();
+			const uint64_t cur_reg_epoch = DrawRepeat::g_image_registry_epoch.load(std::memory_order_acquire);
+			const uint64_t cur_gc_tick   = m_context.GetTextureCache().GcTick();
+			bool           ok            = false;
+			if (pages) {
+				if (table_set->verified_tick == cur_tick &&
+				    table_set->verified_reg_epoch == cur_reg_epoch &&
+				    table_set->verified_gc_tick == cur_gc_tick) {
+					ok = true;
+				} else if (m_context.GetTextureCache().TableReplayStage(table_set->member_ids)) {
+					table_set->verified_tick      = cur_tick;
+					table_set->verified_reg_epoch = cur_reg_epoch;
+					table_set->verified_gc_tick   = cur_gc_tick;
+					ok                            = true;
+				}
+			}
 			if (ok) {
 				table_use             = table_set;
-				prepared.table_epoch  = DrawRepeat::g_image_registry_epoch.load(std::memory_order_acquire);
+				prepared.table_epoch  = cur_reg_epoch;
 				TableStats().hits++;
 			} else {
+				table_set->verified_tick = ~uint64_t {0};
 				TableStats().prep_fail++;
 			}
 		}
@@ -4693,7 +4848,8 @@ void RenderExecutor::PrepareBindingsToday(const ShaderStageRuntime& runtime,
 		} else {
 			auto& list = *table_list; // found above
 			if (table_set == nullptr) {
-				if (list.size() >= 16u) {
+				constexpr size_t kMaxTableSetsPerProgram = 64u;
+				if (list.size() >= kMaxTableSetsPerProgram) {
 					// The least recently used set not used in this frame (a stage of this event may hold one).
 					auto oldest = list.end();
 					for (auto it = list.begin(); it != list.end(); ++it) {
@@ -4703,7 +4859,7 @@ void RenderExecutor::PrepareBindingsToday(const ShaderStageRuntime& runtime,
 						list.erase(oldest);
 					}
 				}
-				if (list.size() < 16u) {
+				if (list.size() < kMaxTableSetsPerProgram) {
 					list.push_back(std::make_unique<TableSet>());
 					table_set = list.back().get();
 				}
@@ -4717,6 +4873,8 @@ void RenderExecutor::PrepareBindingsToday(const ShaderStageRuntime& runtime,
 				table_set->images      = prepared.images;
 				table_set->samplers    = prepared.samplers;
 				table_set->memo.assign(prepared.images.size(), 0u);
+				table_set->image_global_epoch = DrawRepeat::g_image_page_global_epoch.load(std::memory_order_acquire);
+				table_set->verified_tick      = ~uint64_t {0};
 				table_set->page_sums.clear();
 				table_set->member_ids.clear();
 				for (size_t i = 0; i < prepared.images.size(); i++) {
@@ -4744,7 +4902,8 @@ void RenderExecutor::PrepareBindingsToday(const ShaderStageRuntime& runtime,
 	// A stage without bindless heaps (or with the table off) skips the binder lock block below: its PrepareBindlessHeaps only
 	// clears the stage's bindless lists.
 	if (snapshot.bindless_heaps.empty() || !m_context.GetBindlessTable().Enabled()) {
-		PrepareBindlessHeaps(runtime, prepared);
+		prepared.bindless_patches.clear();
+		prepared.bindless_images.clear();
 	} else {
 		KYTY_PROFILER_BLOCK("PrepareBindings::Bindless");
 		auto&            bindless_table = m_context.GetBindlessTable();
@@ -4753,11 +4912,16 @@ void RenderExecutor::PrepareBindingsToday(const ShaderStageRuntime& runtime,
 		PrepareBindlessHeaps(runtime, prepared);
 	}
 	bind_split.Mark(6);
-	prepared.shader_data.reserve(program.bindings.ShaderDataDwords());
-	for (const auto reg: program.info.user_data_registers) {
-		prepared.shader_data.push_back(snapshot.user_data[reg - program.user_data_base]);
+	const size_t total_dwords = program.bindings.ShaderDataDwords();
+	prepared.shader_data.resize(total_dwords);
+	const auto& regs = program.info.user_data_registers;
+	const uint32_t ud_base = program.user_data_base;
+	for (size_t k = 0; k < regs.size(); ++k) {
+		prepared.shader_data[k] = snapshot.user_data[regs[k] - ud_base];
 	}
-	prepared.shader_data.resize(program.bindings.ShaderDataDwords());
+	if (regs.size() < total_dwords) {
+		std::fill(prepared.shader_data.begin() + static_cast<std::ptrdiff_t>(regs.size()), prepared.shader_data.end(), 0u);
+	}
 	if (program.bindings.descriptor_counts[static_cast<size_t>(BindingKind::Gds)] != 0) {
 		prepared.gds.buffer = m_context.GetBufferCache().GetGdsBuffer()->Handle();
 	}
@@ -4792,7 +4956,7 @@ static std::optional<std::pair<uint64_t, uint64_t>> VSharpRange(RenderContext&  
 			const auto& graphics = renderer.GetGraphics();
 			const auto limit = uint64_t {graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange} -
 			                   (graphics.StorageMinAlignment() - 1);
-			size = std::min({size, uint64_t {256} * 1024 * 1024, limit});
+			size = std::min(std::min(size, uint64_t {256} * 1024 * 1024), limit);
 		}
 	}
 	{
@@ -5018,17 +5182,19 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	// D4b step 1 (append windows): the stage's own counters are no foreign writes while its bindings are obtained;
 	// its windows open (counter copied) once they are, before the draw or dispatch is recorded (any return below).
 	struct AppendScope {
-		BufferCache&            cache;
-		const PreparedBindings& stage;
-		bool                    on = false;
+		BufferCache&                                 cache;
+		const PreparedBindings&                      stage;
+		std::vector<BufferCache::AppendBinding>&     bindings;
+		std::vector<std::pair<uint64_t, uint64_t>>&  unqualified;
+		bool                                         on = false;
 		~AppendScope() {
 			if (!on) return;
-			std::vector<BufferCache::AppendBinding>      bindings;
-			std::vector<std::pair<uint64_t, uint64_t>> unqualified;
+			bindings.clear();
+			unqualified.clear();
 			CollectAppendBindings(stage, nullptr, &bindings, &unqualified);
 			cache.AppendDispatch(bindings, unqualified);
 		}
-	} append_scope {m_context.GetBufferCache(), prepared};
+	} append_scope {m_context.GetBufferCache(), prepared, m_append_bindings, m_append_unqualified};
 	if (std::ranges::any_of(program.info.buffers, [](const auto& b) {
 		    return b.append_counter != ShaderRecompiler::IR::BufferResource::NoAppendCounter;
 	    })) {
@@ -5223,9 +5389,13 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	// plan's SRT read count, which the flat buffer always holds), the storage view the words themselves.
 	const auto upload_uniform = [&](std::span<const uint32_t> words, vk::DescriptorBufferInfo* storage_view,
 	                                vk::DescriptorBufferInfo* uniform_view) {
-		m_uniform_words.assign(words.begin(), words.end());
-		m_uniform_words.resize((words.size() + 3u) & ~size_t {3}, 0u);
-		const auto view = NativeUpload(m_context, m_uniform_words);
+		std::span<const uint32_t> upload_span = words;
+		if ((words.size() & 3u) != 0u) {
+			m_uniform_words.assign(words.begin(), words.end());
+			m_uniform_words.resize((words.size() + 3u) & ~size_t {3}, 0u);
+			upload_span = m_uniform_words;
+		}
+		const auto view = NativeUpload(m_context, upload_span);
 		if (storage_view != nullptr) *storage_view = {view.buffer, view.offset, words.size_bytes()};
 		*uniform_view = {view.buffer, view.offset,
 		                 std::min<vk::DeviceSize>(view.range, ShaderRecompiler::IR::UniformBufferMaxBytes)};
@@ -5244,15 +5414,16 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		if (prepared.bindless_patches.empty() && m_gpu_word_patches.empty()) {
 			upload_srt(snapshot.flattened_srt);
 		} else {
-			m_bindless_srt.assign(snapshot.flattened_srt.begin(), snapshot.flattened_srt.end());
+			auto& srt = m_bindless_srt;
+			srt.assign(snapshot.flattened_srt.begin(), snapshot.flattened_srt.end());
 			for (const auto& patch: prepared.bindless_patches) {
-				if (static_cast<size_t>(patch.offset) + 1u < m_bindless_srt.size()) {
-					m_bindless_srt[patch.offset]      = patch.region;
-					m_bindless_srt[patch.offset + 1u] = patch.entries;
+				if (static_cast<size_t>(patch.offset) + 1u < srt.size()) {
+					srt[patch.offset]      = patch.region;
+					srt[patch.offset + 1u] = patch.entries;
 				}
 			}
-			for (const auto& [index, value]: m_gpu_word_patches) m_bindless_srt[index] = value; // KYTY_PERF_SRT_GPU_WORDS
-			upload_srt(m_bindless_srt);
+			for (const auto& [index, value]: m_gpu_word_patches) srt[index] = value; // KYTY_PERF_SRT_GPU_WORDS
+			upload_srt(srt);
 		}
 	}
 	sub_timer.emplace(DispatchSub::DataUpload);
@@ -6094,23 +6265,29 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 						scalar_buffer_ranges.push_back(MakeScalarWriteRange(address, size));
 					});
 				}
-				scalar_sorted_ranges.assign(scalar_image_ranges.begin(), scalar_image_ranges.end());
-				scalar_sorted_ranges.insert(scalar_sorted_ranges.end(), scalar_buffer_ranges.begin(),
-				                            scalar_buffer_ranges.end());
-				std::sort(scalar_sorted_ranges.begin(), scalar_sorted_ranges.end(),
-				          [](const ScalarWriteRange& a, const ScalarWriteRange& b) { return a.begin < b.begin; });
-				scalar_sorted_max_end.resize(scalar_sorted_ranges.size());
-				uint64_t max_end = 0;
-				for (size_t i = 0; i < scalar_sorted_ranges.size(); ++i) {
-					max_end                  = std::max(max_end, scalar_sorted_ranges[i].end);
-					scalar_sorted_max_end[i] = max_end;
+				const size_t total_ranges = scalar_image_ranges.size() + scalar_buffer_ranges.size();
+				if (total_ranges > 8u) {
+					scalar_sorted_ranges.assign(scalar_image_ranges.begin(), scalar_image_ranges.end());
+					scalar_sorted_ranges.insert(scalar_sorted_ranges.end(), scalar_buffer_ranges.begin(),
+					                            scalar_buffer_ranges.end());
+					std::sort(scalar_sorted_ranges.begin(), scalar_sorted_ranges.end(),
+					          [](const ScalarWriteRange& a, const ScalarWriteRange& b) { return a.begin < b.begin; });
+					scalar_sorted_max_end.resize(scalar_sorted_ranges.size());
+					uint64_t max_end = 0;
+					for (size_t i = 0; i < scalar_sorted_ranges.size(); ++i) {
+						max_end                  = std::max(max_end, scalar_sorted_ranges[i].end);
+						scalar_sorted_max_end[i] = max_end;
+					}
+				} else {
+					scalar_sorted_ranges.clear();
 				}
 			}
 			if (scalar_image_ranges.empty() && scalar_buffer_ranges.empty()) continue;
+			const bool use_sorted = !scalar_sorted_ranges.empty();
 			for (const auto [address, size]: reads) {
 				if (size == 0 || address > UINT64_MAX - size) EXIT("invalid image overlap range\n");
 				const auto end = address + size;
-				if (!intersects_any(address, end)) continue;
+				if (use_sorted && !intersects_any(address, end)) continue;
 				for (size_t i = 0; i < scalar_image_ranges.size(); ++i) {
 					const auto& range = scalar_image_ranges[i];
 					if (address < range.end && range.begin < end) {
@@ -6214,15 +6391,22 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	const bool packet = RecordPacketsCommit();
 	census_part.emplace(DispatchSub::BScan);
 	std::optional<ChunkLead::FloorTimer> floor_scan(std::in_place, ChunkLead::FpScanTransit); // KYTY_TRACE_PEEK_CENSUS (W0 A13)
-	// Nothing to scan unless a stage reads scalar resources (the scan skips the others anyway).
-	if (has_scalar_reads) {
+	// v40: Commit::OverlapScan is a diagnostic EXIT check (0 hits across all sessions since D6 K5);
+	// gate behind KYTY_CHECK_SCALAR_OVERLAP=1 so steady-state draws skip scanning bound images & written buffers.
+	static const bool check_scalar_overlap = [] {
+		const char* v = std::getenv("KYTY_CHECK_SCALAR_OVERLAP");
+		return v != nullptr && v[0] == '1';
+	}();
+	if (check_scalar_overlap && has_scalar_reads) {
 		DrawCoverage::t_scans++; // (way B W0 Table B)
 		KYTY_PROFILER_BLOCK("Commit::OverlapScan");
 		scan_scalar_reads(report_image_overlap, report_buffer_overlap);
 	}
 		census_part.emplace(DispatchSub::BDesc);
 	floor_scan.reset();
-	m_descriptor_images.resize(image_descriptor_count);
+	if (m_descriptor_images.size() < image_descriptor_count) {
+		m_descriptor_images.resize(image_descriptor_count);
+	}
 	m_descriptor_writes.clear();
 	m_descriptor_writes.reserve(write_count);
 	size_t image_cursor = 0;

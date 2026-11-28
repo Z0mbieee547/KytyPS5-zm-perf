@@ -186,9 +186,9 @@ struct RecycledImage {
 	uint64_t                              bytes      = 0;
 	std::chrono::steady_clock::time_point parked;
 };
-constexpr size_t   RecycleMaxImages = 32;
+constexpr size_t   RecycleMaxImages = 256;
 constexpr uint64_t RecycleMaxBytes  = uint64_t {512} << 20u;
-constexpr auto     RecycleMaxAge    = std::chrono::seconds(2);
+constexpr auto     RecycleMaxAge    = std::chrono::seconds(4);
 std::mutex                                g_recycle_mutex;
 std::vector<RecycledImage>                g_recycled; // oldest first
 uint64_t                                  g_recycled_bytes = 0;
@@ -299,11 +299,38 @@ bool GraphicContext::CreateAllocator() {
 	if (memory_budget_ext_enabled) {
 		info.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
 	}
+	if (memory_priority_ext_enabled) {
+		info.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_PRIORITY_BIT;
+	}
 
 	const auto result = static_cast<vk::Result>(vmaCreateAllocator(&info, &allocator));
 	if (result != vk::Result::eSuccess) {
 		LOGF("vmaCreateAllocator failed: %s\n", vk::to_string(result).c_str());
 		return false;
+	}
+
+	const char* pool_env = std::getenv("KYTY_VMA_BUFFER_POOL");
+	if (pool_env == nullptr || pool_env[0] != '0') {
+		VkBufferCreateInfo probe_buf {};
+		probe_buf.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+		probe_buf.size  = 65536;
+		probe_buf.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+		                  VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+		                  VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+		                  VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+		VmaAllocationCreateInfo probe_alloc {};
+		probe_alloc.usage         = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+		probe_alloc.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+		uint32_t mem_type_idx     = 0;
+		if (vmaFindMemoryTypeIndexForBufferInfo(allocator, &probe_buf, &probe_alloc, &mem_type_idx) == VK_SUCCESS) {
+			VmaPoolCreateInfo pool_info {};
+			pool_info.memoryTypeIndex = mem_type_idx;
+			pool_info.priority        = memory_priority_ext_enabled ? 1.0f : 0.0f;
+			if (vmaCreatePool(allocator, &pool_info, &device_buffer_pool) == VK_SUCCESS) {
+				LOGF("VMA dedicated device-local buffer pool created (memType=%u, priority=%.1f)\n",
+				     mem_type_idx, pool_info.priority);
+			}
+		}
 	}
 	return true;
 }
@@ -316,6 +343,10 @@ void GraphicContext::DestroyAllocator() {
 		std::lock_guard lock(g_recycle_mutex);
 		TrimRecycled(allocator, true);
 		g_recyclable.clear();
+	}
+	if (device_buffer_pool != nullptr) {
+		vmaDestroyPool(allocator, device_buffer_pool);
+		device_buffer_pool = nullptr;
 	}
 	vmaDestroyAllocator(allocator);
 	allocator = nullptr;
@@ -378,14 +409,24 @@ void GraphicContext::GetMemoryCounts(uint64_t& device_blocks, uint64_t& device_a
 void GraphicContext::GetVramBudgetState(uint64_t& target, uint64_t& effective) const {
 	uint64_t usage = 0, budget = 0, blocks = 0, allocated = 0;
 	GetDeviceLocalMemoryStats(usage, budget, blocks, allocated);
-	constexpr uint64_t GiB   = 1024ull * 1024 * 1024;
-	const uint64_t     cap   = VramBudgetCap();
-	const uint64_t     limit = budget > 2 * GiB ? budget - GiB : budget / 2;
+	static const uint64_t headroom_pct = [] {
+		if (const char* v = std::getenv("KYTY_VRAM_HEADROOM_PCT"); v != nullptr) {
+			const auto p = std::strtoull(v, nullptr, 10);
+			if (p >= 5u && p <= 40u) return static_cast<uint64_t>(p);
+		}
+		return 15ull; // 85% target of live VK_EXT_memory_budget on any GPU
+	}();
+	const uint64_t cap   = VramBudgetCap();
+	const uint64_t limit = (budget * (100ull - headroom_pct)) / 100ull;
 	target                   = budget == 0 ? 0 : cap != 0 ? std::min(limit, cap) : limit;
 	// Free space inside VMA blocks is reused by new allocations before any block is added: eviction cannot
 	// lower it, and counting it would make the collectors evict for nothing.
-	const uint64_t empty = blocks > allocated ? blocks - allocated : 0;
-	effective            = usage > empty ? usage - empty : 0;
+	const uint64_t empty        = blocks > allocated ? blocks - allocated : 0;
+	// Keep VMA's full empty-block credit below 94% of live budget so camera pans never trigger false GC thrash,
+	// and drop the credit to 0 once real usage reaches 94% so GC always engages before 100% WDDM PCIe paging.
+	const uint64_t raw_critical = (budget * 94ull) / 100ull;
+	const uint64_t credit       = (budget != 0 && usage >= raw_critical) ? 0ull : empty;
+	effective                   = usage > credit ? usage - credit : 0;
 }
 
 
@@ -477,6 +518,12 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	VmaAllocationCreateInfo alloc_info {};
 	alloc_info.flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
 	alloc_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+	if (memory_priority_ext_enabled) {
+		const bool high_prio = bool(image_info.usage & (vk::ImageUsageFlagBits::eColorAttachment |
+		                                                vk::ImageUsageFlagBits::eDepthStencilAttachment |
+		                                                vk::ImageUsageFlagBits::eStorage));
+		alloc_info.priority = high_prio ? 1.0f : 0.5f;
+	}
 	if (relocation != nullptr) {
 		// Texture relocation: the old image's memory type (AUTO_PREFER_DEVICE may pick the BAR type), the fullest block with room
 		// (VMA walks its blocks fullest first), no new block unless the batch allows one, and never a parked image (its

@@ -608,7 +608,7 @@ void PutIndirect(Out& o, ValueOut& v, const Indirect& d) {
 
 void GetIndirect(In& i, ValueIn& v, Indirect& d) {
 	if (i.Bool()) {
-		auto& s      = d.selector.emplace();
+		auto& s      = d.selector.emplace(decltype(d.selector)::value_type{});
 		s.source     = i.U32();
 		s.stride     = i.U32();
 		s.offset     = i.U32();
@@ -618,7 +618,7 @@ void GetIndirect(In& i, ValueIn& v, Indirect& d) {
 		s.global     = i.Bool();
 		s.bitset     = i.Bool();
 		if (i.Bool()) {
-			auto& rows  = s.rows.emplace();
+			auto& rows  = s.rows.emplace(decltype(s.rows)::value_type{});
 			rows.source = i.U32();
 			rows.stride = i.U32();
 		}
@@ -626,7 +626,7 @@ void GetIndirect(In& i, ValueIn& v, Indirect& d) {
 	}
 	if (i.Bool()) d.table_maximum = i.U32();
 	if (i.Bool()) {
-		auto& t   = d.pointer_table.emplace();
+		auto& t   = d.pointer_table.emplace(decltype(d.pointer_table)::value_type{});
 		t.offset  = i.U32();
 		t.stride  = i.U32();
 		t.count   = i.U32();
@@ -762,7 +762,7 @@ bool DeserializePlan(std::span<const uint32_t> words, IR::ResourcePlan& plan) {
 	for (auto& source: plan.descriptor_sources) {
 		source.dword_count = i.U32();
 		for (auto& dword: source.dwords) dword = v();
-		if (i.Bool()) GetIndirect(i, v, source.indirect_descriptor.emplace());
+		if (i.Bool()) GetIndirect(i, v, source.indirect_descriptor.emplace(decltype(source.indirect_descriptor)::value_type{}));
 	}
 	plan.selector_groups = i.Words();
 	plan.control_flow.resize(i.Count());

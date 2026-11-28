@@ -160,6 +160,11 @@ uint32_t TypePhysicalU32Pointer(EmitterState& state) {
 	return TypePointer(state, spv::StorageClassPhysicalStorageBuffer, TypeU32(state));
 }
 
+uint32_t TypePhysicalU32BufferPointer(EmitterState& state) {
+	return TypePointer(state, spv::StorageClassPhysicalStorageBuffer,
+	                   StorageBufferType(state, state.storage_buffers[2]));
+}
+
 uint32_t TypePushConstantElementPointer(EmitterState& state) {
 	return TypePointer(state, spv::StorageClassPushConstant, TypeU32(state));
 }
@@ -268,11 +273,19 @@ void DefineDescriptors(EmitterState& state) {
 		bindings.dispatch_thread_dword = bindings.memory_offset_dword;
 		bindings.memory_offset_dword += 3u;
 	}
+	if (info.ray_query_mirror) {
+		bindings.ray_query_dword = bindings.memory_offset_dword;
+		bindings.memory_offset_dword += 2u;
+	}
 	// After the packed offsets, one dword per buffer binding holds its record stride.
 	if (buffer_count != 0u)
 		bindings.memory_stride_dword = bindings.memory_offset_dword + (buffer_count + 3u) / 4u;
+	const bool force_shader_data_ubo = state.input_info.compute != nullptr &&
+	                                   state.input_info.compute->indirect_dispatch_threads;
 	bindings.push_data_start_dword =
-	    IR::PushData::StartFor(bindings.push_data_start_dword, bindings.ShaderDataDwords());
+	    force_shader_data_ubo
+	        ? IR::PushData::NoStart
+	        : IR::PushData::StartFor(bindings.push_data_start_dword, bindings.ShaderDataDwords());
 	counts[static_cast<size_t>(Kind::ShaderData)] =
 	    bindings.ShaderDataDwords() != 0 && !bindings.UsesPushData();
 	// The ObjPrimID write: the per-draw VGT_OBJECT_ID is a push constant dword even without push shader data.
@@ -908,6 +921,7 @@ void DefineModule(EmitterState& state) {
 		state.builder.RequireCapability(spv::CapabilityStorageBuffer16BitAccess);
 	}
 	if (state.program.info.uses_dma || state.program.info.uses_image_heap ||
+	    state.program.info.ray_query_mirror ||
 	    !state.program.info.srt_gpu_words.empty()) { // KYTY_PERF_SRT_GPU_WORDS
 		state.builder.RequireCapability(spv::CapabilityInt64);
 		state.builder.RequireCapability(spv::CapabilityPhysicalStorageBufferAddresses);
@@ -948,6 +962,15 @@ void DefineModule(EmitterState& state) {
 	}
 	if (state.program.info.image_gather_extended) {
 		state.builder.RequireCapability(spv::CapabilityImageGatherExtended);
+	}
+	if (state.program.info.ray_query) {
+		state.builder.RequireExtension("SPV_KHR_ray_query");
+		state.builder.RequireCapability(spv::CapabilityRayQueryKHR);
+		state.builder.RequireCapability(spv::CapabilityGroupNonUniform);
+		state.builder.RequireCapability(spv::CapabilityGroupNonUniformArithmetic);
+	}
+	if (state.ray_stats) {
+		state.builder.RequireCapability(spv::CapabilityGroupNonUniformBallot);
 	}
 	if (state.lane_count == 2 || state.wave_pair || state.program.info.subgroup_barrier ||
 	    state.program.info.subgroup_ballot || state.program.info.subgroup_vote ||

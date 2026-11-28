@@ -1,6 +1,7 @@
 #ifndef GRAPHICS_GUEST_GPU_COMMAND_PROCESSOR_COMMAND_PROCESSOR_H
 #define GRAPHICS_GUEST_GPU_COMMAND_PROCESSOR_COMMAND_PROCESSOR_H
 
+#include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "common/assert.h"
 #include "graphics/guest_gpu/command_processor/gpuOperation.h"
 #include "graphics/guest_gpu/hardwareContext.h"
@@ -89,7 +90,9 @@ public:
 	void ApplyContextStateOperation(ContextStateOperation operation);
 
 	void            BufferInit();
-	void            BufferFlush();
+	void            BufferFlush(CommandScheduler::FlushSite site = CommandScheduler::FlushSite::Other);
+	void            BufferFlushForSlice(CommandScheduler::FlushSite site);
+	void            BufferFlushIfCoalesced(CommandScheduler::FlushSite site);
 	// An end-of-pipe interrupt was queued: its tick must be submitted (CommandScheduler::FlushForInterrupt;
 	// deferred while the GPU is busy, bounded).
 	void            BufferFlushForInterrupt();
@@ -278,7 +281,8 @@ private:
 	// Based on TheCruZ/KytyPS5-GTA 12ec19890 (commandProcessor.h), GPL-2.0.
 	template <typename T>
 	struct SnapshotRing {
-		static constexpr size_t Size = 512;
+		static constexpr size_t Size = 2048;
+		static_assert((Size & (Size - 1)) == 0, "SnapshotRing::Size must be a power of 2");
 		struct alignas(64) Slot {
 			T value;
 		};

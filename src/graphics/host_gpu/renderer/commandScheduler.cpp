@@ -25,6 +25,7 @@
 #include "graphics/host_gpu/renderer/virtualGpuClock.h"
 #include "graphics/host_gpu/renderer/waitSites.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+#include "graphics/host_gpu/renderer/cache/asyncHostCopy.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/recordPackets.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -84,11 +85,13 @@ struct AsyncSubmitPacket {
 	uint64_t          debug_submit = 0;
 	uint32_t          debug_arg[4] {};
 	uint64_t          debug_arg4 = 0;
+	uint64_t          copy_epoch = 0;
 };
 static_assert(std::is_trivially_copyable_v<AsyncSubmitPacket>);
 
 void AsyncSubmitOnWorker(const void* blob) {
 	auto packet = *static_cast<const AsyncSubmitPacket*>(blob);
+	if (packet.copy_epoch != 0) AsyncHostCopy::WaitForEpoch(packet.copy_epoch);
 	if (GpuTimer::Enabled()) GpuTimer::NoteQueueSubmit(packet.tick); // KYTY_TRACE_GPU_TIMELINE
 	const auto result = QueueSubmitLocked(*packet.graphics, packet.buffer, packet.submit);
 	if (result != vk::Result::eSuccess) {
@@ -120,11 +123,29 @@ void AsyncSubmitOnWorker(const void* blob) {
 //    instance) draws/dispatches and the GPU is still idle: at most one extra submission per such
 //    event, never in the steady draw stream.
 // Only submission points move; what each command buffer records and the order of all GPU work are unchanged.
-constexpr uint32_t SubmitEvery           = 128; // the open buffer is submitted every so many draws/dispatches
+uint32_t SubmitEveryValue() {
+	static const uint32_t val = [] {
+		if (const char* v = std::getenv("KYTY_SUBMIT_EVERY"); v != nullptr) {
+			const auto n = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+			if (n >= 64u && n <= 2048u) return n;
+		}
+		return 128u;
+	}();
+	return val;
+}
+uint32_t BatchIdleCommandsValue() {
+	static const uint32_t val = [] {
+		if (const char* v = std::getenv("KYTY_BATCH_IDLE_CMDS"); v != nullptr) {
+			const auto n = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+			if (n >= 4u && n <= 256u) return n;
+		}
+		return 8u;
+	}();
+	return val;
+}
 constexpr uint32_t BatchMaxBatches       = 8;
 constexpr uint32_t BatchInterruptPackets = 256;
 constexpr uint32_t BatchInterruptUs      = 1000;
-constexpr uint32_t BatchIdleCommands     = 8;
 
 } // namespace
 
@@ -272,9 +293,37 @@ void CommandScheduler::EndRendering() {
 	}
 }
 
-void CommandScheduler::Flush() {
+void CommandScheduler::Flush(FlushSite site) {
+	m_flush_site = site;
 	SubmitInfo submit;
 	Flush(submit);
+}
+
+void CommandScheduler::FlushForSlice(FlushSite site) {
+	static const bool coalesce = [] {
+		const char* v = std::getenv("KYTY_SLICE_COALESCE");
+		return v == nullptr || v[0] != '0';
+	}();
+	if (!coalesce) {
+		Flush(site);
+		return;
+	}
+	if (!Active() || m_command.IsInvalid()) return;
+	if (GpuIdle() || m_commands_since_submit >= SubmitEveryValue()) {
+		Flush(site);
+		return;
+	}
+	m_slice_coalesced_pending = true;
+	if (PerfEnabled()) {
+		m_perf_coalesced_slices.fetch_add(1, std::memory_order_relaxed);
+	}
+}
+
+void CommandScheduler::FlushIfCoalesced(FlushSite site) {
+	if (!m_slice_coalesced_pending) return;
+	m_slice_coalesced_pending = false;
+	if (!Active() || m_command.IsInvalid()) return;
+	Flush(site);
 }
 
 void CommandScheduler::Flush(SubmitInfo& submit) {
@@ -283,6 +332,7 @@ void CommandScheduler::Flush(SubmitInfo& submit) {
 }
 
 void CommandScheduler::FlushAndWait() {
+	m_flush_site = FlushSite::FlushAndWait;
 	const auto tick = Submit();
 	{ PerfScope perf_wait(PerfKind::FenceWait); WaitSites::Scope wait_site; m_master.Wait(tick); }
 	BeginNext();
@@ -292,6 +342,7 @@ void CommandScheduler::Finish() {
 	SyncTimeline::SiteScope timeline_site(SyncTimeline::Site::Finish); // KYTY_TRACE_SYNC_TIMELINE
 	CheckActive();
 	if (!m_command.IsInvalid()) {
+		m_flush_site = FlushSite::Finish;
 		Submit();
 	}
 	{ PerfScope perf_wait(PerfKind::FenceWait); WaitSites::Scope wait_site; m_master.Wait(CurrentTick() - 1); }
@@ -312,6 +363,7 @@ void CommandScheduler::Wait(uint64_t tick) {
 		// A stream-buffer wrap can wait while a draw is being prepared through a reference to
 		// Current(). The wrapper stays stable while its pooled Vulkan buffer is retired. Deferred
 		// resources are released only at the next GPU operation boundary.
+		m_flush_site = FlushSite::WaitCurrent;
 		const auto submitted_tick = Submit();
 		EXIT_IF(submitted_tick != tick);
 		if (timeline) SyncTimeline::NoteOpenFlush();
@@ -329,13 +381,11 @@ void CommandScheduler::Wait(uint64_t tick) {
 }
 
 void CommandScheduler::PopPendingOperations() {
-	m_master.Refresh();
 	for (;;) {
 		PendingOperation operation;
 		{
 			std::lock_guard lock(m_operation_mutex);
-			if (m_pending_operations.empty() ||
-			    !m_master.IsFree(m_pending_operations.front().tick)) {
+			if (m_pending_operations.empty() || !IsFree(m_pending_operations.front().tick)) {
 				return;
 			}
 			operation = std::move(m_pending_operations.front());
@@ -538,8 +588,10 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		packet.debug_arg[2] = m_command.m_debug_arg2;
 		packet.debug_arg[3] = m_command.m_debug_arg3;
 		packet.debug_arg4   = m_command.m_debug_arg4;
+		packet.copy_epoch   = AsyncHostCopy::PublishedEpoch();
 		CommandRecorder::EnqueueCall(&AsyncSubmitOnWorker, &packet, sizeof(packet));
 	} else {
+		AsyncHostCopy::WaitForEpoch(AsyncHostCopy::PublishedEpoch());
 		QueueLockGuard lock(graphics.queue_mutex, "commandScheduler.cpp:781");
 		tick = m_master.NextTick();
 		submit.AddSignal(m_master.Handle(), tick);
@@ -567,6 +619,9 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	// waited for it.
 	if (PerfEnabled()) {
 		m_perf_submits[static_cast<uint32_t>(m_submit_reason)].fetch_add(1, std::memory_order_relaxed);
+		if (m_submit_reason == SubmitReason::Other) {
+			m_perf_other_sites[static_cast<uint32_t>(m_flush_site)].fetch_add(1, std::memory_order_relaxed);
+		}
 		if (m_batch_interrupt_pending) {
 			const auto us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
 			                                          std::chrono::steady_clock::now() - m_batch_interrupt_since)
@@ -581,6 +636,8 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	// Everything recorded, deferred interrupts included, is submitted now.
 	m_last_submit_reason      = m_submit_reason;
 	m_submit_reason           = SubmitReason::Other;
+	m_flush_site              = FlushSite::Other;
+	m_slice_coalesced_pending = false;
 	m_batch_interrupt_pending = false;
 	m_batch_idle_armed        = false;
 	return tick;
@@ -606,14 +663,15 @@ void CommandScheduler::NoteGpuCommandBatched() {
 		// idle GPU there only means the recording is the bottleneck, which more submissions would slow.
 		m_batch_idle_armed = GpuIdle();
 	}
-	if (m_batch_idle_armed && count > (m_command.IsRendering() ? BatchIdleCommands * 4u : BatchIdleCommands)) {
+	const uint32_t idle_cmds = BatchIdleCommandsValue(); if (m_batch_idle_armed && count > (m_command.IsRendering() ? idle_cmds * 4u : idle_cmds)) {
 		if (GpuIdle()) {
 			FlushFor(SubmitReason::IdleEarly);
 			return;
 		}
 	}
-	if (count <= SubmitEvery) return;
-	const bool boundary = count == SubmitEvery + 1u;
+	const uint32_t submit_every = SubmitEveryValue();
+	if (count <= submit_every) return;
+	const bool boundary = count == submit_every + 1u;
 	if (GpuIdle()) {
 		FlushFor(boundary ? SubmitReason::Periodic : SubmitReason::PeriodicLate);
 		return;
@@ -621,7 +679,7 @@ void CommandScheduler::NoteGpuCommandBatched() {
 	if (boundary && PerfEnabled()) {
 		m_perf_deferred_periodic.fetch_add(1, std::memory_order_relaxed);
 	}
-	if (uint64_t {count} > uint64_t {SubmitEvery} * BatchMaxBatches) {
+	if (uint64_t {count} > uint64_t {submit_every} * BatchMaxBatches) {
 		FlushFor(SubmitReason::PeriodicBound);
 	}
 }
@@ -680,6 +738,20 @@ void CommandScheduler::ReportSubmitPerf() {
 	             submits[static_cast<uint32_t>(SubmitReason::IdleEarly)], take(m_perf_deferred_periodic),
 	             take(m_perf_deferred_interrupts), delays != 0 ? delay_us / delays : 0ull,
 	             take(m_perf_interrupt_delay_max_us));
+	std::fprintf(stderr,
+	             "PERF submit_other_sites gfx_slice=%llu compute_slice=%llu slice_idle=%llu coalesced=%llu suspend=%llu flip=%llu buf_rb=%llu tex_rb=%llu wait_cur=%llu finish=%llu oldest_wr=%llu other=%llu\n",
+	             take(m_perf_other_sites[static_cast<uint32_t>(FlushSite::GfxSlice)]),
+	             take(m_perf_other_sites[static_cast<uint32_t>(FlushSite::ComputeSlice)]),
+	             take(m_perf_other_sites[static_cast<uint32_t>(FlushSite::SliceIdle)]),
+	             take(m_perf_coalesced_slices),
+	             take(m_perf_other_sites[static_cast<uint32_t>(FlushSite::Suspend)]),
+	             take(m_perf_other_sites[static_cast<uint32_t>(FlushSite::Flip)]),
+	             take(m_perf_other_sites[static_cast<uint32_t>(FlushSite::BufReadback)]),
+	             take(m_perf_other_sites[static_cast<uint32_t>(FlushSite::TexReadback)]),
+	             take(m_perf_other_sites[static_cast<uint32_t>(FlushSite::WaitCurrent)]),
+	             take(m_perf_other_sites[static_cast<uint32_t>(FlushSite::Finish)]),
+	             take(m_perf_other_sites[static_cast<uint32_t>(FlushSite::OldestWrite)]),
+	             take(m_perf_other_sites[static_cast<uint32_t>(FlushSite::Other)]));
 }
 
 void CommandScheduler::BeginNext() {
