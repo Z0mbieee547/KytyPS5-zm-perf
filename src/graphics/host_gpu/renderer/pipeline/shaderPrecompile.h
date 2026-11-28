@@ -433,6 +433,10 @@ private:
 	std::unordered_set<uint64_t>                m_reuse_taken;          // record keys the GPU thread compiled
 	std::unordered_set<uint64_t>                m_reuse_programs_taken; // programs the GPU thread has (no plan needed)
 	size_t                                      m_reuse_bytes = 0;
+	// On-demand disk-backed reuse index (KYTY_SHADER_REUSE_ON_DEMAND=1, default): avoids holding ~2.5 GB of
+	// decompressed SPIR-V and ResourcePlans in host RAM once persisted in _PipelineCache/<title>.reuse.
+	std::unordered_map<uint64_t, const PrecompileStageRecord*> m_disk_records;
+	std::unordered_map<uint64_t, const PrecompileStageRecord*> m_disk_program_records;
 };
 
 } // namespace Libs::Graphics
