@@ -31,6 +31,7 @@
 #include <set>
 #include <array>
 #include <unordered_map>
+#include <tracy_robin_hood.h>
 #include <unordered_set>
 #include <mutex>
 #include <shared_mutex>
@@ -1007,7 +1008,7 @@ private:
 	void                        NoteRetiredBytes(uint64_t bytes);
 	[[nodiscard]] uint64_t      RecentlyRetiredBytes();
 	std::vector<HotRead>                 m_hot_reads;
-	std::unordered_map<uint64_t, size_t> m_hot_read_index;
+	tracy::unordered_flat_map<uint64_t, size_t> m_hot_read_index;
 	size_t                               m_hot_evict_cursor = 0;
 	uint64_t                             m_hot_min_start = ~uint64_t {0};
 	uint64_t                             m_hot_max_end   = 0;
@@ -1163,7 +1164,7 @@ private:
 		std::unordered_map<uint64_t, uint64_t>         m_high;
 	};
 	GranuleTickTable m_granule_ticks;
-	std::unordered_map<uint64_t, uint64_t> m_buffer_ready_tick;
+	tracy::unordered_flat_map<uint64_t, uint64_t> m_buffer_ready_tick;
 	uint64_t                   m_hot_clock = 0;
 };
 

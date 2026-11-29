@@ -311,7 +311,8 @@ void BufferCache::MapTimeWorker() {
 				size_t         count = 0;
 				const uint64_t sstart = static_cast<uint64_t>(first) * FallbackChunkBytes;
 				const uint64_t sbytes = std::min<uint64_t>(span * FallbackChunkBytes, total - sstart) & ~uint64_t {0xfff};
-				const auto     t0     = std::chrono::steady_clock::now();
+				const bool     perf_on = Common::EnvRead::PerfLines();
+				const auto     t0     = perf_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 				const auto     memory = sbytes == 0 || !Buffer::CanImportGuestMemory(m_graphics, base + sstart, sbytes)
 				                            ? vk::DeviceMemory {}
 				                            : Buffer::ImportGuestMemory(m_graphics, base + sstart, sbytes);
@@ -335,8 +336,7 @@ void BufferCache::MapTimeWorker() {
 						if (!failed) views.emplace_back(g, std::move(view));
 					}
 				}
-				const auto us = static_cast<uint64_t>(
-				    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+				const auto us = perf_on ? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count()) : 0u;
 				if (memory) {
 					std::scoped_lock lock(m_maptime.mutex);
 					m_maptime.import_us += us;
@@ -354,12 +354,12 @@ void BufferCache::MapTimeWorker() {
 			}
 			const uint64_t start   = static_cast<uint64_t>(granule) * FallbackChunkBytes;
 			const uint64_t bytes   = std::min(FallbackChunkBytes, total - start) & ~uint64_t {0xfff};
-			const auto     t0      = std::chrono::steady_clock::now();
+			const bool     perf_on = Common::EnvRead::PerfLines();
+			const auto     t0      = perf_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 			bool           failed  = bytes == 0 || !Buffer::CanImportGuestMemory(m_graphics, base + start, bytes);
 			std::unique_ptr<Buffer> import;
 			if (!failed) import = std::make_unique<Buffer>(m_graphics, m_scheduler, GuestDirectTag {&failed}, base + start, bytes);
-			const auto us = static_cast<uint64_t>(
-			    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+			const auto us = perf_on ? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count()) : 0u;
 			std::scoped_lock lock(m_maptime.mutex);
 			m_maptime.import_us += us;
 			if (failed) {
@@ -374,7 +374,8 @@ void BufferCache::MapTimeWorker() {
 		}
 		const uint64_t start  = static_cast<uint64_t>(piece) * MapTimeImportBytes;
 		const uint64_t bytes  = std::min(MapTimeImportBytes, total - start) & ~uint64_t {0xfff};
-		const auto     t0     = std::chrono::steady_clock::now();
+		const bool     perf_on = Common::EnvRead::PerfLines();
+		const auto     t0     = perf_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 		const auto     memory = bytes == 0 ? vk::DeviceMemory {} : Buffer::ImportGuestMemory(m_graphics, base + start, bytes);
 		std::vector<std::pair<size_t, std::unique_ptr<Buffer>>> views;
 		if (memory) {
@@ -385,8 +386,7 @@ void BufferCache::MapTimeWorker() {
 				if (!failed) views.emplace_back(static_cast<size_t>((start + at) / FallbackChunkBytes), std::move(view));
 			}
 		}
-		const auto us = static_cast<uint64_t>(
-		    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+		const auto us = perf_on ? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count()) : 0u;
 		std::scoped_lock lock(m_maptime.mutex);
 		m_maptime.import_us += us;
 		if (!memory) {
@@ -499,7 +499,7 @@ void BufferCache::ApplyFallbackMaps() {
 	}
 	// Checked every 1024 calls; printed at most every 5 s and only when a value changed (D6b: every 1024 calls it was half
 	// of a long session's log).
-	if ((++m_fallback_stats.applies & 0x3ffu) == 0u) {
+	if (Common::EnvRead::PerfLines() && (++m_fallback_stats.applies & 0x3ffu) == 0u) {
 		const auto now = std::chrono::steady_clock::now();
 		auto       f   = m_fallback_stats;
 		f.applies      = m_fallback_printed.applies;
@@ -541,7 +541,8 @@ void BufferCache::ApplyFallbackMaps() {
 // night, night RT, the Atsu house and a run from the start.
 void BufferCache::ClearFallback(uint64_t vaddr, uint64_t size) {
 	if (m_fallback_pages.empty()) return;
-	const auto     t0   = std::chrono::steady_clock::now();
+	const bool     perf_on = Common::EnvRead::PerfLines();
+	const auto     t0   = perf_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 	uint64_t   run_first = 0, run_count = 0;
 	const auto flush     = [&]() {
 		if (run_count == 0) return;
@@ -560,8 +561,7 @@ void BufferCache::ClearFallback(uint64_t vaddr, uint64_t size) {
 	}
 	flush();
 
-	m_fallback_stats.clear_us += static_cast<uint64_t>(
-	    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+	if (perf_on) m_fallback_stats.clear_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
 }
 
 template <bool insert>
@@ -904,7 +904,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	bool                  direct = false;
 	DownloadToBackingPlan direct_plan;
 	if constexpr (!async) {
-		g_dtb.downloads.fetch_add(1, std::memory_order_relaxed);
+		if (Common::EnvRead::PerfLines()) g_dtb.downloads.fetch_add(1, std::memory_order_relaxed);
 		direct = PlanDownloadToBacking(buffer_address, copies, direct_plan);
 	}
 	const bool ring = !direct;
@@ -980,10 +980,12 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 			                       vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost, {}, 0,
 			                       nullptr, static_cast<uint32_t>(direct_barriers.size()), direct_barriers.data(), 0, nullptr);
 		}
-		g_dtb.direct.fetch_add(1, std::memory_order_relaxed);
-		g_dtb.direct_kb.fetch_add(bytes >> 10u, std::memory_order_relaxed);
-		g_dtb.intervals.fetch_add(direct_plan.items.size(), std::memory_order_relaxed);
-		g_dtb.chunk_copies.fetch_add(direct_plan.chunks.size(), std::memory_order_relaxed);
+		if (Common::EnvRead::PerfLines()) {
+			g_dtb.direct.fetch_add(1, std::memory_order_relaxed);
+			g_dtb.direct_kb.fetch_add(bytes >> 10u, std::memory_order_relaxed);
+			g_dtb.intervals.fetch_add(direct_plan.items.size(), std::memory_order_relaxed);
+			g_dtb.chunk_copies.fetch_add(direct_plan.chunks.size(), std::memory_order_relaxed);
+		}
 	}
 	if (label) GpuTimer::LabelEnd(native);
 	auto publish = [this, mapped, offset, total_size, buffer_address, ring,
@@ -1009,11 +1011,12 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		}
 	} else {
 		const auto              tick       = m_scheduler.CurrentTick();
-		const auto              wait_start = std::chrono::steady_clock::now();
+		const bool              trace_dl   = DownloadWaitTrace::Enabled();
+		const auto              wait_start = trace_dl ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 		SyncTimeline::SiteScope timeline_site(SyncTimeline::Site::Copy); // KYTY_TRACE_SYNC_TIMELINE
 		m_scheduler.Wait(tick);
 		m_scheduler.WaitPriorityOperations(tick);
-		if (DownloadWaitTrace::Enabled()) {
+		if (trace_dl) {
 			using namespace DownloadWaitTrace;
 			const int r    = g_last_bar_reason;
 			const Kind kind = r == 1 ? BarNoTick : r == 2 ? BarOpen : r == 3 ? BarPending
