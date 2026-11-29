@@ -129,7 +129,7 @@ uint32_t SubmitEveryValue() {
 			const auto n = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
 			if (n >= 64u && n <= 2048u) return n;
 		}
-		return 128u;
+		return 512u;
 	}();
 	return val;
 }
@@ -139,7 +139,7 @@ uint32_t BatchIdleCommandsValue() {
 			const auto n = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
 			if (n >= 4u && n <= 256u) return n;
 		}
-		return 8u;
+		return 32u;
 	}();
 	return val;
 }

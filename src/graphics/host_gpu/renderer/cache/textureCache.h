@@ -22,6 +22,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <atomic>
+#include <condition_variable>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -274,16 +275,18 @@ public:
 	// GPU thread (it records the copies and submits them, it never waits for them), the faulting thread waits for serve.tick
 	// and calls FinishCpuRead. Both take m_lock.
 	struct CpuReadItem {
-		ImageId  id;
-		uint64_t serial  = 0; // content_serial the copy holds
-		uint64_t address = 0; // what the copy publishes
-		uint64_t size    = 0;
-		Buffer*  buffer  = nullptr;
+		ImageId                           id;
+		uint64_t                          serial  = 0; // content_serial the copy holds
+		uint64_t                          address = 0; // what the copy publishes
+		uint64_t                          size    = 0;
+		Buffer*                           buffer  = nullptr;
+		std::shared_ptr<std::atomic_bool> done;
 	};
 	struct CpuReadServe {
-		std::vector<CpuReadItem> items;
-		std::vector<uint64_t>    detached; // DetachedRead::id of the copies on their way to the served pages
-		uint64_t                 tick = 0; // 0: nothing was recorded
+		std::vector<CpuReadItem>                       items;
+		std::vector<uint64_t>                          detached;      // DetachedRead::id of the copies on their way to the served pages
+		std::vector<std::shared_ptr<std::atomic_bool>> wait_inflight; // already-submitted copies for the same (id, serial)
+		uint64_t                                       tick = 0;      // 0: nothing was recorded
 	};
 	[[nodiscard]] CpuReadServe BeginCpuRead(uint64_t vaddr);
 	void                       FinishCpuRead(CpuReadServe& serve);
@@ -714,6 +717,15 @@ private:
 	};
 	std::vector<DetachedRead> m_detached_reads;
 	uint64_t                  m_detached_read_serial = 0;
+	struct InflightCpuRead {
+		ImageId                           id;
+		uint64_t                          serial = 0;
+		uint64_t                          tick   = 0;
+		std::shared_ptr<std::atomic_bool> done;
+	};
+	std::vector<InflightCpuRead> m_inflight_cpu_reads;
+	std::mutex                   m_inflight_cv_mutex;
+	std::condition_variable      m_inflight_cv;
 	// KYTY_VRAM_BUDGET: allocation bytes freed per command-buffer tick, kept until the GPU retired the tick (the
 	// images are destroyed then); the collector tick at which a make-room scan found nothing to free; the
 	// target/usage of the last collector run (census).
