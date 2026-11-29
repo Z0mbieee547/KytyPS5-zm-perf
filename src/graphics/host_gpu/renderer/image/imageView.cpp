@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstdio>
 
 namespace Libs::Graphics {
@@ -424,7 +425,26 @@ vk::ImageView Image::FindView(const ImageViewInfo& view_info) {
 	create.subresourceRange.baseArrayLayer = normalized.base_layer;
 	create.subresourceRange.layerCount     = normalized.layer_count;
 
-	vk::ImageView view   = nullptr;
+	GraphicContext::RecycledImageViewKey rkey {};
+	rkey.type         = static_cast<uint32_t>(normalized.type);
+	rkey.format       = static_cast<uint32_t>(normalized.format);
+	rkey.swizzle_r    = static_cast<uint8_t>(normalized.mapping.r);
+	rkey.swizzle_g    = static_cast<uint8_t>(normalized.mapping.g);
+	rkey.swizzle_b    = static_cast<uint8_t>(normalized.mapping.b);
+	rkey.swizzle_a    = static_cast<uint8_t>(normalized.mapping.a);
+	rkey.aspect       = static_cast<uint32_t>(static_cast<vk::ImageAspectFlags::MaskType>(normalized.aspect));
+	rkey.base_level   = normalized.base_level;
+	rkey.level_count  = normalized.level_count;
+	rkey.base_layer   = normalized.base_layer;
+	rkey.layer_count  = normalized.layer_count;
+	rkey.usage        = static_cast<uint32_t>(static_cast<vk::ImageUsageFlags::MaskType>(usage.usage));
+	rkey.min_lod_bits = (normalized.min_lod != 0) ? std::bit_cast<uint32_t>(min_lod.minLod) : 0u;
+	rkey.has_min_lod  = (normalized.min_lod != 0);
+	vk::ImageView view = m_graphics.TakeRecycledImageView(image.image, rkey);
+	if (view != nullptr) {
+		views.push_back({normalized, view, rkey, true});
+		return view;
+	}
 	const uint64_t slow_t0 = Common::SlowFrame::NowNs(); // KYTY_TRACE_SLOW_FRAMES
 	vk::Result     result;
 	{
@@ -454,7 +474,7 @@ vk::ImageView Image::FindView(const ImageViewInfo& view_info) {
 	    info.data.address, static_cast<uint32_t>(normalized.format),
 	    static_cast<vk::ImageAspectFlags::MaskType>(normalized.aspect), normalized.base_level,
 	    normalized.level_count, normalized.base_layer, normalized.layer_count);
-	views.push_back({normalized, view});
+	views.push_back({normalized, view, rkey, true});
 	return view;
 }
 

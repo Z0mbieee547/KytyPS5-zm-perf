@@ -934,7 +934,10 @@ Image::~Image() {
 	KYTY_PROFILER_FUNCTION();
 	for (const auto& cached: views) {
 		if (cached.view != nullptr) {
-			m_graphics.device.destroyImageView(cached.view, nullptr);
+			if (backing.image == nullptr || !cached.has_recycle_key ||
+			    !m_graphics.ParkRecycledImageView(backing.image, cached.recycle_key, cached.view)) {
+				m_graphics.device.destroyImageView(cached.view, nullptr);
+			}
 		}
 	}
 	if (backing.image != nullptr) {

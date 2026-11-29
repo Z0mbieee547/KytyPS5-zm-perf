@@ -30,8 +30,10 @@ struct ImageTestAccess;
 using ImageId = Common::SlotId;
 
 struct CachedImageView {
-	ImageViewInfo info;
-	vk::ImageView view = nullptr;
+	ImageViewInfo                        info;
+	vk::ImageView                        view = nullptr;
+	GraphicContext::RecycledImageViewKey recycle_key {};
+	bool                                 has_recycle_key = false;
 };
 
 struct ImageUsage {
