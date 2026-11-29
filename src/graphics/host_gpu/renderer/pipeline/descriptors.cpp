@@ -5059,11 +5059,16 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 			     static_cast<unsigned long long>(program.shader_hash));
 		}
 		const auto& layout = program.bindings;
-		prepared.buffer_sources.resize(layout.BufferBindings());
-		prepared.plan_entries.assign(layout.BufferBindings(), nullptr);
-		if (layout.BufferBindings() == 0) {
+		const auto  buf_bindings = layout.BufferBindings();
+		prepared.buffer_sources.resize(buf_bindings);
+		if (buf_bindings == 0) {
+			prepared.plan_entries.clear();
 			continue;
 		}
+		prepared.plan_entries.assign(buf_bindings, nullptr);
+		const uint64_t buf_epoch  = DrawRepeat::g_buffer_registry_epoch.load(std::memory_order_relaxed);
+		const uint64_t ranges_gen = Libs::LibKernel::Memory::RangesGeneration();
+		const bool     plan_check = BufferCache::PlanBufferCheck();
 		// P1.2: a read-only binding with a plan entry whose record source still holds (the
 		// registry and the virtual ranges unchanged - BufferSourceHolds' checks; the helper checked the words on the same
 		// record) takes its source from the entry; KYTY_CHECK_PLAN_BUFFERS=2 compares it with today's source.
@@ -5075,11 +5080,10 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 			if (!metadata.written) {
 				plan_entry = BufferCache::PlanStageEntry(&program, resource);
 				if (plan_entry != nullptr &&
-				    (plan_entry->source_epoch != DrawRepeat::g_buffer_registry_epoch.load(std::memory_order_relaxed) ||
-				     plan_entry->ranges_generation != Libs::LibKernel::Memory::RangesGeneration())) {
+				    (plan_entry->source_epoch != buf_epoch || plan_entry->ranges_generation != ranges_gen)) {
 					plan_entry = nullptr;
 				}
-				if (plan_entry != nullptr && !BufferCache::PlanBufferCheck()) {
+				if (plan_entry != nullptr && !plan_check) {
 					source = {plan_entry->vaddr, plan_entry->size, plan_entry->source_id};
 					prepared.plan_entries[metadata.descriptor_index] = plan_entry;
 					continue;
@@ -5335,13 +5339,17 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		const auto shift = (index % 4u) * 8u;
 		prepared.shader_data[dword] |= offset << shift;
 	};
+	const bool ring_census = RingCensus::Enabled();
+	const bool plan_check  = BufferCache::PlanBufferCheck();
+	const bool has_stride  = layout.memory_stride_dword != ShaderRecompiler::IR::PushData::NoStart;
+	auto&      buf_cache   = m_context.GetBufferCache();
 	for (uint32_t resource = 0; resource < program.info.buffers.size(); resource++) {
 		const auto& buffer = program.info.buffers[resource];
 		const auto  index  = buffer.descriptor_index;
 		if (index == UINT32_MAX) continue;
 		uint32_t buffer_offset = 0;
 		KYTY_PROFILER_BLOCK("RebindBuffers::Storage");
-		if (buffer.written && RingCensus::Enabled()) [[unlikely]] {
+		if (buffer.written && ring_census) [[unlikely]] {
 			// KYTY_TRACE_RING_CENSUS (diagnostic): the census records this binding as the writer of its range.
 			RingCensus::Binding census_binding;
 			census_binding.resource        = resource;
@@ -5357,29 +5365,30 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		} else {
 			// Project 15 way B P1.1: a read-only binding with a ready plan entry of the same source, whose proof holds, takes
 			// the helper's binding (with KYTY_CHECK_PLAN_BUFFERS=2 today's binding is compared).
-			const bool  check      = BufferCache::PlanBufferCheck();
 			const auto& source     = prepared.buffer_sources[index];
-			PlanBuffer* plan_entry = !buffer.written
-			                             ? (index < prepared.plan_entries.size() && prepared.plan_entries[index] != nullptr
-			                                    ? prepared.plan_entries[index]
-			                                    : BufferCache::PlanStageEntry(&program, resource))
-			                             : nullptr;
-			const bool  usable = plan_entry != nullptr && plan_entry->ready && plan_entry->vaddr == source.address &&
+			PlanBuffer* plan_entry = nullptr;
+			if (!buffer.written) {
+				if (index < prepared.plan_entries.size() && prepared.plan_entries[index] != nullptr) {
+					plan_entry = prepared.plan_entries[index];
+				} else if (plan_check) [[unlikely]] {
+					plan_entry = BufferCache::PlanStageEntry(&program, resource);
+				}
+			}
+			const bool usable = plan_entry != nullptr && plan_entry->ready && plan_entry->vaddr == source.address &&
 			                    plan_entry->size == source.size && source.address != 0 && source.size != 0;
-			if (usable && !check && m_context.GetBufferCache().PlanAnswerBinding(*plan_entry, source.address, source.size)) {
+			if (usable && !plan_check && buf_cache.PlanAnswerBinding(*plan_entry, source.address, source.size)) {
 				prepared.buffers[index] = vk::DescriptorBufferInfo {plan_entry->peek.handle, plan_entry->bind_offset, plan_entry->bind_range};
 				pack_memory_offset(index, plan_entry->memory_offset);
-				if (layout.memory_stride_dword != ShaderRecompiler::IR::PushData::NoStart) {
+				if (has_stride) {
 					prepared.shader_data[layout.memory_stride_dword + index] = plan_entry->stride;
 				}
 				continue;
 			}
 			prepared.buffers[index] = NativeStorageBuffer(m_context, prepared.buffer_sources[index], buffer, buffer_offset);
-			if (check && usable) PlanBindingCheck(*plan_entry, prepared.buffers[index], buffer_offset, snapshot, resource,
-			                                           layout.memory_stride_dword != ShaderRecompiler::IR::PushData::NoStart);
+			if (plan_check && usable) [[unlikely]] PlanBindingCheck(*plan_entry, prepared.buffers[index], buffer_offset, snapshot, resource, has_stride);
 		}
 		pack_memory_offset(index, buffer_offset);
-		if (layout.memory_stride_dword != ShaderRecompiler::IR::PushData::NoStart) {
+		if (has_stride) {
 			// The record stride the shader reads at run time.
 			const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[resource]);
 			prepared.shader_data[layout.memory_stride_dword + index] = descriptor.Type() == 0u ? descriptor.Stride() : 0u;
@@ -6435,12 +6444,17 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		// KYTY_BINDLESS: resolved bindless textures are sampled through set 1, read-only.
 		// The layout memo: a list walked before, with no image (un)registered and no walked image's layout changed since,
 		// still has every image in its read-only layout: the walk would do nothing.
-		bool layout_known = false;
+		bool     layout_known = false;
+		uint64_t list_hash    = 0;
 		if (!descriptors.bindless_images.empty()) {
-			const uint64_t registry = DrawRepeat::g_image_registry_epoch.load(std::memory_order_relaxed);
-			const uint64_t layouts  = g_bindless_layout_epoch.load(std::memory_order_relaxed);
+			list_hash = descriptors.bindless_images.size() * 0x9E3779B97F4A7C15ull;
+			for (const auto id: descriptors.bindless_images) {
+				list_hash = (list_hash ^ (static_cast<uint64_t>(id.index) * 0xBF58476D1CE4E5B9ull)) * 0x100000001B3ull;
+			}
+			const uint64_t layouts = g_bindless_layout_epoch.load(std::memory_order_relaxed);
 			for (const auto& memo: m_bindless_layout_memos) {
-				if (memo.registry == registry && memo.layouts == layouts && memo.ids == descriptors.bindless_images) {
+				if (memo.layouts == layouts && memo.hash == list_hash &&
+				    memo.ids.size() == descriptors.bindless_images.size() && memo.ids == descriptors.bindless_images) {
 					layout_known = true;
 					break;
 				}
@@ -6461,8 +6475,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			}
 			if (!descriptors.bindless_images.empty()) {
 				auto& memo    = m_bindless_layout_memos[m_bindless_layout_memo_next++ % m_bindless_layout_memos.size()];
-				memo.registry = DrawRepeat::g_image_registry_epoch.load(std::memory_order_relaxed);
-				memo.layouts  = g_bindless_layout_epoch.load(std::memory_order_relaxed);
+				memo.hash    = list_hash;
+				memo.layouts = g_bindless_layout_epoch.load(std::memory_order_relaxed);
 				memo.ids.assign(descriptors.bindless_images.begin(), descriptors.bindless_images.end());
 			}
 		}

@@ -595,12 +595,18 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	ChunkCensus::t_image_creates++; // KYTY_TRACE_CHUNK_CENSUS (hole)
 	if (t_allocs != allocs_before) {
 		g_image_alloc_calls.fetch_add(1, std::memory_order_relaxed);
-		char key[128];
-		std::snprintf(key, sizeof(key), "%s/%ux%ux%u/l%u/m%u/u%x/f%x", vk::to_string(image_info.format).c_str(),
-		              image_info.extent.width, image_info.extent.height, image_info.extent.depth, image_info.arrayLayers,
-		              image_info.mipLevels, static_cast<uint32_t>(image_info.usage), static_cast<uint32_t>(image_info.flags));
-		std::lock_guard lock(g_image_alloc_mutex);
-		g_image_allocs[key]++;
+		static const bool trace_allocs = [] {
+			const char* v = std::getenv("KYTY_TRACE_PERF");
+			return v != nullptr && v[0] != '\0' && v[0] != '0';
+		}();
+		if (trace_allocs) [[unlikely]] {
+			char key[128];
+			std::snprintf(key, sizeof(key), "%s/%ux%ux%u/l%u/m%u/u%x/f%x", vk::to_string(image_info.format).c_str(),
+			              image_info.extent.width, image_info.extent.height, image_info.extent.depth, image_info.arrayLayers,
+			              image_info.mipLevels, static_cast<uint32_t>(image_info.usage), static_cast<uint32_t>(image_info.flags));
+			std::lock_guard lock(g_image_alloc_mutex);
+			g_image_allocs[key]++;
+		}
 	}
 	image.format     = image_info.format;
 	image.image_type = image_info.imageType;
