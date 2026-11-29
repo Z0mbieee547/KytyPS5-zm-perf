@@ -1217,6 +1217,7 @@ void BindlessTable::DropTableSlot(uint32_t binding, uint32_t slot) {
 		}
 	}
 	info.owners.clear();
+	info.fast_listed = false;
 	if (IntegerClass(info.key.view.numeric_class)) m_table_int_slots--; // KYTY_PERF_BINDLESS_CLASSES
 	if (const auto found = m_table_slot_index.find(info.key); found != m_table_slot_index.end() && found->second == slot)
 		m_table_slot_index.erase(found);
@@ -1484,7 +1485,13 @@ void BindlessTable::UpdateTableOwners(Table& table, std::span<const std::pair<ui
 			continue;
 		}
 		if (skip_kept && m_owner_kept[slot] == m_owner_kept_token) continue;
-		if (std::find(info.owners.begin(), info.owners.end(), &table) == info.owners.end()) info.owners.push_back(&table);
+		if (std::find(info.owners.begin(), info.owners.end(), &table) == info.owners.end()) {
+			info.owners.push_back(&table);
+			if (info.fast_listed && table.fast_list) {
+				table.fast_slots.emplace_back(slot, info.generation);
+				m_table_stats.fast_listed++;
+			}
+		}
 	}
 	table.images_dirty = true;
 }
@@ -1526,7 +1533,9 @@ void BindlessTable::NameSlot(uint32_t binding, uint32_t slot) {
 	info.journal_named = true;
 }
 
-void BindlessTable::PushFastSlot(const TableSlotInfo& info, uint32_t slot) {
+void BindlessTable::PushFastSlot(TableSlotInfo& info, uint32_t slot) {
+	if (info.fast_listed) return;
+	info.fast_listed = true;
 	for (auto* owner: info.owners) {
 		if (!owner->fast_list) continue;
 		owner->fast_slots.emplace_back(slot, info.generation);
@@ -1535,10 +1544,12 @@ void BindlessTable::PushFastSlot(const TableSlotInfo& info, uint32_t slot) {
 }
 
 void BindlessTable::NoteFastSlot(uint32_t binding, uint32_t slot) {
-	const auto& info = m_table_slot_info[binding][slot];
+	auto& info = m_table_slot_info[binding][slot];
 	// Not trusted by the next refresh's skip: no replay of this generation (event_valid, memo_generation) or GPU-written.
 	// (The skip's view check holds with these: a replay of the generation sets event_view to its owners' one view.)
-	if (!info.live || (info.event_valid && !info.gpu_written && info.memo_generation == info.generation)) return;
+	if (!info.live || info.fast_listed ||
+	    (info.event_valid && !info.gpu_written && info.memo_generation == info.generation))
+		return;
 	PushFastSlot(info, slot);
 }
 

@@ -3637,8 +3637,11 @@ void RenderExecutor::RefreshTableSlots(BindlessTable::Table& table, uint64_t fra
 		for (size_t i = 0; i < table.fast_slots.size(); i++) {
 			const auto entry = table.fast_slots[i];
 			auto&      info  = bindless.GetTableSlot(table.view.binding, entry.first);
-			if (!info.live || info.generation != entry.second || info.fast_stamp == keep || trusted(info, entry.second))
+			if (!info.live || info.generation != entry.second || info.fast_stamp == keep) continue;
+			if (trusted(info, entry.second)) {
+				info.fast_listed = false;
 				continue;
+			}
 			info.fast_stamp          = keep;
 			table.fast_slots[kept++] = entry;
 		}
