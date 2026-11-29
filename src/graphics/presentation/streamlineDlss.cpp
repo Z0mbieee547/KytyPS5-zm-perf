@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <atomic>
 #include <cfloat>
 #include <cstddef>
@@ -294,6 +295,10 @@ struct State {
 	std::mutex      inputs_mutex;
 	SceneAttachment last_depth {};
 	SceneAttachment last_mvec {};
+	SceneAttachment last_fsr3_hudless {};
+	Fsr3Constants   last_fsr3 {};
+	bool            fsr3_fresh      = false;
+	bool            queried_max_gen = false;
 };
 
 State g_sl;
@@ -535,20 +540,27 @@ bool OnDeviceCreated(GraphicContext& ctx) {
 		(void)g_sl.slReflexSetOptions(&ropt);
 	}
 
-	SlViewportHandle vp {};
-	SlDlssgOptions   probe {};
-	probe.mode = kDlssgOff;
-	SlDlssgState st {};
-	if (g_sl.slDLSSGGetState(&vp, &st, &probe) == 0) {
-		g_sl.max_gen = std::max<uint32_t>(1u, st.numFramesToGenerateMax);
-	}
-	const uint32_t clamped_gen = std::clamp(g_sl.target_mult - 1u, 1u, g_sl.max_gen);
-	g_sl.target_mult           = clamped_gen + 1u;
-	g_sl.active                = true;
-	std::fprintf(stderr, "DLSS_FG: active on '%s' (mult=%ux, gen=%u, max_gen=%u, dynamic_mfg=%u)\n",
-	             ctx.physical_device_properties.deviceName.data(), g_sl.target_mult, clamped_gen, g_sl.max_gen,
-	             static_cast<unsigned>(st.isDynamicMfgSupported));
+	g_sl.max_gen     = 5u;
+	g_sl.target_mult = std::clamp(g_sl.target_mult, 2u, 4u);
+	g_sl.active      = true;
+	std::fprintf(stderr, "DLSS_FG: active on '%s' (target=%ux, gen=%u)\n",
+	             ctx.physical_device_properties.deviceName.data(), g_sl.target_mult, g_sl.target_mult - 1u);
 	return true;
+}
+
+void NoteFsr3PrepareInputs(const SceneAttachment& depth, const SceneAttachment& mvec, const Fsr3Constants& cb) {
+	if (!g_sl.active) return;
+	std::scoped_lock lock(g_sl.inputs_mutex);
+	if (depth.image != nullptr && depth.view != nullptr) g_sl.last_depth = depth;
+	if (mvec.image != nullptr && mvec.view != nullptr) g_sl.last_mvec = mvec;
+	if (cb.valid) g_sl.last_fsr3 = cb;
+	g_sl.fsr3_fresh = true;
+}
+
+void NoteFsr3HudlessColor(const SceneAttachment& hudless) {
+	if (!g_sl.active || hudless.image == nullptr || hudless.view == nullptr) return;
+	std::scoped_lock lock(g_sl.inputs_mutex);
+	g_sl.last_fsr3_hudless = hudless;
 }
 
 void NoteDepthAttachment(const SceneAttachment& depth) {
@@ -578,22 +590,46 @@ void TagFrameForPresent(vk::CommandBuffer cmd, const SceneAttachment& hudless_co
 		(void)g_sl.slPCLSetMarker(4u, token);
 	}
 
+	SceneAttachment depth {};
+	SceneAttachment mvec {};
+	SceneAttachment fsr3_hudless {};
+	Fsr3Constants   cb {};
+	bool            fsr3_fresh = false;
+	{
+		std::scoped_lock lock(g_sl.inputs_mutex);
+		depth        = g_sl.last_depth;
+		mvec         = g_sl.last_mvec;
+		fsr3_hudless = g_sl.last_fsr3_hudless;
+		cb           = g_sl.last_fsr3;
+		fsr3_fresh   = g_sl.fsr3_fresh;
+		g_sl.fsr3_fresh = false;
+	}
+	const SceneAttachment& chosen_hudless = (fsr3_hudless.image != nullptr && fsr3_hudless.view != nullptr) ? fsr3_hudless : hudless_color;
 	SlViewportHandle vp {};
 	SlConstants      consts {};
 	if (swapchain_extent.height > 0) {
-		consts.cameraAspectRatio =
-		    static_cast<float>(swapchain_extent.width) / static_cast<float>(swapchain_extent.height);
+		consts.cameraAspectRatio = static_cast<float>(swapchain_extent.width) / static_cast<float>(swapchain_extent.height);
+	}
+	if (cb.valid) {
+		consts.jitterOffset[0] = cb.jitter[0];
+		consts.jitterOffset[1] = cb.jitter[1];
+		consts.mvecScale[0]    = cb.mvec_scale[0];
+		consts.mvecScale[1]    = cb.mvec_scale[1];
+		if (cb.tan_half_fov > 0.05f && cb.tan_half_fov < 5.0f) consts.cameraFOV = 2.0f * std::atan(cb.tan_half_fov);
+		if (cb.upscale_h > 0) consts.cameraAspectRatio = static_cast<float>(cb.upscale_w) / static_cast<float>(cb.upscale_h);
+		const bool inv_z = (cb.device_to_view_depth[2] < 0.0f || cb.device_to_view_depth[0] < 0.0f);
+		consts.depthInverted = inv_z ? kSlTrue : kSlFalse;
+		consts.motionVectorsJittered = (std::fabs(cb.mvec_jitter_cancel[0]) > 1e-6f || std::fabs(cb.mvec_jitter_cancel[1]) > 1e-6f) ? kSlTrue : kSlFalse;
+		const float d0 = cb.device_to_view_depth[0], d1 = cb.device_to_view_depth[1], d2 = cb.device_to_view_depth[2];
+		if (std::fabs(d2) > 1e-6f) {
+			const float z1 = std::fabs(d0 + d1) > 1e-7f ? std::fabs(d2 / (d0 + d1)) : 0.1f;
+			const float z0 = std::fabs(d1) > 1e-7f ? std::fabs(d2 / d1) : 10000.0f;
+			consts.cameraNear = std::clamp(inv_z ? z1 : z0, 0.01f, 1000.0f);
+			consts.cameraFar  = std::clamp(inv_z ? z0 : z1, consts.cameraNear + 1.0f, 100000.0f);
+		}
 	}
 	consts.reset = (fidx == 1u) ? kSlTrue : kSlFalse;
 	(void)g_sl.slSetConstants(&consts, token, &vp);
-
-	SceneAttachment depth {};
-	SceneAttachment mvec {};
-	{
-		std::scoped_lock lock(g_sl.inputs_mutex);
-		depth = g_sl.last_depth;
-		mvec  = g_sl.last_mvec;
-	}
 
 	std::array<SlResource, 3>    resources {};
 	std::array<SlResourceTag, 3> tags {};
@@ -617,7 +653,7 @@ void TagFrameForPresent(vk::CommandBuffer cmd, const SceneAttachment& hudless_co
 		t.extent       = {0, 0, att.width, att.height};
 		++tag_count;
 	};
-	add_tag(hudless_color, kBufHudlessColor);
+	add_tag(chosen_hudless, kBufHudlessColor);
 	add_tag(depth, kBufDepth);
 	add_tag(mvec, kBufMotionVectors);
 	if (!g_sl.logged_inputs && (depth.image != nullptr || mvec.image != nullptr)) {
@@ -633,7 +669,9 @@ void TagFrameForPresent(vk::CommandBuffer cmd, const SceneAttachment& hudless_co
 	}
 
 	SlDlssgOptions opts {};
-	opts.mode                = kDlssgOn;
+	const bool fg_ready      = (swapchain_extent.width > 0u && swapchain_extent.height > 0u &&
+	                            depth.image != nullptr && mvec.image != nullptr && fsr3_fresh);
+	opts.mode                = fg_ready ? kDlssgOn : kDlssgOff;
 	opts.numFramesToGenerate = std::clamp(g_sl.target_mult - 1u, 1u, g_sl.max_gen);
 	opts.colorWidth          = swapchain_extent.width;
 	opts.colorHeight         = swapchain_extent.height;
@@ -646,7 +684,7 @@ void TagFrameForPresent(vk::CommandBuffer cmd, const SceneAttachment& hudless_co
 		opts.mvecBufferFormat = static_cast<uint32_t>(mvec.format);
 	}
 	if (hudless_color.format != vk::Format::eUndefined) {
-		opts.hudLessBufferFormat = static_cast<uint32_t>(hudless_color.format);
+		opts.hudLessBufferFormat = static_cast<uint32_t>(chosen_hudless.format);
 	}
 	(void)g_sl.slDLSSGSetOptions(&vp, &opts);
 }
@@ -662,6 +700,11 @@ void OnAfterPresent() {
 	}
 	SlDlssgState st {};
 	if (g_sl.slDLSSGGetState(&vp, &st, &opts) == 0) {
+		if (!g_sl.queried_max_gen && st.numFramesToGenerateMax > 0u) {
+			g_sl.queried_max_gen = true;
+			g_sl.max_gen         = st.numFramesToGenerateMax;
+			g_sl.target_mult     = std::clamp(g_sl.target_mult, 2u, g_sl.max_gen + 1u);
+		}
 		const uint32_t pres = std::max(1u, st.numFramesActuallyPresented);
 		g_sl.total_presented += pres;
 		const auto now = std::chrono::steady_clock::now();

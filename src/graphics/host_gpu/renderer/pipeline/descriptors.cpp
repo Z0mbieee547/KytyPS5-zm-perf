@@ -1921,23 +1921,6 @@ void RenderExecutor::BindImage(ImageId id, bool storage) {
 	apply(image.binding);
 	m_bound_images.push_back(id);
 	m_bound_hash = (m_bound_hash ^ mix) * 0x100000001b3ull;
-	if (StreamlineDlss::Active()) [[unlikely]] {
-		if (image.backing.image != nullptr && !image.views.empty() &&
-		    image.backing.extent.width >= 1280u && image.backing.extent.height >= 720u) {
-			StreamlineDlss::SceneAttachment att {};
-			att.image  = image.backing.image;
-			att.view   = image.views.front().view;
-			att.format = image.backing.format;
-			att.layout = image.backing.state.layout;
-			att.width  = image.backing.extent.width;
-			att.height = image.backing.extent.height;
-			if (image.info.IsDepth()) {
-				StreamlineDlss::NoteDepthAttachment(att);
-			} else if (image.backing.format == vk::Format::eR16G16Sfloat || image.backing.format == vk::Format::eR16G16Snorm || image.backing.format == vk::Format::eR32G32Sfloat) {
-				StreamlineDlss::NoteMotionVectors(att);
-			}
-		}
-	}
 }
 
 void RenderExecutor::BindRenderTarget(ImageId id) {
