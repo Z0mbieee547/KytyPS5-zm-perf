@@ -419,6 +419,7 @@ bool InitBeforeVulkan(PFN_vkGetInstanceProcAddr& get_instance_proc_addr, bool fo
 	pref.pathsToPlugins    = plugin_paths;
 	pref.numPathsToPlugins = 1;
 	pref.logMessageCallback = &SlLogCallback;
+	if ((std::getenv("KYTY_DLSS_VERBOSE") != nullptr && std::getenv("KYTY_DLSS_VERBOSE")[0] == '1')) pref.logLevel = 2;
 	pref.featuresToLoad    = features;
 	pref.numFeaturesToLoad = 3;
 	pref.applicationId     = 231313132u;

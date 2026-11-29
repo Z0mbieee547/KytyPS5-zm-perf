@@ -1,4 +1,7 @@
 #include "emulator.h"
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 
 #include "common/abi.h"
 #include "common/assert.h"
@@ -14,6 +17,7 @@
 #include "common/threads.h"
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/window.h"
+#include "graphics/presentation/streamlineDlss.h"
 #include "kernel/fileSystem.h"
 #include "kernel/memory.h"
 #include "kernel/pthread.h"
@@ -123,11 +127,31 @@ static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& 
 	subsystems.Initialize<Libs::LibKernel::PthreadLifecycle>();
 	subsystems.Initialize<Profiler::Lifecycle>();
 	subsystems.Initialize<Libs::Network::Lifecycle>();
-	subsystems.Initialize<Libs::LibKernel::Memory::Lifecycle>();
-	subsystems.Initialize<Libs::LibKernel::FileSystem::Lifecycle>();
-	subsystems.Initialize<Libs::Controller::Lifecycle>();
-	subsystems.Initialize<Libs::Audio::Lifecycle>();
-	subsystems.Initialize<Libs::Graphics::Lifecycle>();
+	if (Libs::Graphics::StreamlineDlss::Requested()) {
+		// Initialize Vulkan (with Streamline VK_NVX_binary_import) BEFORE Memory::Lifecycle
+		// reserves the huge PS5 guest VA space, avoiding NVIDIA UVA reservation collision,
+		// then bring up Memory::Lifecycle before Gen5Driver::Initialize() allocates DMEM.
+		subsystems.Initialize<Libs::LibKernel::FileSystem::Lifecycle>();
+		subsystems.Initialize<Libs::Controller::Lifecycle>();
+		subsystems.Initialize<Libs::Audio::Lifecycle>();
+#if defined(_WIN32)
+		// Keep DriverDmemBase (0x0fe0000000) free while Vulkan/Streamline/CUDA initializes its UVA pool.
+		void* dmem_guard = VirtualAlloc(reinterpret_cast<void*>(0x0800000000ull), 128ull * 1024ull * 1024ull * 1024ull,
+		                                MEM_RESERVE, PAGE_NOACCESS);
+#endif
+		Libs::Graphics::PreInitWindow();
+#if defined(_WIN32)
+		if (dmem_guard != nullptr) { VirtualFree(dmem_guard, 0, MEM_RELEASE); }
+#endif
+		subsystems.Initialize<Libs::LibKernel::Memory::Lifecycle>();
+		subsystems.Initialize<Libs::Graphics::Lifecycle>();
+	} else {
+		subsystems.Initialize<Libs::LibKernel::Memory::Lifecycle>();
+		subsystems.Initialize<Libs::LibKernel::FileSystem::Lifecycle>();
+		subsystems.Initialize<Libs::Controller::Lifecycle>();
+		subsystems.Initialize<Libs::Audio::Lifecycle>();
+		subsystems.Initialize<Libs::Graphics::Lifecycle>();
+	}
 }
 
 static void LoadElf(const std::filesystem::path& elf, bool dbg_print_reloc = false,

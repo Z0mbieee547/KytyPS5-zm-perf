@@ -20,6 +20,7 @@ struct MemoryRange {
 	uint64_t m_size;
 };
 
+void PreInitWindow();
 void Initialize();
 void Shutdown();
 
