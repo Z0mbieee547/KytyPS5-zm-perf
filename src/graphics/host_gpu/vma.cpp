@@ -193,6 +193,8 @@ std::mutex                                g_recycle_mutex;
 std::vector<RecycledImage>                g_recycled; // oldest first
 uint64_t                                  g_recycled_bytes = 0;
 std::unordered_map<VkImage, RecycleKey>   g_recyclable; // live images created through CreateImage with a plain create info
+constexpr size_t RecycleMaxViewsPerImage = 16;
+std::unordered_map<VkImage, std::vector<std::pair<GraphicContext::RecycledImageViewKey, vk::ImageView>>> g_recycled_views;
 std::atomic<uint64_t>                     g_recycle_hits {0}, g_recycle_parks {0}, g_recycle_destroys {0};
 
 // Only plain create infos (no pNext chain, exclusive, optimal tiling, undefined initial layout) are recycled.
@@ -213,7 +215,18 @@ bool RecycleKeyOf(const vk::ImageCreateInfo& info, RecycleKey& key) {
 }
 
 // Destroys parked images past the age or count/byte limits (under g_recycle_mutex); `all` destroys every one.
-void TrimRecycled(VmaAllocator allocator, bool all) {
+void DestroyParkedViewsLocked(vk::Device device, VkImage img) {
+	const auto it = g_recycled_views.find(img);
+	if (it == g_recycled_views.end()) return;
+	if (device != nullptr) {
+		for (const auto& entry: it->second) {
+			if (entry.second != nullptr) device.destroyImageView(entry.second, nullptr);
+		}
+	}
+	g_recycled_views.erase(it);
+}
+
+void TrimRecycled(vk::Device device, VmaAllocator allocator, bool all) {
 	const auto now = std::chrono::steady_clock::now();
 	size_t     drop = 0;
 	uint64_t   bytes = g_recycled_bytes;
@@ -227,6 +240,7 @@ void TrimRecycled(VmaAllocator allocator, bool all) {
 	// A command in the ring may still name these images.
 	CommandRecorder::DrainBeforeDestroy();
 	for (size_t i = 0; i < drop; i++) {
+		DestroyParkedViewsLocked(device, g_recycled[i].image);
 		vmaDestroyImage(allocator, g_recycled[i].image, g_recycled[i].allocation);
 		g_recycle_destroys.fetch_add(1, std::memory_order_relaxed);
 	}
@@ -341,7 +355,15 @@ void GraphicContext::DestroyAllocator() {
 	}
 	{
 		std::lock_guard lock(g_recycle_mutex);
-		TrimRecycled(allocator, true);
+		TrimRecycled(device, allocator, true);
+		if (device != nullptr) {
+			for (auto& [img, vec]: g_recycled_views) {
+				for (const auto& entry: vec) {
+					if (entry.second != nullptr) device.destroyImageView(entry.second, nullptr);
+				}
+			}
+		}
+		g_recycled_views.clear();
 		g_recyclable.clear();
 	}
 	if (device_buffer_pool != nullptr) {
@@ -540,7 +562,7 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	bool              reused     = false;
 	if (recyclable && relocation == nullptr) {
 		std::lock_guard lock(g_recycle_mutex);
-		TrimRecycled(allocator, false);
+		TrimRecycled(device, allocator, false);
 		for (size_t i = g_recycled.size(); i-- > 0;) {
 			if (g_recycled[i].key == key) {
 				native_image     = g_recycled[i].image;
@@ -611,15 +633,28 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 			g_recycled_bytes += info.size;
 			g_recyclable.erase(found);
 			g_recycle_parks.fetch_add(1, std::memory_order_relaxed);
-			TrimRecycled(allocator, false);
+			TrimRecycled(device, allocator, false);
 			image.image      = nullptr;
 			image.allocation = nullptr;
 			return;
 		}
 	}
+	std::vector<vk::ImageView> orphan_views;
+	{
+		std::lock_guard lock(g_recycle_mutex);
+		if (const auto it = g_recycled_views.find(static_cast<VkImage>(image.image)); it != g_recycled_views.end()) {
+			for (const auto& entry: it->second) orphan_views.push_back(entry.second);
+			g_recycled_views.erase(it);
+		}
+	}
 	// A command in the ring may still name this image (VMA does not go through the
 	// dispatcher's destroy functions).
 	CommandRecorder::DrainBeforeDestroy();
+	if (device != nullptr) {
+		for (const auto v: orphan_views) {
+			if (v != nullptr) device.destroyImageView(v, nullptr);
+		}
+	}
 	vmaDestroyImage(allocator, image.image, image.allocation);
 	image.image      = nullptr;
 	image.allocation = nullptr;
@@ -628,11 +663,21 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 void GraphicContext::DestroyImageNow(VulkanImage& image) {
 	EXIT_IF(allocator == nullptr || image.image == nullptr || image.allocation == nullptr);
 	g_image_deletes.fetch_add(1, std::memory_order_relaxed);
+	std::vector<vk::ImageView> orphan_views;
 	{
 		std::lock_guard lock(g_recycle_mutex);
 		g_recyclable.erase(static_cast<VkImage>(image.image));
+		if (const auto it = g_recycled_views.find(static_cast<VkImage>(image.image)); it != g_recycled_views.end()) {
+			for (const auto& entry: it->second) orphan_views.push_back(entry.second);
+			g_recycled_views.erase(it);
+		}
 	}
 	CommandRecorder::DrainBeforeDestroy(); // as DeleteImage: VMA does not go through the dispatcher
+	if (device != nullptr) {
+		for (const auto v: orphan_views) {
+			if (v != nullptr) device.destroyImageView(v, nullptr);
+		}
+	}
 	vmaDestroyImage(allocator, image.image, image.allocation);
 	image.image      = nullptr;
 	image.allocation = nullptr;
@@ -641,7 +686,39 @@ void GraphicContext::DestroyImageNow(VulkanImage& image) {
 void GraphicContext::TrimRecycledImages() {
 	if (allocator == nullptr) return;
 	std::lock_guard lock(g_recycle_mutex);
-	TrimRecycled(allocator, true);
+	TrimRecycled(device, allocator, true);
+}
+
+vk::ImageView GraphicContext::TakeRecycledImageView(vk::Image image, const RecycledImageViewKey& key) {
+	if (image == nullptr) return nullptr;
+	std::lock_guard lock(g_recycle_mutex);
+	const auto it = g_recycled_views.find(static_cast<VkImage>(image));
+	if (it == g_recycled_views.end()) return nullptr;
+	auto& vec = it->second;
+	for (size_t i = 0; i < vec.size(); ++i) {
+		if (vec[i].first == key) {
+			const vk::ImageView view = vec[i].second;
+			vec[i] = vec.back();
+			vec.pop_back();
+			if (vec.empty()) g_recycled_views.erase(it);
+			return view;
+		}
+	}
+	return nullptr;
+}
+
+bool GraphicContext::ParkRecycledImageView(vk::Image image, const RecycledImageViewKey& key, vk::ImageView view) {
+	if (image == nullptr || view == nullptr) return false;
+	std::lock_guard lock(g_recycle_mutex);
+	const auto vk_img = static_cast<VkImage>(image);
+	if (!g_recyclable.contains(vk_img)) return false;
+	auto& vec = g_recycled_views[vk_img];
+	if (vec.size() >= RecycleMaxViewsPerImage) return false;
+	for (const auto& entry: vec) {
+		if (entry.first == key) return false;
+	}
+	vec.emplace_back(key, view);
+	return true;
 }
 
 std::vector<GraphicContext::BlockCensus> GraphicContext::CollectBlocks(uint32_t list_pct, bool ranges) const {

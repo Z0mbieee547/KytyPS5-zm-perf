@@ -194,6 +194,26 @@ struct GraphicContext {
 	void DestroyImageNow(VulkanImage& image);
 	// Texture relocation: destroys every parked image (they hold allocations in the blocks being emptied).
 	void TrimRecycledImages();
+	// Recycled VkImageView cache keyed by owning VkImage + view parameters.
+	struct RecycledImageViewKey {
+		uint32_t type         = 0;
+		uint32_t format       = 0;
+		uint8_t  swizzle_r    = 0;
+		uint8_t  swizzle_g    = 0;
+		uint8_t  swizzle_b    = 0;
+		uint8_t  swizzle_a    = 0;
+		uint32_t aspect       = 0;
+		uint32_t base_level   = 0;
+		uint32_t level_count  = 0;
+		uint32_t base_layer   = 0;
+		uint32_t layer_count  = 0;
+		uint32_t usage        = 0;
+		uint32_t min_lod_bits = 0;
+		bool     has_min_lod  = false;
+		bool     operator==(const RecycledImageViewKey& o) const = default;
+	};
+	[[nodiscard]] vk::ImageView TakeRecycledImageView(vk::Image image, const RecycledImageViewKey& key);
+	[[nodiscard]] bool          ParkRecycledImageView(vk::Image image, const RecycledImageViewKey& key, vk::ImageView view);
 	// Texture relocation: one VMA block of a device-local, not host-visible memory type, read from VMA's block lists.
 	struct BlockCensus {
 		VkDeviceMemory             memory = VK_NULL_HANDLE;
