@@ -482,27 +482,39 @@ void TryCaptureFsr3ForStreamline(RenderContext& ctx, const ShaderRecompiler::IR:
 		return;
 	}
 	uint32_t d_i = UINT32_MAX, mv_i = UINT32_MAX, o_i = UINT32_MAX, rw = 0;
+	static uint64_t g_seen[16] = {}; static uint32_t g_seen_n = 0;
+	bool seen = false;
+	for (uint32_t si = 0; si < g_seen_n; ++si) if (g_seen[si] == prog.shader_hash) seen = true;
+	if (!seen && g_seen_n < 16u) {
+		g_seen[g_seen_n++] = prog.shader_hash;
+		std::fprintf(stderr, "DLSS_FSR3_PASS hash=0x%016llx cb=%u render=%dx%d up=%dx%d jit=(%.3f,%.3f) mvS=(%.4f,%.4f) d2v=(%.3f,%.3f,%.3f,%.3f) fov=%.3f imgs:",
+		             (unsigned long long)prog.shader_hash, cb_i, r.iRenderSize[0], r.iRenderSize[1], r.iUpscaleSize[0], r.iUpscaleSize[1],
+		             r.fJitter[0], r.fJitter[1], r.fMotionVectorScale[0], r.fMotionVectorScale[1],
+		             r.fDeviceToViewDepth[0], r.fDeviceToViewDepth[1], r.fDeviceToViewDepth[2], r.fDeviceToViewDepth[3], r.fTanHalfFOV);
+		for (uint32_t i = 0; i < b.images.size() && i < prog.info.images.size(); ++i) {
+			if (!b.images[i].image_id) continue;
+			const auto& img = ctx.GetTextureCache().GetImage(b.images[i].image_id);
+			std::fprintf(stderr, " [%u:%c:%ux%u:f%u:d%d]", i, prog.info.images[i].written ? 'W' : 'R', img.backing.extent.width, img.backing.extent.height, (unsigned)img.backing.format, img.info.IsDepth() ? 1 : 0);
+		}
+		std::fprintf(stderr, "\n");
+	}
 	for (uint32_t i = 0; i < b.images.size() && i < prog.info.images.size(); ++i) {
 		if (!b.images[i].image_id) continue;
 		const auto& img = ctx.GetTextureCache().GetImage(b.images[i].image_id);
 		const bool wr = prog.info.images[i].written;
 		if (wr) ++rw;
-		if (!wr && img.info.IsDepth() && d_i == UINT32_MAX) d_i = i;
+		const bool is_dep = img.info.IsDepth() || img.backing.format == vk::Format::eR32Sfloat || img.backing.format == vk::Format::eD32Sfloat || img.backing.format == vk::Format::eD32SfloatS8Uint;
+		if (!wr && is_dep && d_i == UINT32_MAX) d_i = i;
 		if (!wr && IsMvFmt(img.backing.format) && mv_i == UINT32_MAX) mv_i = i;
-		if (wr && img.backing.extent.width == uint32_t(r.iUpscaleSize[0]) && img.backing.extent.height == uint32_t(r.iUpscaleSize[1]) &&
-		    !img.info.IsDepth() && !IsMvFmt(img.backing.format)) o_i = i;
+		if (wr && img.backing.extent.width == uint32_t(r.iUpscaleSize[0]) && img.backing.extent.height == uint32_t(r.iUpscaleSize[1]) && !is_dep && !IsMvFmt(img.backing.format)) o_i = i;
 	}
-	if (g_prep_h == 0 && d_i != UINT32_MAX && mv_i != UINT32_MAX) {
+	if (g_prep_h == 0 && d_i != UINT32_MAX && mv_i != UINT32_MAX && rw >= 4u) {
 		g_prep_h = prog.shader_hash; g_prep_cb = cb_i; g_prep_d = d_i; g_prep_mv = mv_i;
-		std::fprintf(stderr, "DLSS_FSR3_HOOK prepare_inputs: hash=0x%016llx cb=%u dep=%u mv=%u render=%dx%d upscale=%dx%d jitter=(%.4f,%.4f) mvScale=(%.4f,%.4f) d2v=(%.4f,%.4f,%.4f,%.4f) tanHalfFov=%.4f\n",
-		             (unsigned long long)g_prep_h, cb_i, d_i, mv_i, r.iRenderSize[0], r.iRenderSize[1], r.iUpscaleSize[0], r.iUpscaleSize[1],
-		             r.fJitter[0], r.fJitter[1], r.fMotionVectorScale[0], r.fMotionVectorScale[1],
-		             r.fDeviceToViewDepth[0], r.fDeviceToViewDepth[1], r.fDeviceToViewDepth[2], r.fDeviceToViewDepth[3], r.fTanHalfFOV);
+		std::fprintf(stderr, "DLSS_FSR3_HOOK prepare_inputs: hash=0x%016llx cb=%u dep=%u mv=%u rw=%u\n", (unsigned long long)g_prep_h, cb_i, d_i, mv_i, rw);
 		StreamlineDlss::NoteFsr3PrepareInputs(MakeSlAtt(ctx, b.images[d_i]), MakeSlAtt(ctx, b.images[mv_i]), to_cb(r));
-	} else if (g_acc_h == 0 && d_i == UINT32_MAX && o_i != UINT32_MAX && rw >= 2u) {
+	} else if (g_acc_h == 0 && rw == 3u && o_i != UINT32_MAX) {
 		g_acc_h = prog.shader_hash; g_acc_out = o_i;
-		std::fprintf(stderr, "DLSS_FSR3_HOOK accumulate: hash=0x%016llx out=%u upscale=%dx%d rw=%u\n",
-		             (unsigned long long)g_acc_h, o_i, r.iUpscaleSize[0], r.iUpscaleSize[1], rw);
+		std::fprintf(stderr, "DLSS_FSR3_HOOK accumulate: hash=0x%016llx out=%u rw=%u\n", (unsigned long long)g_acc_h, o_i, rw);
 		StreamlineDlss::NoteFsr3HudlessColor(MakeSlAtt(ctx, b.images[o_i]));
 	}
 }
