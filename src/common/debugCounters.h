@@ -27,6 +27,10 @@ enum class Counter {
 	PipelineCreateNs,
 	// Caches.
 	TextureUploadBytes,
+	TextureUploadNs,
+	NewImageNs,
+	ProtectNs,
+	EagerWaitNs,
 	TextureDownloadBytes,
 	TextureEvictions,
 	ColorMetadataReadbacks, // CPU blocked reading back GPU-written DCC/CMASK metadata.
