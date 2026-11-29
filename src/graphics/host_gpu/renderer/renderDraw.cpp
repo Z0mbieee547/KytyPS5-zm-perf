@@ -1566,14 +1566,14 @@ static bool DrawWritesMemory(const DrawRenderState& state) {
 // PERF async_draw_pipelines lines: draws skipped while their pipeline was being created, and draws that had to create
 // it on the GPU thread because they write memory (every 5 s while either grows).
 static void NoteAsyncDraw(bool skipped) {
+	if (!Common::EnvRead::PerfLines()) return;
 	static std::atomic<uint64_t> skipped_draws {0};
 	static std::atomic<uint64_t> writing_draws {0};
 	static std::atomic<int64_t>  last_line {0};
 	(skipped ? skipped_draws : writing_draws).fetch_add(1, std::memory_order_relaxed);
 	const auto now  = std::chrono::steady_clock::now().time_since_epoch().count();
 	auto       last = last_line.load(std::memory_order_relaxed);
-	if (Common::EnvRead::PerfLines() &&
-	    now - last >= std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::seconds(5)).count() &&
+	if (now - last >= std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::seconds(5)).count() &&
 	    last_line.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
 		std::fprintf(stderr, "PERF async_draw_pipelines skipped=%llu writing_draws_waited=%llu\n",
 		             static_cast<unsigned long long>(skipped_draws.load(std::memory_order_relaxed)),
@@ -1798,6 +1798,7 @@ void T1bCheck(const DrawRenderState& state, const std::array<RenderColorInfo, RE
 	}
 	if (!repeatable) s.not_repeatable++;
 	if (!registry_same) s.moved++;
+	if (!Common::EnvRead::PerfLines()) return;
 	const auto now = std::chrono::steady_clock::now();
 	if (now - s.window < std::chrono::seconds(5)) return;
 	std::fprintf(stderr,
@@ -1843,6 +1844,7 @@ void NoteMiss(int bucket, bool hit, const TargetMemo& memo, const TargetKey& k) 
 		                                                                               : 2;
 	}
 	s.why[static_cast<size_t>(bucket)][static_cast<size_t>(why)]++;
+	if (!Common::EnvRead::PerfLines()) return;
 	const auto now = std::chrono::steady_clock::now();
 	if (now - s.window < std::chrono::seconds(5)) return;
 	static const char* const names[4] = {"Deferred", "shadows", "PS Lights", "other draws"};
@@ -1878,6 +1880,7 @@ void NoteT1a(bool repeatable, int first, bool moved) {
 	if (repeatable && !moved) s.repeatable++;
 	if (moved) s.moved++;
 	if (first >= 0 && first < 7) s.first[static_cast<size_t>(first)]++;
+	if (!Common::EnvRead::PerfLines()) return;
 	const auto now = std::chrono::steady_clock::now();
 	if (now - s.window < std::chrono::seconds(5)) return;
 	const auto pc = [&](uint64_t v) { return 100.0 * static_cast<double>(v) / static_cast<double>(s.searched); };

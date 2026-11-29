@@ -67,6 +67,7 @@
 #include <tuple>
 #include <vector>
 #include <unordered_map>
+#include <tracy_robin_hood.h>
 #include <unordered_set>
 #include <xxhash.h>
 #include <array>
@@ -1225,7 +1226,7 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 		return soft_null();
 	}
 	// The thread's description memo; soft resolves are never cached.
-	thread_local std::unordered_map<TextureDescKey, TextureDescEntry, TextureDescKeyHash> desc_cache;
+	thread_local tracy::unordered_flat_map<TextureDescKey, TextureDescEntry, TextureDescKeyHash> desc_cache;
 	const bool     use_desc_cache = !m_soft_texture_resolve;
 	TextureDescKey desc_key {};
 	if (use_desc_cache) {
@@ -2841,9 +2842,10 @@ bool RenderExecutor::PrepareBindlessTable(uint64_t shader_hash, const ShaderReco
 				t_long_prep_parts[41] = covered;
 				t_long_prep_parts[42] = table.covered;
 			}
-			const auto large_start = large ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+			const bool time_large  = large && Common::EnvRead::PerfLines();
+			const auto large_start = time_large ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 			if (!TranslateBindlessTable(table, covered, hash, frame, shader_hash)) return fallback(Fallback::ArenaFull);
-			if (large) {
+			if (time_large) {
 				stats.large_translate_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
 				                                                      std::chrono::steady_clock::now() - large_start)
 				                                                      .count());
@@ -3913,8 +3915,8 @@ struct ImageReplaySlot {
 	uint8_t why = 0;
 };
 // The image replay slots of this thread (ResolveTextureReplay; project 15 S2b peeks them without inserting).
-std::unordered_map<uint64_t, ImageReplaySlot>& ImageReplaySlots() {
-	static thread_local std::unordered_map<uint64_t, ImageReplaySlot> slots;
+tracy::unordered_flat_map<uint64_t, ImageReplaySlot>& ImageReplaySlots() {
+	static thread_local tracy::unordered_flat_map<uint64_t, ImageReplaySlot> slots;
 	return slots;
 }
 } // namespace
@@ -4029,8 +4031,8 @@ struct TableSet {
 struct TableSetStats {
 	uint64_t stages = 0, hits = 0, prep_fail = 0, rebind_hits = 0, rebind_fail = 0, stores = 0;
 };
-std::unordered_map<const void*, std::vector<std::unique_ptr<TableSet>>>& TableSets() {
-	static thread_local std::unordered_map<const void*, std::vector<std::unique_ptr<TableSet>>> sets;
+tracy::unordered_node_map<const void*, std::vector<std::unique_ptr<TableSet>>>& TableSets() {
+	static thread_local tracy::unordered_node_map<const void*, std::vector<std::unique_ptr<TableSet>>> sets;
 	return sets;
 }
 using TableSetList = std::vector<std::unique_ptr<TableSet>>;
@@ -4242,8 +4244,8 @@ bool On() {
 	}();
 	return on;
 }
-std::unordered_map<uint64_t, Entry>& Map() { // GPU thread
-	static std::unordered_map<uint64_t, Entry> map;
+tracy::unordered_flat_map<uint64_t, Entry>& Map() { // GPU thread
+	static tracy::unordered_flat_map<uint64_t, Entry> map;
 	return map;
 }
 Stats& GetStats() {
@@ -4297,8 +4299,8 @@ struct Stats {
 	uint32_t logged = 0;
 };
 Stats g_stats;
-std::unordered_map<const void*, Stage>& Pending() {
-	static std::unordered_map<const void*, Stage> pending; // execution thread
+tracy::unordered_flat_map<const void*, Stage>& Pending() {
+	static tracy::unordered_flat_map<const void*, Stage> pending; // execution thread
 	return pending;
 }
 bool Check() {

@@ -17,6 +17,7 @@
 #include <optional>
 #include <span>
 #include <unordered_map>
+#include <tracy_robin_hood.h>
 #include <tuple>
 #include <vector>
 
@@ -623,7 +624,7 @@ private:
 	bool                                  m_bindless_cached      = false;
 	uint64_t                              m_bindless_draw             = 0;
 	std::vector<uint32_t>                 m_bindless_words;
-	std::unordered_map<uint64_t, uint64_t> m_bindless_refreshed; // image -> last refreshed frame
+	tracy::unordered_flat_map<uint64_t, uint64_t> m_bindless_refreshed; // image -> last refreshed frame
 	uint64_t                              m_bindless_stats_frame = 0;
 	std::vector<BindlessTable::Heap*>           m_bindless_draw_heaps; // heaps of the stage being prepared
 	std::vector<uint32_t>                       m_bindless_inherit_keys;
