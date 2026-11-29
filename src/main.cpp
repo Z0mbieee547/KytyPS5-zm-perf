@@ -7,6 +7,7 @@
 #include "common/threads.h"
 #include "common/virtualMemory.h"
 #include "emulator.h"
+#include "graphics/presentation/streamlineDlss.h"
 #include "kytyGitVersion.h"
 
 #include <algorithm>
@@ -490,6 +491,11 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 }
 
 static int Main(int argc, char* argv[]) {
+	for (int i = 1; i < argc; ++i) {
+		if (std::string_view(argv[i]) == "--dlss-check") {
+			return Libs::Graphics::StreamlineDlss::RunSelfCheck();
+		}
+	}
 	VirtualMemory::Init();
 	InitializeThreads();
 
@@ -542,7 +548,12 @@ int wmain(int argc, wchar_t* argv[]) {
 #else
 
 int main(int argc, char* argv[]) {
-    return Main(argc, argv);
+	for (int i = 1; i < argc; ++i) {
+		if (std::string_view(argv[i]) == "--dlss-check") {
+			return Libs::Graphics::StreamlineDlss::RunSelfCheck();
+		}
+	}
+	return Main(argc, argv);
 }
 
 #endif

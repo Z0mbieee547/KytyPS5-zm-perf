@@ -1736,6 +1736,14 @@ QProcessEnvironment MainDialogPrivate::GameEnvironment(const Configuration& info
 	if (g_precompile_threads > 0) {
 		env.insert(QStringLiteral("KYTY_SHADER_PRECOMPILE_THREADS"), QString::number(g_precompile_threads));
 	}
+	if (info.dlss_fg_enabled) {
+		env.insert(QStringLiteral("KYTY_DLSS_FG"), QStringLiteral("1"));
+		const int mult = std::clamp(info.dlss_fg_multiplier, 2, 4);
+		env.insert(QStringLiteral("KYTY_DLSS_FG_MULT"), QString::number(mult));
+		if (!info.streamline_dir.trimmed().isEmpty()) {
+			env.insert(QStringLiteral("KYTY_STREAMLINE_DIR"), info.streamline_dir.trimmed());
+		}
+	}
 	// The Mods page's emulator-setting mods: an enabled plan entry with an "env" object (no memory writes).
 	if (QFile plan(Cheats::PlanPath(info.title_id)); plan.open(QIODevice::ReadOnly)) {
 		for (const auto& value: QJsonDocument::fromJson(plan.readAll()).object().value(QStringLiteral("mods")).toArray()) {

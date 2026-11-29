@@ -121,6 +121,9 @@ public:
 	bool                   fullscreen_enabled          = false;
 	bool                   hide_cursor_enabled         = false;
 	bool                   readback_linear_images      = true; // v0.1.6: on by default (see ReadSettings)
+	bool                   dlss_fg_enabled             = false;
+	int                    dlss_fg_multiplier          = 2;
+	QString                streamline_dir;
 	bool                   tessellation_enabled        = true;
 	// --perf-overlay for the game: the performance panel shown from the start (F2 hides or shows it, Shift+F2 its
 	// details).
@@ -157,6 +160,9 @@ public:
 		fullscreen_enabled          = other.fullscreen_enabled;
 		hide_cursor_enabled         = other.hide_cursor_enabled;
 		readback_linear_images      = other.readback_linear_images;
+		dlss_fg_enabled             = other.dlss_fg_enabled;
+		dlss_fg_multiplier          = other.dlss_fg_multiplier;
+		streamline_dir              = other.streamline_dir;
 		tessellation_enabled        = other.tessellation_enabled;
 		overlay_enabled             = other.overlay_enabled;
 		trophy_enabled              = other.trophy_enabled;
@@ -206,6 +212,9 @@ public:
 		KYTY_CFG_SET(fullscreen_enabled);
 		KYTY_CFG_SET(hide_cursor_enabled);
 		KYTY_CFG_SET(readback_linear_images);
+		KYTY_CFG_SET(dlss_fg_enabled);
+		KYTY_CFG_SET(dlss_fg_multiplier);
+		KYTY_CFG_SET(streamline_dir);
 		s->setValue("readback_default_v016", true); // the one-time switch below is done
 		KYTY_CFG_SET(tessellation_enabled);
 		KYTY_CFG_SET(overlay_enabled);
@@ -253,6 +262,9 @@ public:
 		KYTY_CFG_GET(fullscreen_enabled);
 		KYTY_CFG_GET(hide_cursor_enabled);
 		KYTY_CFG_GET(readback_linear_images);
+		KYTY_CFG_GET(dlss_fg_enabled);
+		KYTY_CFG_GET(dlss_fg_multiplier);
+		KYTY_CFG_GET(streamline_dir);
 		// v0.1.6: the read-back of GPU-written linear images is on by default (players: faces that stayed missing appear with
 		// it; the town walk costs ~1.7% fps). Settings saved before keep the old default "false", so it is switched on once;
 		// a choice saved after that is kept.
