@@ -43,6 +43,28 @@
                 }
             ],
             "name": "Render 720p (1280x720 via DRS index 15 + table entry 0x01bf8208; disable 1080p mod first)"
+        },
+        {
+            "enabled": false,
+            "memory": [
+                {
+                    "off": "7511",
+                    "offset": "0x014eeb93",
+                    "on": "eb11"
+                }
+            ],
+            "name": "Disable RTGI (forces m_rtgiActiveThisFrame=0 in FUN_014eeae0; skips all RTGI passes)"
+        },
+        {
+            "enabled": false,
+            "memory": [
+                {
+                    "off": "554889e5",
+                    "offset": "0x014c6850",
+                    "on": "c3909090"
+                }
+            ],
+            "name": "Disable Cascaded Shadow Map Draws (early RET in CSM vtable[14] FUN_014c6850; big CPU+GPU boost)"
         }
     ],
     "process": "eboot.bin",
