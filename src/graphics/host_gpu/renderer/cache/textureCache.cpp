@@ -298,7 +298,6 @@ static bool EvictReuseTrace() {
 
 ImageId TextureCache::InsertImage(const ImageInfo& info) {
 	const Common::SlowFrame::Scope slow_frame_scope(Common::SlowFrame::NewImage); // KYTY_TRACE_SLOW_FRAMES
-	const Common::DebugCounters::ScopedTimer ni_timer(Common::DebugCounters::Counter::NewImageNs, Common::DebugCounters::Counter::NewImageNs);
 	Common::StartupTrace::Scope startup_scope(Common::StartupTrace::Counter::ImageCreate); // KYTY_TRACE_STARTUP
 	const auto id = m_slot_images.insert(m_graphics, m_scheduler, info);
 	m_slot_images[id].self_id = id; // bindless table refresh events (the bindless layout log)
@@ -2063,7 +2062,6 @@ bool TextureCache::CanDownload(const Image& image) const {
 
 void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_offset) {
 	const Common::SlowFrame::Scope slow_frame_scope(Common::SlowFrame::UploadImage); // KYTY_TRACE_SLOW_FRAMES
-	const Common::DebugCounters::ScopedTimer up_timer(Common::DebugCounters::Counter::TextureUploadNs, Common::DebugCounters::Counter::TextureUploadNs);
 	auto& destination = image.depth_id ? m_slot_images[image.depth_id] : image;
 	// KYTY_FIX_STENCIL_PLANE_WRITES: the guest bytes of a stencil plane the depth image does not hold go to that
 	// plane's saved copy, not over the plane the image holds.
@@ -2102,7 +2100,6 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 			destination.Upload(copies, linear.buffer, linear.offset, linear.size);
 		}
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear.size);
-		if (linear.size >= 4ull * 1024ull * 1024ull) { static uint32_t big_n = 0; if ((big_n++ % 32u) == 0u) std::fprintf(stderr, "BIG_TEX_UP n=%u addr=0x%llx %ux%ux%u mips=%u fmt=%u bytes=%.1fMB\n", big_n, (unsigned long long)info.data.address, info.extent.width, info.extent.height, info.resources.layers, info.resources.levels, (unsigned)info.pixel_format, linear.size / 1e6); }
 		return;
 	}
 

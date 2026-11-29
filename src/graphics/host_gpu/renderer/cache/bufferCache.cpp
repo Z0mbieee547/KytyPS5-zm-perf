@@ -4578,7 +4578,6 @@ void BufferCache::ApplyEagerReadbacks(uint64_t vaddr, uint64_t size, bool wait) 
 			const bool              open       = entry.tick >= m_scheduler.CurrentTick();
 			const auto              wait_start = std::chrono::steady_clock::now();
 			SyncTimeline::SiteScope timeline_site(SyncTimeline::Site::Eager); // KYTY_TRACE_SYNC_TIMELINE
-			const Common::DebugCounters::ScopedTimer ew_timer(Common::DebugCounters::Counter::EagerWaitNs, Common::DebugCounters::Counter::EagerWaitNs);
 			m_scheduler.Wait(entry.tick);
 			m_scheduler.WaitPriorityOperations(entry.tick);
 			EXIT_IF(!entry.done->load(std::memory_order_acquire));
