@@ -409,7 +409,11 @@ void TextureCache::UnregisterImage(ImageId id) {
 	}
 	if (OwnerMode() != 0u) OwnerUnregister(id); // KYTY_FIX_IMAGE_MEMORY_OWNER
 	DisarmImageRead(image);
-	{
+	static const bool trace_unregister = [] {
+		const char* v = std::getenv("KYTY_TRACE_PERF");
+		return v != nullptr && v[0] != '\0' && v[0] != '0';
+	}();
+	if (trace_unregister) [[unlikely]] {
 		const char* why = m_unregister_reason != nullptr ? m_unregister_reason : "other";
 		char        key[160];
 		std::snprintf(key, sizeof(key), "%s/%s/%ux%ux%u/l%u/m%u@%llx", why, vk::to_string(image.info.pixel_format).c_str(),
@@ -450,6 +454,10 @@ void TextureCache::UnregisterImage(ImageId id) {
 	m_registered_bytes -= std::min(m_registered_bytes, image.registered_bytes);
 	image.registered_bytes = 0;
 	image.registered = false;
+	if (image.bindless_watched) {
+		image.bindless_watched = false;
+		g_bindless_layout_epoch.fetch_add(1, std::memory_order_relaxed);
+	}
 	// The count it added at its registration (common/lookupMemo.h; its address cannot change while registered).
 	if (ImageStartCount(image.info.data.address).fetch_sub(1, std::memory_order_release) == 0u) {
 		ImageStartCount(image.info.data.address).fetch_add(1, std::memory_order_release);

@@ -609,8 +609,8 @@ private:
 	// The last bindless image lists CommitBindings walked, with the epochs of that walk.
 	struct BindlessLayoutMemo {
 		std::vector<ImageId> ids;
-		uint64_t             registry = 0;
-		uint64_t             layouts  = 0;
+		uint64_t             hash    = 0;
+		uint64_t             layouts = 0;
 	};
 	std::array<BindlessLayoutMemo, 8> m_bindless_layout_memos {};
 	uint32_t                          m_bindless_layout_memo_next = 0;

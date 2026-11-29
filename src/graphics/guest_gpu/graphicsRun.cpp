@@ -1634,7 +1634,7 @@ void GuestGpu::ResolveHelperThread(uint32_t index) {
 		const char* oracle = std::getenv("KYTY_CHECK_CHUNKS");
 		return !(oracle != nullptr && oracle[0] == '2');
 	}();
-	constexpr uint64_t PlanMargin = 16;
+	constexpr uint64_t PlanMargin = 64;
 	while (auto task = tasks.Pop()) {
 		if (helper_plans && (task->member || task->dispatch)) {
 			const uint64_t claimed = m_tasks_claimed.load(std::memory_order_relaxed);
