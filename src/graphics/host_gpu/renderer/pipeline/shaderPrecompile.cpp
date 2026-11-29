@@ -1769,6 +1769,8 @@ uint64_t ShaderPrecompiler::Revision() {
 	return revision;
 }
 
+static bool ShaderReuseOnDemand();
+
 ShaderPrecompiler::ShaderPrecompiler(GraphicContext& graphics, vk::PipelineCache driver_cache,
                                      std::filesystem::path journal, std::filesystem::path graphics_journal,
                                      std::atomic<uint32_t>& created, PrecompileWarmList* warm)
@@ -1785,13 +1787,6 @@ ShaderPrecompiler::ShaderPrecompiler(GraphicContext& graphics, vk::PipelineCache
 	std::vector<Job>  compute_jobs;
 	std::vector<Job>  graphics_jobs;
 	std::vector<Job>  stage_jobs;
-	LoadCompute(skipped, compute_jobs);
-	std::ranges::stable_sort(compute_jobs, [&](const Job& a, const Job& b) {
-		return m_compute_records[a.record].code.size() > m_compute_records[b.record].code.size();
-	});
-	if (GraphicsEnabled()) {
-		LoadGraphics(skipped, graphics_jobs, stage_jobs);
-	}
 	if (ShaderReuseEnabled() && ShaderReuseDiskMode() != 0) {
 		auto path = m_journal_path;
 		auto name = path.filename().string();
@@ -1803,13 +1798,32 @@ ShaderPrecompiler::ShaderPrecompiler(GraphicContext& graphics, vk::PipelineCache
 		                             DeviceFingerprint(m_graphics), properties.driverVersion};
 		m_disk = std::make_unique<ReuseDisk>(path, XXH3_64bits(identity, sizeof(identity)));
 	}
+	LoadCompute(skipped, compute_jobs);
+	std::ranges::stable_sort(compute_jobs, [&](const Job& a, const Job& b) {
+		return m_compute_records[a.record].code.size() > m_compute_records[b.record].code.size();
+	});
+	if (GraphicsEnabled()) {
+		LoadGraphics(skipped, graphics_jobs, stage_jobs);
+	}
 	// The null share journal: the records are fixed now (m_stages is node-based).
+	const bool seed_disk = m_disk != nullptr && ShaderReuseDiskMode() == 1 && ShaderReuseOnDemand();
 	for (const auto& record: m_compute_records) {
-		m_program_records[ProgramKey(RecordIdentity(record))].push_back(&record);
+		const uint64_t program = ProgramKey(RecordIdentity(record));
+		m_program_records[program].push_back(&record);
+		if (seed_disk) {
+			const uint64_t key = record.Key();
+			if (m_disk->Contains(key)) m_disk_records.try_emplace(key, &record);
+			if (m_disk->ContainsPlan(program)) m_disk_program_records.try_emplace(program, &record);
+		}
 	}
 	for (const auto key: m_stage_order) {
-		const auto& record = m_stages.at(key).record;
-		m_program_records[ProgramKey(RecordIdentity(record))].push_back(&record);
+		const auto&    record  = m_stages.at(key).record;
+		const uint64_t program = ProgramKey(RecordIdentity(record));
+		m_program_records[program].push_back(&record);
+		if (seed_disk) {
+			if (m_disk->Contains(key)) m_disk_records.try_emplace(key, &record);
+			if (m_disk->ContainsPlan(program)) m_disk_program_records.try_emplace(program, &record);
+		}
 	}
 	// Both kinds in proportion, each in its journal's order (the order an earlier run first needed them in): the
 	// job whose position in its own list is earlier goes first.
@@ -1951,8 +1965,6 @@ std::unordered_set<uint64_t> ShaderPrecompiler::LoadSuspects() {
 	return skipped;
 }
 
-static bool ShaderReuseOnDemand();
-
 void ShaderPrecompiler::LoadCompute(const std::unordered_set<uint64_t>& skipped, std::vector<Job>& jobs) {
 	const auto bytes     = ReadFileBytes(m_journal_path);
 	bool       header_ok = false;
@@ -1991,7 +2003,7 @@ void ShaderPrecompiler::LoadCompute(const std::unordered_set<uint64_t>& skipped,
 		} else if (m_warm != nullptr && m_warm->Contains(job.key, false)) {
 			// Its pipeline is in the saved driver cache already: a compile would only hit it. the shader reuse:
 			// it is still translated and compiled for the reuse store, without a pipeline.
-			if (ShaderReuseEnabled() && !ShaderReuseOnDemand()) {
+			if (ShaderReuseEnabled() && !(ShaderReuseOnDemand() && m_disk != nullptr && m_disk->Contains(job.key))) {
 				job.warm = true;
 			} else {
 				job.state = JobState::Dropped;
@@ -2105,7 +2117,7 @@ void ShaderPrecompiler::LoadGraphics(const std::unordered_set<uint64_t>& skipped
 		if (suspect) {
 			job.state = JobState::Dropped;
 			suspects++;
-		} else if (m_warm != nullptr && m_warm->Contains(key, true) && (!ShaderReuseEnabled() || ShaderReuseOnDemand())) {
+		} else if (m_warm != nullptr && m_warm->Contains(key, true) && (!ShaderReuseEnabled() || (ShaderReuseOnDemand() && m_disk != nullptr && [&] { bool all = true; ForEachStage(record, [&](uint64_t st) { if (!m_disk->Contains(st)) all = false; }); return all; }()))) {
 			// Its pipeline is in the saved driver cache already: its stages need no compile for it.
 			job.state = JobState::Dropped;
 			warm++;
@@ -2128,7 +2140,7 @@ void ShaderPrecompiler::LoadGraphics(const std::unordered_set<uint64_t>& skipped
 		auto& stage = m_stages.at(key);
 		if (stage.users != 0) continue;
 		orphans++;
-		if (!ShaderReuseEnabled() || ShaderReuseOnDemand() || skipped.contains(key)) continue;
+		if (!ShaderReuseEnabled() || (ShaderReuseOnDemand() && m_disk != nullptr && m_disk->Contains(key)) || skipped.contains(key)) continue;
 		stage.users = 1; // the job's (a miss while it is queued is pending)
 		Job job;
 		job.key        = key;
