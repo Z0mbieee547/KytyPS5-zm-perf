@@ -1,4 +1,5 @@
 #include "graphics/presentation/performanceOverlay.h"
+#include "graphics/presentation/streamlineDlss.h"
 
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
@@ -420,11 +421,23 @@ void Refresh(Snapshot& shown, const GraphicContext& graphics, Clock::time_point 
 	}
 }
 
+void DlssOverlayRows(const Snapshot& shown) {
+	const auto dlss = StreamlineDlss::GetOverlayStats();
+	if (!dlss.active) return;
+	const double fg_fps = dlss.fg_fps > 0.1 ? dlss.fg_fps : (shown.fps * static_cast<double>(dlss.presented_last));
+	const char*  state  = dlss.presented_last > 1u ? "Active" : (dlss.has_depth && dlss.has_mvec ? "Armed" : "Waiting");
+	Row("DLSS Frame Gen", Fmt("%ux  (%s)", dlss.target_mult, state), dlss.presented_last > 1u ? GOOD : MEDIUM);
+	Row("Original FPS", Fmt("%.1f FPS  (%.1f ms)", shown.fps, shown.frame_ms), FrameTimeColor(shown.frame_ms));
+	Row("Frame Gen FPS", Fmt("%.1f FPS  (%ux out)", fg_fps, dlss.presented_last),
+	    FrameTimeColor(fg_fps > 0.1 ? 1000.0 / fg_fps : shown.frame_ms));
+}
+
 void DrawCompact(const Snapshot& shown) {
 	if (!ImGui::BeginTable("##performance", 2, TABLE_FLAGS)) {
 		return;
 	}
 	const auto& host = shown.host;
+	DlssOverlayRows(shown);
 	if (shown.max_frame_ms > 0.0) {
 		Row("Worst frame", Fmt("%.1f ms", shown.max_frame_ms), FrameTimeColor(shown.max_frame_ms));
 	}
@@ -452,6 +465,7 @@ void DrawCompact(const Snapshot& shown) {
 void DrawFramesAndCpu(const Snapshot& shown, vk::Extent2D extent) {
 	const auto& host = shown.host;
 	if (BeginSection("Frames")) {
+		DlssOverlayRows(shown);
 		if (shown.low_fps > 0.0) {
 			Row("1% low", Fmt("%.1f FPS", shown.low_fps), FrameTimeColor(1000.0 / shown.low_fps));
 		}

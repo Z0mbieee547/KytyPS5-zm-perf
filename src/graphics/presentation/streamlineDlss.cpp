@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <atomic>
 #include <cfloat>
 #include <cstddef>
@@ -254,6 +255,7 @@ using PfnSlSetTagForFrame         = int32_t (*)(const void*, const SlViewportHan
 using PfnSlDlssgSetOptions        = int32_t (*)(const SlViewportHandle*, const SlDlssgOptions*);
 using PfnSlDlssgGetState          = int32_t (*)(const SlViewportHandle*, SlDlssgState*, const SlDlssgOptions*);
 using PfnSlReflexSetOptions       = int32_t (*)(const SlReflexOptions*);
+using PfnSlPclSetMarker           = int32_t (*)(uint32_t, const void*);
 
 struct State {
 #if defined(_WIN32)
@@ -270,6 +272,14 @@ struct State {
 	PfnSlDlssgSetOptions        slDLSSGSetOptions        = nullptr;
 	PfnSlDlssgGetState          slDLSSGGetState          = nullptr;
 	PfnSlReflexSetOptions       slReflexSetOptions       = nullptr;
+	PfnSlPclSetMarker           slPCLSetMarker           = nullptr;
+	void*                       last_token               = nullptr;
+	uint32_t                    presented_last           = 1;
+	uint32_t                    dlssg_status             = 0;
+	bool                        logged_inputs            = false;
+	std::chrono::steady_clock::time_point fps_win_start {};
+	uint64_t                    fps_win_presented        = 0;
+	double                      measured_fg_fps          = 0.0;
 
 	bool                     initialized     = false;
 	bool                     active          = false;
@@ -342,6 +352,21 @@ bool Requested() {
 
 bool Active() {
 	return g_sl.active;
+}
+
+OverlayStats GetOverlayStats() noexcept {
+	OverlayStats out {};
+	out.active      = g_sl.active;
+	out.target_mult = g_sl.target_mult;
+	if (!g_sl.active) return out;
+	std::scoped_lock lock(g_sl.inputs_mutex);
+	out.presented_last  = g_sl.presented_last;
+	out.status          = g_sl.dlssg_status;
+	out.has_depth       = (g_sl.last_depth.image != nullptr);
+	out.has_mvec        = (g_sl.last_mvec.image != nullptr);
+	out.total_presented = g_sl.total_presented;
+	out.fg_fps          = g_sl.measured_fg_fps;
+	return out;
 }
 
 uint32_t TargetMultiplier() {
@@ -499,6 +524,10 @@ bool OnDeviceCreated(GraphicContext& ctx) {
 	}
 	g_sl.slDLSSGSetOptions = reinterpret_cast<PfnSlDlssgSetOptions>(fn_set);
 	g_sl.slDLSSGGetState   = reinterpret_cast<PfnSlDlssgGetState>(fn_get);
+	void* fn_pcl = nullptr;
+	if (g_sl.slGetFeatureFunction(kFeaturePcl, "slPCLSetMarker", &fn_pcl) == 0 && fn_pcl != nullptr) {
+		g_sl.slPCLSetMarker = reinterpret_cast<PfnSlPclSetMarker>(fn_pcl);
+	}
 	if (g_sl.slGetFeatureFunction(kFeatureReflex, "slReflexSetOptions", &fn_rfx) == 0 && fn_rfx != nullptr) {
 		g_sl.slReflexSetOptions = reinterpret_cast<PfnSlReflexSetOptions>(fn_rfx);
 		SlReflexOptions ropt {};
@@ -540,6 +569,14 @@ void TagFrameForPresent(vk::CommandBuffer cmd, const SceneAttachment& hudless_co
 	const uint32_t fidx  = ++g_sl.frame_index;
 	void*          token = nullptr;
 	if (g_sl.slGetNewFrameToken(&token, &fidx) != 0 || token == nullptr) return;
+	g_sl.last_token = token;
+	if (g_sl.slPCLSetMarker != nullptr) {
+		(void)g_sl.slPCLSetMarker(0u, token);
+		(void)g_sl.slPCLSetMarker(1u, token);
+		(void)g_sl.slPCLSetMarker(2u, token);
+		(void)g_sl.slPCLSetMarker(3u, token);
+		(void)g_sl.slPCLSetMarker(4u, token);
+	}
 
 	SlViewportHandle vp {};
 	SlConstants      consts {};
@@ -583,8 +620,16 @@ void TagFrameForPresent(vk::CommandBuffer cmd, const SceneAttachment& hudless_co
 	add_tag(hudless_color, kBufHudlessColor);
 	add_tag(depth, kBufDepth);
 	add_tag(mvec, kBufMotionVectors);
+	if (!g_sl.logged_inputs && (depth.image != nullptr || mvec.image != nullptr)) {
+		g_sl.logged_inputs = true;
+		std::fprintf(stderr, "DLSS_FG inputs: depth=%ux%u(fmt=%u) mvec=%ux%u(fmt=%u) hudless=%ux%u(fmt=%u) pcl=%d\n",
+		             depth.width, depth.height, static_cast<uint32_t>(depth.format),
+		             mvec.width, mvec.height, static_cast<uint32_t>(mvec.format),
+		             hudless_color.width, hudless_color.height, static_cast<uint32_t>(hudless_color.format),
+		             g_sl.slPCLSetMarker != nullptr ? 1 : 0);
+	}
 	if (tag_count > 0) {
-		(void)g_sl.slSetTagForFrame(token, &vp, tags.data(), tag_count, static_cast<VkCommandBuffer>(cmd));
+		(void)g_sl.slSetTagForFrame(token, &vp, tags.data(), tag_count, nullptr);
 	}
 
 	SlDlssgOptions opts {};
@@ -612,12 +657,35 @@ void OnAfterPresent() {
 	SlDlssgOptions   opts {};
 	opts.mode                = kDlssgOn;
 	opts.numFramesToGenerate = std::clamp(g_sl.target_mult - 1u, 1u, g_sl.max_gen);
+	if (g_sl.slPCLSetMarker != nullptr && g_sl.last_token != nullptr) {
+		(void)g_sl.slPCLSetMarker(5u, g_sl.last_token);
+	}
 	SlDlssgState st {};
 	if (g_sl.slDLSSGGetState(&vp, &st, &opts) == 0) {
-		g_sl.total_presented += st.numFramesActuallyPresented;
+		const uint32_t pres = std::max(1u, st.numFramesActuallyPresented);
+		g_sl.total_presented += pres;
+		const auto now = std::chrono::steady_clock::now();
+		if (g_sl.fps_win_start == std::chrono::steady_clock::time_point {}) {
+			g_sl.fps_win_start     = now;
+			g_sl.fps_win_presented = g_sl.total_presented;
+		} else {
+			const double sec = std::chrono::duration<double>(now - g_sl.fps_win_start).count();
+			if (sec >= 0.5) {
+				const double fps = static_cast<double>(g_sl.total_presented - g_sl.fps_win_presented) / sec;
+				g_sl.fps_win_start     = now;
+				g_sl.fps_win_presented = g_sl.total_presented;
+				std::scoped_lock lock(g_sl.inputs_mutex);
+				g_sl.measured_fg_fps = fps;
+			}
+		}
+		{
+			std::scoped_lock lock(g_sl.inputs_mutex);
+			g_sl.presented_last = pres;
+			g_sl.dlssg_status   = st.status;
+		}
 		if ((g_sl.frame_index % 120u) == 0u) {
 			std::fprintf(stderr, "DLSS_FG status: app_frames=%u presented_last=%u total_presented=%llu mult=%ux status=%u\n",
-			             g_sl.frame_index, st.numFramesActuallyPresented,
+			             g_sl.frame_index, pres,
 			             static_cast<unsigned long long>(g_sl.total_presented), g_sl.target_mult, st.status);
 		}
 	}
