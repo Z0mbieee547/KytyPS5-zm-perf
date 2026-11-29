@@ -62,7 +62,7 @@ static uint32_t RegionCapacity(uint32_t entries) {
 // 1 Mi entries for heap regions.
 // The large tables are in the arena (2 x 326,312 entries at the peak of a 34-minute session over its 1.23 million); heap
 // regions keep 1 Mi entries below it (the tables' empty uses).
-static constexpr uint32_t TableArenaEntries = ShaderRecompiler::IR::WatchdogReportBase - (1u << 20u);
+static constexpr uint32_t TableArenaEntries = ShaderRecompiler::IR::WatchdogReportBase - (2u << 20u);
 
 namespace {
 
