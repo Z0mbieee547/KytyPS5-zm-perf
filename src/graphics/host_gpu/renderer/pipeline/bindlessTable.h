@@ -218,8 +218,12 @@ public:
 			return static_cast<size_t>(hash);
 		}
 	};
-	std::unordered_map<std::pair<uint32_t, std::array<uint32_t, 8>>, DescriptorSlot, DescriptorKeyHash>
-	    descriptor_slots;
+	using DescriptorKey = std::pair<uint32_t, std::array<uint32_t, 8>>;
+	using DescriptorSlotMap = std::unordered_map<DescriptorKey, DescriptorSlot, DescriptorKeyHash>;
+	DescriptorSlotMap descriptor_slots;
+	void SetDescriptorSlot(const DescriptorKey& key, const DescriptorSlot& slot);
+	DescriptorSlotMap::iterator EraseDescriptorSlot(DescriptorSlotMap::iterator it);
+	[[nodiscard]] bool HasDescriptorSlotForImage(ImageId id) const noexcept;
 
 	// The heap for (base, table offset, view binding), created with every entry pending and
 	// room to grow, or moved to a larger region when a descriptor covers more keys; null when

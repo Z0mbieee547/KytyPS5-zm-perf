@@ -1083,17 +1083,58 @@ void BindlessTable::RemoveImageReference(ImageId id, const Heap& heap, uint32_t 
 	if (found->second.empty()) m_image_refs.erase(found);
 }
 
+namespace {
+std::unordered_map<const BindlessTable*, std::unordered_map<uint64_t, std::vector<BindlessTable::DescriptorKey>>> g_desc_slots_by_img;
+} // namespace
+
+bool BindlessTable::HasDescriptorSlotForImage(ImageId id) const noexcept {
+	const auto t = g_desc_slots_by_img.find(this);
+	return t != g_desc_slots_by_img.end() && t->second.contains(ImageKey(id));
+}
+
+void BindlessTable::SetDescriptorSlot(const DescriptorKey& key, const DescriptorSlot& slot) {
+	auto& m_descriptor_slots_by_image = g_desc_slots_by_img[this];
+	const uint64_t new_img = ImageKey(slot.image);
+	if (const auto existing = descriptor_slots.find(key); existing != descriptor_slots.end()) {
+		const uint64_t old_img = ImageKey(existing->second.image);
+		existing->second       = slot;
+		if (old_img != new_img) {
+			if (const auto rev = m_descriptor_slots_by_image.find(old_img); rev != m_descriptor_slots_by_image.end()) {
+				std::erase(rev->second, key);
+				if (rev->second.empty()) m_descriptor_slots_by_image.erase(rev);
+			}
+			m_descriptor_slots_by_image[new_img].push_back(key);
+		}
+		return;
+	}
+	descriptor_slots.emplace(key, slot);
+	m_descriptor_slots_by_image[new_img].push_back(key);
+}
+
+BindlessTable::DescriptorSlotMap::iterator BindlessTable::EraseDescriptorSlot(DescriptorSlotMap::iterator it) {
+	auto& m_descriptor_slots_by_image = g_desc_slots_by_img[this];
+	const uint64_t img_key = ImageKey(it->second.image);
+	if (const auto rev = m_descriptor_slots_by_image.find(img_key); rev != m_descriptor_slots_by_image.end()) {
+		std::erase(rev->second, it->first);
+		if (rev->second.empty()) m_descriptor_slots_by_image.erase(rev);
+	}
+	return descriptor_slots.erase(it);
+}
+
 void BindlessTable::OnImageUnregistered(ImageId id, const char* reason) {
 	// Table slots of the image.
 	if (!m_table_image_slots.empty()) DropTableImage(id);
 	size_t slot_count = 0;
-	for (auto it = descriptor_slots.begin(); it != descriptor_slots.end();) {
-		if (it->second.image != id) {
-			++it;
-			continue;
+	auto& m_descriptor_slots_by_image = g_desc_slots_by_img[this];
+	if (const auto rev = m_descriptor_slots_by_image.find(ImageKey(id));
+	    rev != m_descriptor_slots_by_image.end()) {
+		for (const auto& key: rev->second) {
+			if (const auto it = descriptor_slots.find(key); it != descriptor_slots.end() && it->second.image == id) {
+				slot_count++;
+				descriptor_slots.erase(it);
+			}
 		}
-		slot_count++;
-		it = descriptor_slots.erase(it);
+		m_descriptor_slots_by_image.erase(rev);
 	}
 	const auto   found = m_image_refs.find(ImageKey(id));
 	const size_t keys  = found != m_image_refs.end() ? found->second.size() : 0u;
