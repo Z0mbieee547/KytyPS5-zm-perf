@@ -880,6 +880,7 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	auto features13 = WindowContext::RequiredVulkan13Features();
 	features13.pNext = &robustness2;
 	features13.robustImageAccess   = supported_features13.robustImageAccess;
+	features13.maintenance4        = supported_features13.maintenance4;
 	features13.subgroupSizeControl =
 	    graphics.compute_subgroup_size_control_enabled ? VK_TRUE : VK_FALSE;
 
@@ -1003,16 +1004,30 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	}
 	LOGF("Vulkan memory priority (VK_EXT_memory_priority): %s\n",
 	     graphics.memory_priority_ext_enabled ? "enabled" : "disabled");
+	// Deduplicate enabled_extensions (e.g. VK_EXT_conditional_rendering can be pushed twice).
+	std::vector<const char*> unique_extensions;
+	unique_extensions.reserve(enabled_extensions.size());
+	for (const char* ext : enabled_extensions) {
+		if (!HasExtension(unique_extensions, ext)) {
+			unique_extensions.push_back(ext);
+		}
+	}
+	enabled_extensions = std::move(unique_extensions);
+	vk::PhysicalDeviceFeatures2 enabled_features2 {};
+	enabled_features2.features = device_features;
+	enabled_features2.pNext    = const_cast<void*>(create_info.pNext);
+	create_info.pNext                   = &enabled_features2;
 	create_info.pQueueCreateInfos       = &queue_create_info;
 	create_info.queueCreateInfoCount    = 1;
 	create_info.enabledExtensionCount   = static_cast<uint32_t>(enabled_extensions.size());
 	create_info.ppEnabledExtensionNames = enabled_extensions.data();
-	create_info.pEnabledFeatures        = &device_features;
+	create_info.pEnabledFeatures        = nullptr;
 
 	vk::Device device = nullptr;
 
 	auto result = physical_device.createDevice(&create_info, nullptr, &device);
 	if (result != vk::Result::eSuccess) {
+		std::fprintf(stderr, "vkCreateDevice failed: %s\n", vk::to_string(result).c_str());
 		LOGF("vkCreateDevice failed: %s\n", vk::to_string(result).c_str());
 		return nullptr;
 	}
@@ -1347,9 +1362,29 @@ void WindowContext::CreateVulkan() {
 
 #if !defined(ANYPS5_KYTY)
 	vk::SurfaceKHR::CType native_surface = VK_NULL_HANDLE;
-	if (!SDL_Vulkan_CreateSurface(window, static_cast<vk::Instance::CType>(graphic_ctx.instance),
-	                              nullptr, &native_surface)) {
-		EXIT("Could not create a Vulkan surface");
+#if defined(_WIN32)
+	if (StreamlineDlss::Requested()) {
+		// Route Win32 surface creation through VULKAN_HPP_DEFAULT_DISPATCHER (sl.interposer.dll)
+		// so Streamline records the HWND <-> VkSurfaceKHR mapping before vkCreateSwapchainKHR.
+		auto* hwnd = static_cast<HWND>(SDL_GetPointerProperty(
+		    SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+		if (hwnd != nullptr) {
+			struct Win32SurfaceCI { VkStructureType sType; const void* pNext; VkFlags flags; HINSTANCE hinstance; HWND hwnd; };
+			using PfnCreateWin32Surf = VkResult(VKAPI_PTR*)(VkInstance, const Win32SurfaceCI*, const VkAllocationCallbacks*, VkSurfaceKHR*);
+			auto fn = reinterpret_cast<PfnCreateWin32Surf>(VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr(
+			    static_cast<VkInstance>(graphic_ctx.instance), "vkCreateWin32SurfaceKHR"));
+			if (fn != nullptr) {
+				Win32SurfaceCI surf_ci {VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR, nullptr, 0, GetModuleHandleW(nullptr), hwnd};
+				(void)fn(static_cast<VkInstance>(graphic_ctx.instance), &surf_ci, nullptr, &native_surface);
+			}
+		}
+	}
+#endif
+	if (native_surface == VK_NULL_HANDLE) {
+		if (!SDL_Vulkan_CreateSurface(window, static_cast<vk::Instance::CType>(graphic_ctx.instance),
+		                              nullptr, &native_surface)) {
+			EXIT("Could not create a Vulkan surface");
+		}
 	}
 	surface = native_surface;
 #endif

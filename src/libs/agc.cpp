@@ -69,16 +69,26 @@ static void AgcTrace(const char* format, const Args&... args) {
 	}
 }
 
-void Initialize() {
-	// Some games lock up if this is not called first
+static Presenter* g_preinit_presenter = nullptr;
+
+void PreInitWindow() {
+	if (g_preinit_presenter != nullptr) return;
 	if (Config::RenderDocEnabled()) {
 		RenderDocInit();
 	}
+	g_preinit_presenter = &WindowInit(Config::GetScreenWidth(), Config::GetScreenHeight());
+}
 
+void Initialize() {
 	auto width  = Config::GetScreenWidth();
 	auto height = Config::GetScreenHeight();
 
-	auto& presenter = WindowInit(width, height);
+	Presenter* pre = g_preinit_presenter;
+	g_preinit_presenter = nullptr;
+	if (pre == nullptr && Config::RenderDocEnabled()) {
+		RenderDocInit();
+	}
+	auto& presenter = (pre != nullptr) ? *pre : WindowInit(width, height);
 	auto& video_out = VideoOut::VideoOutInit(width, height, presenter);
 	g_renderer      = &presenter.Renderer();
 	g_renderer->InitializeGpu(&video_out);
