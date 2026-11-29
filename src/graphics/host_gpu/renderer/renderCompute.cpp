@@ -1,5 +1,9 @@
 #include "common/slowFrame.h" // KYTY_TRACE_SLOW_FRAMES (diagnostic)
 #include "graphics/presentation/streamlineDlss.h"
+#if defined(_WIN32)
+#include <windows.h>
+#undef MemoryBarrier
+#endif
 #include "graphics/host_gpu/renderer/perfCounters.h"
 #include "graphics/host_gpu/renderer/cleanDraws.h"
 #include "graphics/host_gpu/renderer/debugSample.h"
@@ -376,6 +380,22 @@ struct RawCbFsr3 {
 };
 static_assert(sizeof(RawCbFsr3) == 0x88);
 
+bool SafeReadCbFsr3(uint64_t addr, uint64_t size, RawCbFsr3& out) {
+	if (addr < 0x10000ull || size < sizeof(RawCbFsr3)) return false;
+#if defined(_WIN32)
+	MEMORY_BASIC_INFORMATION mbi {};
+	if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) == 0) return false;
+	if (mbi.State != MEM_COMMIT) return false;
+	const DWORD p = mbi.Protect;
+	if ((p & (PAGE_GUARD | PAGE_NOACCESS)) != 0) return false;
+	if ((p & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)) == 0) return false;
+	const uintptr_t end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+	if (static_cast<uintptr_t>(addr) + sizeof(RawCbFsr3) > end) return false;
+#endif
+	std::memcpy(&out, reinterpret_cast<const void*>(addr), sizeof(RawCbFsr3));
+	return true;
+}
+
 bool LooksLikeCbFsr3(const RawCbFsr3& c) {
 	if (c.iRenderSize[0] < 640 || c.iRenderSize[0] > 4096 || c.iRenderSize[1] < 360 || c.iRenderSize[1] > 2304) return false;
 	if (c.iUpscaleSize[0] < 1280 || c.iUpscaleSize[0] > 4096 || c.iUpscaleSize[1] < 720 || c.iUpscaleSize[1] > 2304) return false;
@@ -421,8 +441,8 @@ void TryCaptureFsr3ForStreamline(RenderContext& ctx, const ShaderRecompiler::IR:
 	if (g_prep_h != 0 && prog.shader_hash == g_prep_h) {
 		if (g_prep_cb < b.buffer_sources.size() && g_prep_d < b.images.size() && g_prep_mv < b.images.size()) {
 			const auto& bs = b.buffer_sources[g_prep_cb];
-			if (bs.address != 0 && bs.size >= sizeof(RawCbFsr3)) {
-				RawCbFsr3 r {}; std::memcpy(&r, reinterpret_cast<const void*>(bs.address), sizeof(r));
+			RawCbFsr3 r {};
+			if (SafeReadCbFsr3(bs.address, bs.size, r)) {
 				StreamlineDlss::NoteFsr3PrepareInputs(MakeSlAtt(ctx, b.images[g_prep_d]), MakeSlAtt(ctx, b.images[g_prep_mv]), to_cb(r));
 			}
 		}
@@ -432,13 +452,12 @@ void TryCaptureFsr3ForStreamline(RenderContext& ctx, const ShaderRecompiler::IR:
 		if (g_acc_out < b.images.size()) StreamlineDlss::NoteFsr3HudlessColor(MakeSlAtt(ctx, b.images[g_acc_out]));
 		return;
 	}
-	if (g_prep_h != 0 && g_acc_h != 0) return;
+	if ((g_prep_h != 0 && g_acc_h != 0) || b.images.size() < 3u) return;
 
 	uint32_t cb_i = UINT32_MAX; RawCbFsr3 r {};
 	for (uint32_t i = 0; i < b.buffer_sources.size(); ++i) {
 		const auto& bs = b.buffer_sources[i];
-		if (bs.address == 0 || bs.size < sizeof(RawCbFsr3)) continue;
-		std::memcpy(&r, reinterpret_cast<const void*>(bs.address), sizeof(r));
+		if (!SafeReadCbFsr3(bs.address, bs.size, r)) continue;
 		if (LooksLikeCbFsr3(r)) { cb_i = i; break; }
 	}
 	if (cb_i == UINT32_MAX) {
