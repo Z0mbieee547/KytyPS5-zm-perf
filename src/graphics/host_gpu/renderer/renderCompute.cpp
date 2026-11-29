@@ -506,7 +506,8 @@ void TryCaptureFsr3ForStreamline(RenderContext& ctx, const ShaderRecompiler::IR:
 		const bool is_dep = img.info.IsDepth() || img.backing.format == vk::Format::eR32Sfloat || img.backing.format == vk::Format::eD32Sfloat || img.backing.format == vk::Format::eD32SfloatS8Uint;
 		if (!wr && is_dep && d_i == UINT32_MAX) d_i = i;
 		if (!wr && IsMvFmt(img.backing.format) && mv_i == UINT32_MAX) mv_i = i;
-		if (wr && img.backing.extent.width == uint32_t(r.iUpscaleSize[0]) && img.backing.extent.height == uint32_t(r.iUpscaleSize[1]) && !is_dep && !IsMvFmt(img.backing.format)) o_i = i;
+		const bool is_color4 = (img.backing.format == vk::Format::eR8G8B8A8Unorm || img.backing.format == vk::Format::eR8G8B8A8Srgb || img.backing.format == vk::Format::eB8G8R8A8Unorm || img.backing.format == vk::Format::eA2B10G10R10UnormPack32 || img.backing.format == vk::Format::eR16G16B16A16Sfloat);
+		if (wr && is_color4 && img.backing.extent.width == uint32_t(r.iUpscaleSize[0]) && img.backing.extent.height == uint32_t(r.iUpscaleSize[1])) o_i = i;
 	}
 	if (g_prep_h == 0 && d_i != UINT32_MAX && mv_i != UINT32_MAX && rw >= 4u) {
 		g_prep_h = prog.shader_hash; g_prep_cb = cb_i; g_prep_d = d_i; g_prep_mv = mv_i;
