@@ -507,6 +507,7 @@ public:
 		// The slot journal: whether the journal named it since its replay check last ran or it was last refreshed
 		// (RenderExecutor::RefreshTableSlots, RefreshTableSlot).
 		bool         journal_named   = false;
+		bool         fast_listed     = false;
 		TableSlotKey key;                 // the descriptor it shows
 		// The refresh replay (descriptors.cpp RefreshTableSlot): the last full refresh that may be replayed:
 		// the resource fields its description read (TextureDescKey without the T#; tables sharing the slot have their
@@ -799,7 +800,7 @@ private:
 	void                   NameSlot(uint32_t binding, uint32_t slot);
 	// The list path: the slot goes on the visit lists of its owners that keep one; the stamp counter and the presented
 	// frame + 1 of the last EvictStaleTables (FastTouchKeeps' "now").
-	void                   PushFastSlot(const TableSlotInfo& info, uint32_t slot);
+	void                   PushFastSlot(TableSlotInfo& info, uint32_t slot);
 	// The table no longer owns the slot (UpdateTableOwners, DetachTable): its last full refresh counts for the slot.
 	static void            LeaveFastSlot(const Table& table, TableSlotInfo& info);
 	uint64_t               m_fast_stamp = 0;
