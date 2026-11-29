@@ -4426,6 +4426,14 @@ TextureCache::CpuReadServe TextureCache::BeginCpuRead(uint64_t vaddr) {
 		for (const auto id: ids) {
 			auto&      image = m_slot_images[id];
 			const auto range = image.info.data;
+			const auto inflight = std::ranges::find_if(m_inflight_cpu_reads, [&](const InflightCpuRead& entry) {
+				return entry.id == id && entry.serial == image.content_serial;
+			});
+			if (inflight != m_inflight_cpu_reads.end()) {
+				serve.wait_inflight.push_back(inflight->done);
+				serve.tick = std::max(serve.tick, inflight->tick);
+				continue;
+			}
 			auto*      buffer = image.SafeToDownload() && !image.depth_id && CanDownload(image) ? AcquireCpuReadBuffer(range.size)
 			                                                                                   : nullptr;
 			if (buffer == nullptr || !RecordImageDownload(id, *buffer, 0, buffer->Mapped().data())) {
@@ -4433,7 +4441,9 @@ TextureCache::CpuReadServe TextureCache::BeginCpuRead(uint64_t vaddr) {
 				DisarmImageRead(image);
 				continue;
 			}
-			serve.items.push_back({id, image.content_serial, range.address, range.size, buffer});
+			auto done = std::make_shared<std::atomic_bool>(false);
+			m_inflight_cpu_reads.push_back({id, image.content_serial, m_scheduler.CurrentTick(), done});
+			serve.items.push_back({id, image.content_serial, range.address, range.size, buffer, std::move(done)});
 			stats.images.fetch_add(1, std::memory_order_relaxed);
 			stats.bytes.fetch_add(range.size, std::memory_order_relaxed);
 			if (ImageReadTrace()) {
@@ -4445,7 +4455,7 @@ TextureCache::CpuReadServe TextureCache::BeginCpuRead(uint64_t vaddr) {
 				served.format = static_cast<uint32_t>(image.info.pixel_format);
 			}
 		}
-		if (serve.items.empty() && serve.detached.empty() && m_page_manager.ImageReadArmed(page)) {
+		if (serve.items.empty() && serve.detached.empty() && serve.wait_inflight.empty() && m_page_manager.ImageReadArmed(page)) {
 			stats.orphan.fetch_add(1, std::memory_order_relaxed);
 			m_page_manager.DisarmImageRead(page, TRACKER_PAGE_SIZE);
 		}
@@ -4469,7 +4479,7 @@ TextureCache::CpuReadServe TextureCache::BeginCpuRead(uint64_t vaddr) {
 }
 
 void TextureCache::FinishCpuRead(CpuReadServe& serve) {
-	std::scoped_lock lock {m_lock};
+	std::unique_lock lock {m_lock};
 	// Under the lock: the image cannot be written again between the check and the publication, so nothing older than what
 	// guest memory holds is published, whichever guest thread finishes first.
 	for (const auto& item: serve.items) {
@@ -4491,6 +4501,20 @@ void TextureCache::FinishCpuRead(CpuReadServe& serve) {
 		m_cpu_read_buffers.push_back(std::move(*owner));
 		m_cpu_read_buffers_busy.erase(owner);
 	}
+	if (!serve.items.empty()) {
+		for (const auto& item: serve.items) {
+			std::erase_if(m_inflight_cpu_reads, [&](const InflightCpuRead& entry) {
+				return entry.done == item.done;
+			});
+		}
+		{
+			std::scoped_lock cv_lock {m_inflight_cv_mutex};
+			for (const auto& item: serve.items) {
+				if (item.done) item.done->store(true, std::memory_order_release);
+			}
+		}
+		m_inflight_cv.notify_all();
+	}
 	serve.items.clear();
 	// The detached copies the caller waited for are in guest memory (the priority thread ran them before its tick), unless
 	// the collector opened their pages first.
@@ -4503,6 +4527,17 @@ void TextureCache::FinishCpuRead(CpuReadServe& serve) {
 		}
 	}
 	serve.detached.clear();
+	auto wait_inflight = std::move(serve.wait_inflight);
+	serve.wait_inflight.clear();
+	if (!wait_inflight.empty()) {
+		lock.unlock();
+		std::unique_lock cv_lock {m_inflight_cv_mutex};
+		m_inflight_cv.wait(cv_lock, [&] {
+			return std::ranges::all_of(wait_inflight, [](const auto& flag) {
+				return !flag || flag->load(std::memory_order_acquire);
+			});
+		});
+	}
 }
 
 void TextureCache::SettleImageReadLift(uint64_t address, uint64_t size, bool is_write) {
