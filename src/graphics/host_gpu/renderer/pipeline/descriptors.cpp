@@ -1933,7 +1933,7 @@ void RenderExecutor::BindImage(ImageId id, bool storage) {
 			att.height = image.backing.extent.height;
 			if (image.info.IsDepth()) {
 				StreamlineDlss::NoteDepthAttachment(att);
-			} else if (image.backing.format == vk::Format::eR16G16Sfloat) {
+			} else if (image.backing.format == vk::Format::eR16G16Sfloat || image.backing.format == vk::Format::eR16G16Snorm || image.backing.format == vk::Format::eR32G32Sfloat) {
 				StreamlineDlss::NoteMotionVectors(att);
 			}
 		}

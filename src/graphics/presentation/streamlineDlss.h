@@ -22,6 +22,18 @@ struct SceneAttachment {
 [[nodiscard]] bool Requested();
 // Returns true if Streamline loaded and DLSS-G is active on this device.
 [[nodiscard]] bool Active();
+
+struct OverlayStats {
+	bool     active         = false;
+	uint32_t target_mult    = 1;
+	uint32_t presented_last = 1;
+	uint32_t status         = 0;
+	bool     has_depth      = false;
+	bool     has_mvec       = false;
+	uint64_t total_presented = 0;
+	double   fg_fps         = 0.0;
+};
+[[nodiscard]] OverlayStats GetOverlayStats() noexcept;
 // Configured frame multiplier (2, 3, or 4).
 [[nodiscard]] uint32_t TargetMultiplier();
 // Resolved Streamline bin\x64 directory.
