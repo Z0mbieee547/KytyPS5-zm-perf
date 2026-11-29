@@ -1747,7 +1747,7 @@ void GuestGpu::ClaimResolved(GpuOperation& operation, void (*busy)(void* context
 		if (commands) hs.wait_commands.fetch_add(1, std::memory_order_relaxed);
 		for (uint64_t max = hs.wait_max_ns.load(std::memory_order_relaxed); ns > max && !hs.wait_max_ns.compare_exchange_weak(max, ns);) {
 		}
-		if (all > 1000000u) {
+		if (all > 1000000u && Common::EnvRead::PerfLines()) {
 			std::fprintf(stderr, "RESOLVE_HELPER wait %.3f ms commands %.3f ms (sequence %llu)\n", static_cast<double>(all) / 1e6,
 			             static_cast<double>(commands_ns) / 1e6, static_cast<unsigned long long>(operation.sequence));
 		}
