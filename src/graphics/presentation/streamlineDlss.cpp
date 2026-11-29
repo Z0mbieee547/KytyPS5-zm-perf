@@ -605,7 +605,7 @@ void TagFrameForPresent(vk::CommandBuffer cmd, const SceneAttachment& hudless_co
 		fsr3_fresh   = g_sl.fsr3_fresh;
 		g_sl.fsr3_fresh = false;
 	}
-	const SceneAttachment& chosen_hudless = (fsr3_hudless.image != nullptr && fsr3_hudless.view != nullptr) ? fsr3_hudless : hudless_color;
+	const SceneAttachment& chosen_hudless = (fsr3_hudless.image != nullptr && fsr3_hudless.view != nullptr && fsr3_hudless.width == swapchain_extent.width && fsr3_hudless.height == swapchain_extent.height) ? fsr3_hudless : hudless_color;
 	SlViewportHandle vp {};
 	SlConstants      consts {};
 	if (swapchain_extent.height > 0) {
@@ -618,7 +618,7 @@ void TagFrameForPresent(vk::CommandBuffer cmd, const SceneAttachment& hudless_co
 		consts.mvecScale[1]    = cb.mvec_scale[1];
 		if (cb.tan_half_fov > 0.05f && cb.tan_half_fov < 5.0f) consts.cameraFOV = 2.0f * std::atan(cb.tan_half_fov);
 		if (cb.upscale_h > 0) consts.cameraAspectRatio = static_cast<float>(cb.upscale_w) / static_cast<float>(cb.upscale_h);
-		const bool inv_z = (cb.device_to_view_depth[2] < 0.0f || cb.device_to_view_depth[0] < 0.0f);
+		const bool inv_z = (cb.device_to_view_depth[0] <= 0.0f || cb.device_to_view_depth[2] < 0.0f);
 		consts.depthInverted = inv_z ? kSlTrue : kSlFalse;
 		consts.motionVectorsJittered = (std::fabs(cb.mvec_jitter_cancel[0]) > 1e-6f || std::fabs(cb.mvec_jitter_cancel[1]) > 1e-6f) ? kSlTrue : kSlFalse;
 		const float d0 = cb.device_to_view_depth[0], d1 = cb.device_to_view_depth[1], d2 = cb.device_to_view_depth[2];
@@ -686,6 +686,7 @@ void TagFrameForPresent(vk::CommandBuffer cmd, const SceneAttachment& hudless_co
 		opts.mvecBufferFormat = static_cast<uint32_t>(mvec.format);
 	}
 	if (hudless_color.format != vk::Format::eUndefined) {
+		opts.colorBufferFormat   = static_cast<uint32_t>(hudless_color.format);
 		opts.hudLessBufferFormat = static_cast<uint32_t>(chosen_hudless.format);
 	}
 	(void)g_sl.slDLSSGSetOptions(&vp, &opts);
