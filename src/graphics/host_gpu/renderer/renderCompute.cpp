@@ -1,4 +1,4 @@
-#include "common/slowFrame.h" // KYTY_TRACE_SLOW_FRAMES (diagnostic)
+﻿#include "common/slowFrame.h" // KYTY_TRACE_SLOW_FRAMES (diagnostic)
 #include "graphics/presentation/streamlineDlss.h"
 #if defined(_WIN32)
 #include <windows.h>
@@ -460,44 +460,8 @@ void TryCaptureFsr3ForStreamline(RenderContext& ctx, const ShaderRecompiler::IR:
 		if (!SafeReadCbFsr3(bs.address, bs.size, r)) continue;
 		if (LooksLikeCbFsr3(r)) { cb_i = i; break; }
 	}
-	if (cb_i == UINT32_MAX) {
-		static uint32_t g_cand_logs = 0;
-		if (g_cand_logs < 8u && b.images.size() >= 5u && prog.info.images.size() >= 5u) {
-			uint32_t cd = UINT32_MAX, cmv = UINT32_MAX, crw = 0;
-			for (uint32_t i = 0; i < b.images.size() && i < prog.info.images.size(); ++i) {
-				if (!b.images[i].image_id) continue;
-				const auto& img = ctx.GetTextureCache().GetImage(b.images[i].image_id);
-				const bool wr = prog.info.images[i].written;
-				if (wr) ++crw;
-				if (!wr && img.info.IsDepth() && cd == UINT32_MAX) cd = i;
-				if (!wr && IsMvFmt(img.backing.format) && cmv == UINT32_MAX) cmv = i;
-			}
-			if (cd != UINT32_MAX && cmv != UINT32_MAX && crw >= 3u) {
-				++g_cand_logs;
-				std::fprintf(stderr, "DLSS_FSR3_CAND hash=0x%016llx imgs=%zu rw=%u dep=%u mv=%u bufs=%zu sd=%zu", (unsigned long long)prog.shader_hash, b.images.size(), crw, cd, cmv, b.buffer_sources.size(), b.shader_data.size());
-				for (uint32_t bi = 0; bi < b.buffer_sources.size() && bi < 4u; ++bi) std::fprintf(stderr, " b%u=%llu", bi, (unsigned long long)b.buffer_sources[bi].size);
-				std::fprintf(stderr, "\n");
-			}
-		}
-		return;
-	}
+	if (cb_i == UINT32_MAX) return;
 	uint32_t d_i = UINT32_MAX, mv_i = UINT32_MAX, o_i = UINT32_MAX, rw = 0;
-	static uint64_t g_seen[16] = {}; static uint32_t g_seen_n = 0;
-	bool seen = false;
-	for (uint32_t si = 0; si < g_seen_n; ++si) if (g_seen[si] == prog.shader_hash) seen = true;
-	if (!seen && g_seen_n < 16u) {
-		g_seen[g_seen_n++] = prog.shader_hash;
-		std::fprintf(stderr, "DLSS_FSR3_PASS hash=0x%016llx cb=%u render=%dx%d up=%dx%d jit=(%.3f,%.3f) mvS=(%.4f,%.4f) d2v=(%.3f,%.3f,%.3f,%.3f) fov=%.3f imgs:",
-		             (unsigned long long)prog.shader_hash, cb_i, r.iRenderSize[0], r.iRenderSize[1], r.iUpscaleSize[0], r.iUpscaleSize[1],
-		             r.fJitter[0], r.fJitter[1], r.fMotionVectorScale[0], r.fMotionVectorScale[1],
-		             r.fDeviceToViewDepth[0], r.fDeviceToViewDepth[1], r.fDeviceToViewDepth[2], r.fDeviceToViewDepth[3], r.fTanHalfFOV);
-		for (uint32_t i = 0; i < b.images.size() && i < prog.info.images.size(); ++i) {
-			if (!b.images[i].image_id) continue;
-			const auto& img = ctx.GetTextureCache().GetImage(b.images[i].image_id);
-			std::fprintf(stderr, " [%u:%c:%ux%u:f%u:d%d]", i, prog.info.images[i].written ? 'W' : 'R', img.backing.extent.width, img.backing.extent.height, (unsigned)img.backing.format, img.info.IsDepth() ? 1 : 0);
-		}
-		std::fprintf(stderr, "\n");
-	}
 	for (uint32_t i = 0; i < b.images.size() && i < prog.info.images.size(); ++i) {
 		if (!b.images[i].image_id) continue;
 		const auto& img = ctx.GetTextureCache().GetImage(b.images[i].image_id);

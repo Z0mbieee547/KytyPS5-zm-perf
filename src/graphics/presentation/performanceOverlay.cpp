@@ -671,23 +671,6 @@ void PerformanceOverlayRecordFlip(uint32_t guest_width, uint32_t guest_height) n
 		frames.count                     = std::min(frames.count + 1, FRAME_HISTORY);
 		frames.recorded++;
 		frames.max_ms                    = std::max(frames.max_ms, ms);
-		static uint64_t p_gw=0, p_sh=0, p_pi=0, p_tu=0, p_te=0, p_rb=0, p_gf=0, p_bu=0, p_bd=0, p_dr=0;
-		const uint64_t c_gw = Common::DebugCounters::Get(Counter::GpuWaitNs);
-		const uint64_t c_sh = Common::DebugCounters::Get(Counter::ShaderCompileNs);
-		const uint64_t c_pi = Common::DebugCounters::Get(Counter::PipelineCreateNs);
-		const uint64_t c_tu = Common::DebugCounters::Get(Counter::TextureUploadBytes);
-		const uint64_t c_te = Common::DebugCounters::Get(Counter::TextureEvictions);
-		const uint64_t c_rb = Common::DebugCounters::Get(Counter::ColorMetadataReadbackNs);
-		const uint64_t c_gf = Common::DebugCounters::Get(Counter::GpuFaults);
-		const uint64_t c_bu = Common::DebugCounters::Get(Counter::BufferUploadBytes);
-		const uint64_t c_bd = Common::DebugCounters::Get(Counter::BufferDownloadBytes);
-		const uint64_t c_dr = Common::DebugCounters::Get(Counter::Draws);
-		if (ms >= 80.0f && frames.recorded > 30) {
-			std::fprintf(stderr, "PAN_SPIKE flip=%llu ft=%.1fms | gpuWait=%.1fms sh=%.1fms pipe=%.1fms dccRb=%.1fms | texUp=%.1fMB texEv=%llu bufUp=%.1fMB bufDl=%.1fMB faults=%llu draws=%llu\n",
-			             (unsigned long long)frames.recorded, ms, (c_gw-p_gw)/1e6, (c_sh-p_sh)/1e6, (c_pi-p_pi)/1e6, (c_rb-p_rb)/1e6,
-			             (c_tu-p_tu)/1e6, (unsigned long long)(c_te-p_te), (c_bu-p_bu)/1e6, (c_bd-p_bd)/1e6, (unsigned long long)(c_gf-p_gf), (unsigned long long)(c_dr-p_dr));
-		}
-		p_gw=c_gw; p_sh=c_sh; p_pi=c_pi; p_tu=c_tu; p_te=c_te; p_rb=c_rb; p_gf=c_gf; p_bu=c_bu; p_bd=c_bd; p_dr=c_dr;
 	}
 	frames.last_flip    = now;
 	frames.guest_width  = guest_width;
