@@ -381,7 +381,7 @@ struct RawCbFsr3 {
 static_assert(sizeof(RawCbFsr3) == 0x88);
 
 bool SafeReadCbFsr3(uint64_t addr, uint64_t size, RawCbFsr3& out) {
-	if (addr < 0x10000ull || size < sizeof(RawCbFsr3)) return false;
+	if (addr < 0x10000ull || size < sizeof(RawCbFsr3) || size > 512ull) return false;
 #if defined(_WIN32)
 	MEMORY_BASIC_INFORMATION mbi {};
 	if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) == 0) return false;
@@ -453,6 +453,9 @@ void TryCaptureFsr3ForStreamline(RenderContext& ctx, const ShaderRecompiler::IR:
 		return;
 	}
 	if ((g_prep_h != 0 && g_acc_h != 0) || b.images.size() < 3u) return;
+	static uint64_t g_seen_non_fsr3[256] {};
+	const uint32_t seen_slot = static_cast<uint32_t>((prog.shader_hash ^ (prog.shader_hash >> 32)) & 255u);
+	if (g_seen_non_fsr3[seen_slot] == prog.shader_hash) return;
 
 	uint32_t cb_i = UINT32_MAX; RawCbFsr3 r {};
 	for (uint32_t i = 0; i < b.buffer_sources.size(); ++i) {
@@ -460,7 +463,7 @@ void TryCaptureFsr3ForStreamline(RenderContext& ctx, const ShaderRecompiler::IR:
 		if (!SafeReadCbFsr3(bs.address, bs.size, r)) continue;
 		if (LooksLikeCbFsr3(r)) { cb_i = i; break; }
 	}
-	if (cb_i == UINT32_MAX) return;
+	if (cb_i == UINT32_MAX) { g_seen_non_fsr3[seen_slot] = prog.shader_hash; return; }
 	uint32_t d_i = UINT32_MAX, mv_i = UINT32_MAX, o_i = UINT32_MAX, rw = 0;
 	for (uint32_t i = 0; i < b.images.size() && i < prog.info.images.size(); ++i) {
 		if (!b.images[i].image_id) continue;

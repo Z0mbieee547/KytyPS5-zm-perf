@@ -298,8 +298,12 @@ struct State {
 	SceneAttachment last_mvec {};
 	SceneAttachment last_fsr3_hudless {};
 	Fsr3Constants   last_fsr3 {};
-	bool            fsr3_fresh      = false;
-	bool            queried_max_gen = false;
+	bool            fsr3_fresh        = false;
+	bool            fg_ever_ready     = false;
+	uint32_t        fsr3_stale_frames = 0;
+	bool            queried_max_gen   = false;
+	bool            opts_applied      = false;
+	SlDlssgOptions  last_opts {};
 };
 
 State g_sl;
@@ -654,8 +658,9 @@ void TagFrameForPresent(vk::CommandBuffer cmd, const SceneAttachment& hudless_co
 		t.extent       = {0, 0, att.width, att.height};
 		++tag_count;
 	};
+	const bool has_distinct_hudless = (chosen_hudless.image != nullptr && chosen_hudless.image != hudless_color.image);
 	add_tag(hudless_color, kBufBackbuffer);
-	add_tag(chosen_hudless, kBufHudlessColor);
+	if (has_distinct_hudless) add_tag(chosen_hudless, kBufHudlessColor);
 	add_tag(depth, kBufDepth);
 	add_tag(mvec, kBufMotionVectors);
 	if (!g_sl.logged_inputs && (depth.image != nullptr || mvec.image != nullptr)) {
@@ -670,9 +675,16 @@ void TagFrameForPresent(vk::CommandBuffer cmd, const SceneAttachment& hudless_co
 		(void)g_sl.slSetTagForFrame(token, &vp, tags.data(), tag_count, nullptr);
 	}
 
+	if (fsr3_fresh) {
+		g_sl.fsr3_stale_frames = 0u;
+		g_sl.fg_ever_ready     = true;
+	} else if (g_sl.fg_ever_ready) {
+		++g_sl.fsr3_stale_frames;
+	}
 	SlDlssgOptions opts {};
 	const bool fg_ready      = (swapchain_extent.width > 0u && swapchain_extent.height > 0u &&
-	                            depth.image != nullptr && mvec.image != nullptr && fsr3_fresh);
+	                            depth.image != nullptr && mvec.image != nullptr &&
+	                            g_sl.fg_ever_ready && g_sl.fsr3_stale_frames <= 30u);
 	opts.mode                = fg_ready ? kDlssgOn : kDlssgOff;
 	opts.numFramesToGenerate = std::clamp(g_sl.target_mult - 1u, 1u, g_sl.max_gen);
 	opts.colorWidth          = swapchain_extent.width;
@@ -687,17 +699,23 @@ void TagFrameForPresent(vk::CommandBuffer cmd, const SceneAttachment& hudless_co
 	}
 	if (hudless_color.format != vk::Format::eUndefined) {
 		opts.colorBufferFormat   = static_cast<uint32_t>(hudless_color.format);
-		opts.hudLessBufferFormat = static_cast<uint32_t>(chosen_hudless.format);
+		opts.hudLessBufferFormat = has_distinct_hudless ? static_cast<uint32_t>(chosen_hudless.format) : 0u;
 	}
-	(void)g_sl.slDLSSGSetOptions(&vp, &opts);
+	if (!g_sl.opts_applied || std::memcmp(&g_sl.last_opts, &opts, sizeof(opts)) != 0) {
+		g_sl.last_opts    = opts;
+		g_sl.opts_applied = true;
+		(void)g_sl.slDLSSGSetOptions(&vp, &opts);
+	}
 }
 
 void OnAfterPresent() {
 	if (!g_sl.active || g_sl.slDLSSGGetState == nullptr) return;
 	SlViewportHandle vp {};
-	SlDlssgOptions   opts {};
-	opts.mode                = kDlssgOn;
-	opts.numFramesToGenerate = std::clamp(g_sl.target_mult - 1u, 1u, g_sl.max_gen);
+	SlDlssgOptions   opts = g_sl.opts_applied ? g_sl.last_opts : SlDlssgOptions {};
+	if (!g_sl.opts_applied) {
+		opts.mode                = kDlssgOn;
+		opts.numFramesToGenerate = std::clamp(g_sl.target_mult - 1u, 1u, g_sl.max_gen);
+	}
 	if (g_sl.slPCLSetMarker != nullptr && g_sl.last_token != nullptr) {
 		(void)g_sl.slPCLSetMarker(5u, g_sl.last_token);
 	}
