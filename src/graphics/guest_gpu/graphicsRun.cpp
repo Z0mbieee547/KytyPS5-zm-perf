@@ -1622,7 +1622,7 @@ void GuestGpu::ResolveHelperThread(uint32_t index) {
 	KYTY_PROFILER_THREAD("Thread_GpuResolveHelper");
 	// a scratch slot of its own (>= 3: ShaderIR.h RecordsNullShare); the second helper (N5.2) the next one
 	ShaderRecompiler::IR::t_ahead_scratch_slot = 3 + index;
-	Config::ConfigureGpuStageThread(index == 0 ? Config::GpuStageThread::ResolveHelper : Config::GpuStageThread::ResolveHelper2);
+	Config::ConfigureGpuStageThread(index == 0 ? Config::GpuStageThread::ResolveHelper : Config::GpuStageThread::ResolveHelper2, index);
 	const bool lead = ChunkLead::On();
 	if (lead) ChunkLead::ResolveThreadStart(index == 0, index == 0 ? "helper" : "helper2");
 	auto& executor = m_renderer.GetRenderExecutor();

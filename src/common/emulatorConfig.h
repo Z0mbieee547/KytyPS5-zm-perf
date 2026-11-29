@@ -204,7 +204,7 @@ enum class GpuStageThread : uint32_t {
 	ResolveHelper2 = 6 // project 15 N5.2: the second resolve helper (not pinned)
 };
 // Applies the priority and affinity of `stage` to the calling thread.
-void ConfigureGpuStageThread(GpuStageThread stage);
+void ConfigureGpuStageThread(GpuStageThread stage, uint32_t helper_index = 0);
 bool     PrecompileOnly();
 uint32_t GetPrecompileThreads();
 const std::filesystem::path& GetPrecompileExportHints();

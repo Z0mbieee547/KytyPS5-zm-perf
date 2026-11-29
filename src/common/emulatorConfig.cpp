@@ -310,7 +310,7 @@ const std::filesystem::path& GetGameDir() {
 // priority rule are ours: four whole physical cores of the processor (Common::ChooseGpuStageCpus; on a 9800X3D physical
 // cores 1, 3, 4 and 2), away from the interrupt-heavy core 0; only the threads that own the stream get the higher
 // priority (the recording and resolve threads spin). KYTY_GPU_THREAD_CPUS=<e>,<r>,<v>,<c> or off: the user's choice.
-void ConfigureGpuStageThread(GpuStageThread stage) {
+void ConfigureGpuStageThread(GpuStageThread stage, uint32_t helper_index) {
 	static const std::array<int, 4> cpus = [] {
 		std::array<int, 4> result = Common::ChooseGpuStageCpus(Common::Thread::SystemLogicalCpus());
 		const char*        value  = std::getenv("KYTY_GPU_THREAD_CPUS");
@@ -339,10 +339,32 @@ void ConfigureGpuStageThread(GpuStageThread stage) {
 		Common::Thread::PinCurrent(cpus[static_cast<uint32_t>(GpuStageThread::Resolve)]);
 		return;
 	}
+	static const std::array<int, 3> extra_helper_cpus = [&] {
+		std::array<int, 3> out {-1, -1, -1};
+		const auto all = Common::Thread::SystemLogicalCpus();
+		std::vector<uint32_t> used_cores;
+		for (int c: cpus) {
+			for (const auto& l: all) {
+				if (l.logical == c) used_cores.push_back(l.core);
+			}
+		}
+		std::vector<Common::LogicalCpu> avail;
+		for (const auto& l: all) {
+			if (std::ranges::find(used_cores, l.core) != used_cores.end()) continue;
+			if (std::ranges::any_of(avail, [&](const auto& a) { return a.core == l.core; })) continue;
+			avail.push_back(l);
+		}
+		// Only dedicate extra helper cores on high-core CPUs (>= 12 spare physical cores) so guest threads keep plenty.
+		if (avail.size() >= 12u) {
+			for (size_t i = 0; i < 3u && i < avail.size(); i++) out[i] = avail[i].logical;
+		}
+		return out;
+	}();
 	if (stage == GpuStageThread::ResolveHelper2) {
 		if (high_priority) Common::Thread::RaiseCurrentPriority();
-		// Project 15 N5.3: not pinned (the walk 10.11: with the plans 19.23 fps and 333 frames over 60 ms, against 18.97 and
-		// 527 on the first helper's SMT sibling): the scheduler gives it a core of its own.
+		if (helper_index >= 1u && helper_index <= 3u && extra_helper_cpus[helper_index - 1u] >= 0) {
+			Common::Thread::PinCurrent(extra_helper_cpus[helper_index - 1u]);
+		}
 		return;
 	}
 	if (stage == GpuStageThread::ResolveDispatcher) {
@@ -371,7 +393,11 @@ void ConfigureGpuStageThread(GpuStageThread stage) {
 	std::call_once(reserved, [] {
 		const char*  value     = std::getenv("KYTY_GPU_THREAD_MIN_CORES");
 		const size_t min_cores = value != nullptr ? std::strtoul(value, nullptr, 10) : 4u;
-		const auto   result    = Common::Thread::ReserveCores(cpus, min_cores);
+		std::vector<int> all_reserved(cpus.begin(), cpus.end());
+		for (int c: extra_helper_cpus) {
+			if (c >= 0) all_reserved.push_back(c);
+		}
+		const auto   result    = Common::Thread::ReserveCores(all_reserved, min_cores);
 		std::fprintf(stderr, "GPU_THREAD_CPUS execution=%d recording=%d resolve=%d command_processor=%d: %s\n", cpus[0],
 		             cpus[1], cpus[2], cpus[3], result.c_str());
 	});

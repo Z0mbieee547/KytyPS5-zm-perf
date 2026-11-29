@@ -1438,7 +1438,11 @@ struct PipelineCache::ProgramCache {
 	AppendNativeRayTracingKey(ahead_key.stage, ahead_key.static_state);
 		SourceEntry* entry = nullptr;
 		{
-			std::shared_lock lock(programs_mutex);
+			std::shared_lock lock(programs_mutex, std::try_to_lock);
+			if (!lock.owns_lock()) {
+				results.adoptable = false;
+				return;
+			}
 			if (const auto found = programs.find(ahead_key); found != programs.end()) entry = &found->second;
 		}
 		key_timer.reset();
@@ -1491,8 +1495,8 @@ struct PipelineCache::ProgramCache {
 		Permutation* permutation = nullptr;
 		{
 			const ChunkLead::PartTimer perm_timer(ChunkLead::RpPermutation); // KYTY_TRACE_CHUNK_LEAD (N2.0)
-			std::shared_lock lock(programs_mutex);
-			permutation = entry->FindPermutationAhead(push_data_cursor, r.specialization);
+			std::shared_lock lock(programs_mutex, std::try_to_lock);
+			if (lock.owns_lock()) permutation = entry->FindPermutationAhead(push_data_cursor, r.specialization);
 		}
 		r.permutation    = permutation;
 		input_info.stage = {.program       = permutation != nullptr ? &permutation->program : nullptr,
@@ -1558,7 +1562,8 @@ struct PipelineCache::ProgramCache {
 			if (permutation == nullptr || shared || !push_same) {
 				auto specialization = r.specialization;
 				if (shared) ShaderRecompiler::IR::PeekNullFormattedShare(*r.plan, r.null_share_kinds, specialization);
-				std::shared_lock lock(programs_mutex);
+				std::shared_lock lock(programs_mutex, std::try_to_lock);
+				if (!lock.owns_lock()) return false;
 				permutation = entry.PeekPermutation(cursor, specialization);
 				if (permutation == nullptr) return false;
 				out.found++;
@@ -2815,7 +2820,12 @@ PipelineCache::Pipeline* PipelineCache::TakePlannedPipeline(Pipeline* planned) {
 
 std::pair<PipelineCache::Pipeline*, PipelineCache::PipelineFind> PipelineCache::FindGraphicsPipeline(
     const GraphicsPipelineKey& key, bool read_object) const {
-	const std::shared_lock pipelines_lock(m_pipelines_mutex); // N5.1: a resolve helper may ask
+	std::shared_lock pipelines_lock(m_pipelines_mutex, std::defer_lock); // N5.1: a resolve helper may ask
+	if (!read_object) {
+		if (!pipelines_lock.try_lock()) return {nullptr, PipelineFind::Missing};
+	} else {
+		pipelines_lock.lock();
+	}
 	if (auto iter = m_graphics_pipelines.find(key); iter != m_graphics_pipelines.end()) {
 		auto* found = iter->second.get();
 		if (!read_object) return {found, PipelineFind::Found}; // (the sweep writes the object without the lock)
