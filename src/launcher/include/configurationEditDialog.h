@@ -5,7 +5,11 @@
 #include <QString>
 #include <QStringList>
 class QByteArray;
+class QCheckBox;
+class QComboBox;
 class QGroupBox;
+class QLabel;
+class QLineEdit;
 class QListWidget;
 class QMoveEvent;
 class QResizeEvent;
@@ -40,11 +44,18 @@ private:
 	QGroupBox*                   m_game_dirs_group        = nullptr;
 	QListWidget*                 m_game_dirs_list         = nullptr;
 	QToolButton*                 m_remove_game_dir_button = nullptr;
+	QGroupBox*                   m_dlss_group             = nullptr;
+	QCheckBox*                   m_dlss_fg_check          = nullptr;
+	QComboBox*                   m_dlss_mult_combo        = nullptr;
+	QLineEdit*                   m_dlss_dir_edit          = nullptr;
+	QLabel*                      m_dlss_status_label      = nullptr;
 	bool                         m_global_settings        = false;
 
 protected:
 	void Init(const Configuration& info);
 	void InitGameDirectories();
+	void InitDlssGroup();
+	void UpdateDlssStatus();
 	void AddGameDirectoryItem(const QString& dir);
 
 	void moveEvent(QMoveEvent* event) override;

@@ -13,7 +13,12 @@
 #include <QDir>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QCoreApplication>
+#include <QDir>
+#include <QFileInfo>
 #include <QGroupBox>
+#include <QLabel>
+#include <QProcess>
 #include <QHBoxLayout>
 #include <QLayout>
 #include <QLineEdit>
@@ -125,6 +130,7 @@ ConfigurationEditDialog::ConfigurationEditDialog(Configuration& info, QWidget* p
 	m_ui->setupUi(this);
 	setMinimumWidth(width());
 	InitGameDirectories();
+	InitDlssGroup();
 	m_ui->controller_group->setVisible(false);
 
 	connect(m_ui->ok_button, &QPushButton::clicked, this, &ConfigurationEditDialog::save);
@@ -307,6 +313,13 @@ void ConfigurationEditDialog::Init(const Configuration& info) {
 	m_ui->lineEdit_printf_file->setEnabled(info.printf_direction ==
 	                                       Configuration::LogDirection::File);
 	m_ui->checkBox_profiler->setChecked(info.profiler_enabled);
+	if (m_dlss_fg_check != nullptr) {
+		m_dlss_fg_check->setChecked(info.dlss_fg_enabled);
+		const int idx = std::clamp(info.dlss_fg_multiplier, 2, 4) - 2;
+		m_dlss_mult_combo->setCurrentIndex(idx);
+		m_dlss_dir_edit->setText(info.streamline_dir);
+		UpdateDlssStatus();
+	}
 }
 
 void ConfigurationEditDialog::InitGameDirectories() {
@@ -350,6 +363,95 @@ void ConfigurationEditDialog::InitGameDirectories() {
 	        &ConfigurationEditDialog::update_game_directory_buttons);
 
 	update_game_directory_buttons();
+}
+
+void ConfigurationEditDialog::InitDlssGroup() {
+	m_dlss_group = new QGroupBox(tr("NVIDIA DLSS Frame Generation"), this);
+	auto* vbox   = new QVBoxLayout(m_dlss_group);
+	vbox->setContentsMargins(8, 8, 8, 8);
+	vbox->setSpacing(6);
+
+	auto* row1        = new QHBoxLayout;
+	m_dlss_fg_check   = new QCheckBox(tr("Enable DLSS Frame Generation (RTX 40/50, Vulkan)"), m_dlss_group);
+	m_dlss_mult_combo = new QComboBox(m_dlss_group);
+	m_dlss_mult_combo->addItems({tr("2x"), tr("3x"), tr("4x (RTX 50)")});
+	row1->addWidget(m_dlss_fg_check);
+	row1->addStretch(1);
+	row1->addWidget(new QLabel(tr("Multiplier:"), m_dlss_group));
+	row1->addWidget(m_dlss_mult_combo);
+	vbox->addLayout(row1);
+
+	auto* row2       = new QHBoxLayout;
+	m_dlss_dir_edit  = new QLineEdit(m_dlss_group);
+	m_dlss_dir_edit->setPlaceholderText(tr("Auto (streamline\\bin\\x64 beside kyty_emulator.exe)"));
+	auto* browse_btn = new QPushButton(tr("Browse..."), m_dlss_group);
+	auto* dl_btn     = new QPushButton(tr("Download NVIDIA DLSS Files"), m_dlss_group);
+	row2->addWidget(new QLabel(tr("Streamline DLL Folder:"), m_dlss_group));
+	row2->addWidget(m_dlss_dir_edit, 1);
+	row2->addWidget(browse_btn);
+	row2->addWidget(dl_btn);
+	vbox->addLayout(row2);
+
+	m_dlss_status_label = new QLabel(m_dlss_group);
+	vbox->addWidget(m_dlss_status_label);
+
+	m_ui->gridLayout->addWidget(m_dlss_group, 2, 0, 1, 2);
+
+	connect(m_dlss_dir_edit, &QLineEdit::textChanged, this, [this] { UpdateDlssStatus(); });
+	connect(browse_btn, &QPushButton::clicked, this, [this] {
+		const QString dir = QFileDialog::getExistingDirectory(this, tr("Select Streamline bin/x64 Folder"), m_dlss_dir_edit->text());
+		if (!dir.isEmpty()) m_dlss_dir_edit->setText(dir);
+	});
+	connect(dl_btn, &QPushButton::clicked, this, [this] {
+		const QDir app_dir(QCoreApplication::applicationDirPath());
+		const QStringList candidates = {
+		    app_dir.filePath(QStringLiteral("Get-NVIDIA-DLSS.cmd")),
+		    app_dir.filePath(QStringLiteral("../Get-NVIDIA-DLSS.cmd")),
+		    app_dir.filePath(QStringLiteral("../../Get-NVIDIA-DLSS.cmd")),
+		    app_dir.filePath(QStringLiteral("../../../Get-NVIDIA-DLSS.cmd")),
+		};
+		for (const auto& c: candidates) {
+			if (QFileInfo::exists(c)) {
+				QProcess::startDetached(QStringLiteral("cmd.exe"), {QStringLiteral("/c"), QDir::toNativeSeparators(c)});
+				return;
+			}
+		}
+		m_dlss_status_label->setText(tr("Get-NVIDIA-DLSS.cmd not found beside launcher."));
+	});
+	UpdateDlssStatus();
+}
+
+void ConfigurationEditDialog::UpdateDlssStatus() {
+	if (m_dlss_status_label == nullptr) return;
+	QString dir = m_dlss_dir_edit->text().trimmed();
+	if (dir.isEmpty()) {
+		const QDir app_dir(QCoreApplication::applicationDirPath());
+		const QStringList auto_dirs = {
+		    app_dir.filePath(QStringLiteral("streamline/bin/x64")),
+		    app_dir.filePath(QStringLiteral("../install/streamline/bin/x64")),
+		    app_dir.filePath(QStringLiteral("../streamline/bin/x64")),
+		};
+		dir = auto_dirs.first();
+		for (const auto& c: auto_dirs) {
+			if (QFileInfo::exists(QDir(c).filePath(QStringLiteral("sl.interposer.dll")))) { dir = c; break; }
+		}
+	}
+	const QStringList req = {
+	    QStringLiteral("sl.interposer.dll"), QStringLiteral("sl.common.dll"),
+	    QStringLiteral("sl.dlss_g.dll"),     QStringLiteral("sl.reflex.dll"),
+	    QStringLiteral("sl.pcl.dll"),        QStringLiteral("nvngx_dlssg.dll"),
+	};
+	QStringList missing;
+	for (const auto& f: req) {
+		if (!QFileInfo::exists(QDir(dir).filePath(f))) missing << f;
+	}
+	if (missing.isEmpty()) {
+		m_dlss_status_label->setStyleSheet(QStringLiteral("color: #2e8b57;"));
+		m_dlss_status_label->setText(tr("Status: All NVIDIA Streamline DLLs present (%1)").arg(QDir::toNativeSeparators(dir)));
+	} else {
+		m_dlss_status_label->setStyleSheet(QStringLiteral("color: #c77800;"));
+		m_dlss_status_label->setText(tr("Status: Missing %1 (click Download NVIDIA DLSS Files)").arg(missing.join(QStringLiteral(", "))));
+	}
 }
 
 void ConfigurationEditDialog::SetGlobalSettings(const QStringList& dirs) {
@@ -471,6 +573,11 @@ void ConfigurationEditDialog::save() {
 	}
 
 	UpdateInfo(m_info, *m_ui, m_global_settings);
+	if (m_dlss_fg_check != nullptr) {
+		m_info.dlss_fg_enabled    = m_dlss_fg_check->isChecked();
+		m_info.dlss_fg_multiplier = m_dlss_mult_combo->currentIndex() + 2;
+		m_info.streamline_dir     = m_dlss_dir_edit->text().trimmed();
+	}
 
 	emit accept();
 }
