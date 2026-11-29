@@ -52,6 +52,20 @@ void AppendDeviceExtensions(std::vector<const char*>& required,
 bool OnDeviceCreated(GraphicContext& ctx);
 
 // 4. Optional per-frame scene inputs (depth & motion vectors) recorded before present.
+struct Fsr3Constants {
+	uint32_t render_w                = 0;
+	uint32_t render_h                = 0;
+	uint32_t upscale_w               = 0;
+	uint32_t upscale_h               = 0;
+	float    device_to_view_depth[4] = {};
+	float    jitter[2]               = {};
+	float    mvec_scale[2]           = {};
+	float    mvec_jitter_cancel[2]   = {};
+	float    tan_half_fov            = 0.0f;
+	bool     valid                   = false;
+};
+void NoteFsr3PrepareInputs(const SceneAttachment& depth, const SceneAttachment& mvec, const Fsr3Constants& cb);
+void NoteFsr3HudlessColor(const SceneAttachment& hudless);
 void NoteDepthAttachment(const SceneAttachment& depth);
 void NoteMotionVectors(const SceneAttachment& mvec);
 
