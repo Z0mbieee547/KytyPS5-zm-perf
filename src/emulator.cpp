@@ -186,6 +186,10 @@ static void PrecompileStopSignal(int /*signal*/) {
 	std::quick_exit(code);
 }
 
+#if defined(KYTY_PGO_GEN)
+extern "C" int __llvm_profile_write_file(void);
+#endif
+
 static void Execute(const std::filesystem::path& game_patch) {
 	auto           patch_path = game_patch;
 	Common::Thread guest_thread(
@@ -195,6 +199,9 @@ static void Execute(const std::filesystem::path& game_patch) {
 	    },
 	    &patch_path);
 	Libs::Graphics::WindowRun();
+#if defined(KYTY_PGO_GEN)
+	__llvm_profile_write_file();
+#endif
 	std::quick_exit(0);
 }
 
