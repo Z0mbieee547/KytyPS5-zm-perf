@@ -1,5 +1,4 @@
 #include "common/slowFrame.h" // KYTY_TRACE_SLOW_FRAMES (diagnostic)
-#include "common/debugCounters.h"
 #include "graphics/host_gpu/pageManager.h"
 
 #include "common/alignment.h"
@@ -305,7 +304,6 @@ struct PageManager::Impl {
 
 	void Protect(uint64_t vaddr, uint64_t size, Common::VirtualMemory::Mode mode) noexcept {
 		const Common::SlowFrame::Scope slow_frame_scope(Common::SlowFrame::Protect); // KYTY_TRACE_SLOW_FRAMES
-		const Common::DebugCounters::ScopedTimer pr_timer(Common::DebugCounters::Counter::ProtectNs, Common::DebugCounters::Counter::ProtectNs);
 		ProtectSites::Note(size); // KYTY_TRACE_PROTECT_SITES
 		// KYTY_TRACE_PERF: tracker protections by thread kind (PERF locks).
 		struct ProtectTimer {
