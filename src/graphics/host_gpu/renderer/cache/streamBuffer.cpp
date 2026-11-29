@@ -110,11 +110,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	// persistently-mapped DEVICE_LOCAL|HOST_VISIBLE BAR memory only wastes BAR aperture and risks bus-speed GPU write stalls.
 	static const bool allow_bar_alloc = [] {
 		const char* value = std::getenv("KYTY_BAR_READS");
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-		return value != nullptr && value[0] == '1';
-#else
 		return value == nullptr || value[0] != '0';
-#endif
 	}();
 	if (allow_bar_alloc && usage == MemoryUsage::DeviceLocal && cpu_address != 0 && size < BigBufferBytes) {
 		// Device-local and host-visible (resizable BAR), persistently mapped; falls back to plain
