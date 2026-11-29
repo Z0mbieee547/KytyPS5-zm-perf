@@ -1,22 +1,50 @@
 {
- "id": "PPSA26344",
- "version": "02.002.000",
- "process": "eboot.bin",
- "mods": [
-  {
-   "key": "render1080",
-   "name": "Render 1080p (dynamic-resolution index locked at 15 = 1920x1080, also in cutscenes)",
-   "title": "Render at 1080p",
-   "gain": "faster cutscenes",
-   "description": "The game renders at 1920x1080, also in cutscenes, where it would go up to 3584x2016.",
-   "default": true,
-   "memory": [
-    {
-     "offset": "0x00ee01ec",
-     "off": "8b8b10ee3200",
-     "on": "b90f00000090"
-    }
-   ]
-  }
- ]
+    "id": "PPSA26344",
+    "mods": [
+        {
+            "enabled": true,
+            "memory": [
+                {
+                    "off": "8b8b10ee3200",
+                    "offset": "0x00ee01ec",
+                    "on": "b90f00000090"
+                }
+            ],
+            "name": "Render 1080p (dynamic-resolution index locked at 15 = 1920x1080, also in cutscenes)"
+        },
+        {
+            "enabled": false,
+            "memory": [
+                {
+                    "off": "8b8b10ee3200",
+                    "offset": "0x00ee01ec",
+                    "on": "b90f00000090"
+                },
+                {
+                    "off": "8007000038040000",
+                    "offset": "0x01bf8208",
+                    "on": "4006000084030000"
+                }
+            ],
+            "name": "Render 900p (1600x900 via DRS index 15 + table entry 0x01bf8208; disable 1080p mod first)"
+        },
+        {
+            "enabled": false,
+            "memory": [
+                {
+                    "off": "8b8b10ee3200",
+                    "offset": "0x00ee01ec",
+                    "on": "b90f00000090"
+                },
+                {
+                    "off": "8007000038040000",
+                    "offset": "0x01bf8208",
+                    "on": "00050000d0020000"
+                }
+            ],
+            "name": "Render 720p (1280x720 via DRS index 15 + table entry 0x01bf8208; disable 1080p mod first)"
+        }
+    ],
+    "process": "eboot.bin",
+    "version": "02.002.000"
 }
