@@ -4352,6 +4352,26 @@ void TextureCache::EraseDetachedRead(size_t index) {
 	OpenImageReadPages(entry.address, entry.size, nullptr);
 }
 
+void TextureCache::EagerDetachHotReadbacks() {
+	if (!m_scheduler.Active() || m_eager_readback_hits.empty()) return;
+	for (const auto& [addr, hits]: m_eager_readback_hits) {
+		if (hits < 2u) continue;
+		for (const auto id: FindImagesInRegion(addr, TRACKER_PAGE_SIZE, false)) {
+			const auto* image = m_slot_images.try_get(id);
+			if (image == nullptr || !image->registered || !image->read_armed || image->depth_id ||
+			    image->info.data.address != addr || image->info.data.size > (8ull << 20u) ||
+			    !image->SafeToDownload() || !CanDownload(*image)) {
+				continue;
+			}
+			const bool inflight = std::ranges::any_of(m_inflight_cpu_reads, [&](const InflightCpuRead& entry) {
+				return entry.id == id && entry.serial == image->content_serial;
+			});
+			if (inflight) continue;
+			DetachImageRead(id);
+		}
+	}
+}
+
 void TextureCache::FinishDetachedReads() {
 	for (size_t i = 0; i < m_detached_reads.size();) {
 		const auto& entry = m_detached_reads[i];
@@ -4391,6 +4411,7 @@ TextureCache::CpuReadServe TextureCache::BeginCpuRead(uint64_t vaddr) {
 	CpuReadServe     serve;
 	{
 		std::scoped_lock lock {m_lock};
+		FinishDetachedReads();
 		const uint64_t   page = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
 		// The armed images on the page and those overlapping them: a later serve of an older one must not reach bytes a
 		// newer one already published.
@@ -4453,6 +4474,10 @@ TextureCache::CpuReadServe TextureCache::BeginCpuRead(uint64_t vaddr) {
 			m_inflight_cpu_reads.push_back({id, image.content_serial, m_scheduler.CurrentTick(), done});
 			serve.items.push_back({id, image.content_serial, range.address, range.size, buffer, std::move(done)});
 			stats.images.fetch_add(1, std::memory_order_relaxed);
+			if (range.size <= (8ull << 20u) &&
+			    (m_eager_readback_hits.size() < 64u || m_eager_readback_hits.contains(range.address))) {
+				m_eager_readback_hits[range.address]++;
+			}
 			stats.bytes.fetch_add(range.size, std::memory_order_relaxed);
 			if (ImageReadTrace()) {
 				auto& served  = stats.served[range.address];
@@ -4953,6 +4978,7 @@ void TextureCache::RunGarbageCollector() {
 	std::scoped_lock lock {m_lock};
 	UnregisterReason reason(m_unregister_reason, "gc");
 	FinishDetachedReads();
+	EagerDetachHotReadbacks();
 	const uint64_t   tick = m_gc_tick++;
 	if (EvictReuseTrace() && tick % 64u == 0u)
 		std::fprintf(stderr, "EVICT_TRACE tick=%llu reused_soon=%llu reused_gpu_mod=%llu gpu_freed=%llu\n",

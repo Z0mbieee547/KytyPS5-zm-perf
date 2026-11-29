@@ -446,6 +446,8 @@ private:
 	// The armed image is freed (FreeImage): its bytes go to guest memory as an eviction's do, and its pages stay closed
 	// until they are there (m_detached_reads), unless an armed image written later holds every byte of its range.
 	void                      DetachImageRead(ImageId id);
+	// Eagerly schedules async frame-end readbacks for repeatedly CPU-read images so Frame N reads do not flush/wait behind Frame N.
+	void                      EagerDetachHotReadbacks();
 	// Opens the pages of [address, address + size) that no other armed image (except is the one going) and no detached
 	// copy keeps closed.
 	void                      OpenImageReadPages(uint64_t address, uint64_t size, const Image* except);
@@ -726,6 +728,7 @@ private:
 	std::vector<InflightCpuRead> m_inflight_cpu_reads;
 	std::mutex                   m_inflight_cv_mutex;
 	std::condition_variable      m_inflight_cv;
+	std::unordered_map<uint64_t, uint32_t> m_eager_readback_hits;
 	// KYTY_VRAM_BUDGET: allocation bytes freed per command-buffer tick, kept until the GPU retired the tick (the
 	// images are destroyed then); the collector tick at which a make-room scan found nothing to free; the
 	// target/usage of the last collector run (census).
