@@ -320,9 +320,16 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 	                         : std::max(workgroup->threads_num[0], 1u) * std::max(workgroup->threads_num[1], 1u) *
 	                               std::max(workgroup->threads_num[2], 1u);
 	const bool listed = WavePairRequested(program.shader_hash);
+	static const bool wave32_optin = [] {
+		const char* v = std::getenv("KYTY_WAVE32_COMPUTE");
+		return v != nullptr && v[0] == '1';
+	}();
+	const bool wave32_eligible = wave32_optin && !program.info.subgroup_ballot &&
+	                             !program.info.subgroup_barrier &&
+	                             (input_info.compute == nullptr || !input_info.compute->lds_storage);
 	state.guardless = program.stage == ShaderType::Compute; // RobustBuffer (spirvEmitterMemory.cpp)
 	if (state.lane_count == 2u && program.stage == ShaderType::Compute && !pair_off &&
-	    (listed || program.pair_by_rule)) {
+	    (listed || program.pair_by_rule || wave32_eligible)) {
 		// Whole guest waves only; operations that address any lane of the wave (permute,
 		// append/consume) and quad derivatives keep the two-lanes-per-invocation translation.
 		const char* reason = nullptr;
