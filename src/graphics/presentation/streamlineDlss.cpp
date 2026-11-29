@@ -37,6 +37,7 @@ constexpr uint32_t kFeatureDlssG  = 1000u;
 
 constexpr uint32_t kBufDepth         = 0u;
 constexpr uint32_t kBufMotionVectors = 1u;
+constexpr uint32_t kBufBackbuffer = 5u;
 constexpr uint32_t kBufHudlessColor  = 2u;
 constexpr uint8_t  kResTex2d         = 0u;
 constexpr uint32_t kLifeValidPresent = 1u;
@@ -631,8 +632,8 @@ void TagFrameForPresent(vk::CommandBuffer cmd, const SceneAttachment& hudless_co
 	consts.reset = (fidx == 1u) ? kSlTrue : kSlFalse;
 	(void)g_sl.slSetConstants(&consts, token, &vp);
 
-	std::array<SlResource, 3>    resources {};
-	std::array<SlResourceTag, 3> tags {};
+	std::array<SlResource, 4>    resources {};
+	std::array<SlResourceTag, 4> tags {};
 	uint32_t                     tag_count = 0;
 	auto add_tag = [&](const SceneAttachment& att, uint32_t buf_type) {
 		if (att.image == nullptr || att.view == nullptr || att.width == 0 || att.height == 0) return;
@@ -653,6 +654,7 @@ void TagFrameForPresent(vk::CommandBuffer cmd, const SceneAttachment& hudless_co
 		t.extent       = {0, 0, att.width, att.height};
 		++tag_count;
 	};
+	add_tag(hudless_color, kBufBackbuffer);
 	add_tag(chosen_hudless, kBufHudlessColor);
 	add_tag(depth, kBufDepth);
 	add_tag(mvec, kBufMotionVectors);
