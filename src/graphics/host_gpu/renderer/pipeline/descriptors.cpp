@@ -2299,7 +2299,7 @@ bool RenderExecutor::ResolveBindlessKey(BindlessTable::Heap& heap, uint32_t entr
 			m_bindless_cached = true;
 			return finish(cached->second.slot, cached->second.image);
 		}
-		table.EraseDescriptorSlot(cached);
+		table.descriptor_slots.erase(cached);
 	}
 	const auto descriptor = DecodeNativeDescriptor<ShaderTextureResource>(value);
 	// A key can land on heap words that are not a live descriptor: reject texture or metadata
@@ -2340,7 +2340,7 @@ bool RenderExecutor::ResolveBindlessKey(BindlessTable::Heap& heap, uint32_t entr
 	                                          : vk::ImageLayout::eShaderReadOnlyOptimal;
 	table.WriteSlot(heap.binding, slot, view, layout);
 	image->bindless_pinned = true;
-	table.SetDescriptorSlot({heap.binding, words}, {slot, binding.image_id, 0u, 0u, image->IsGpuModified()});
+	table.descriptor_slots[{heap.binding, words}] = {slot, binding.image_id, 0u, 0u, image->IsGpuModified()};
 	g_bindless_stats[StatResolved]++;
 	return finish(slot, binding.image_id);
 }
@@ -2361,7 +2361,7 @@ void RenderExecutor::ReleaseUnusedBindlessSlots(uint64_t frame) {
 		freed.insert((uint64_t {it->first.first} << 32u) | it->second.slot);
 		released.push_back(it->second.image);
 		table.FreeSlot(it->first.first, it->second.slot);
-		it = table.EraseDescriptorSlot(it);
+		it = table.descriptor_slots.erase(it);
 	}
 	if (freed.empty()) return;
 	g_bindless_stats[StatReleased] += freed.size();
@@ -3841,7 +3841,8 @@ bool RenderExecutor::RefreshTableSlot(BindlessTable::Table& table, uint32_t slot
 	image->bindless_pinned = true;
 	bindless.RemapTableSlot(table.view.binding, slot, resolved.image_id);
 	// The image the slot showed before stays pinned only while a heap descriptor or another table slot maps to it.
-	if (!bindless.TableUsesImage(old_image) && !bindless.HasDescriptorSlotForImage(old_image)) {
+	if (!bindless.TableUsesImage(old_image) &&
+	    std::ranges::none_of(bindless.descriptor_slots, [&](const auto& entry) { return entry.second.image == old_image; })) {
 		if (auto* old = texture_cache.m_slot_images.try_get(old_image); old != nullptr) old->bindless_pinned = false;
 	}
 	return true;

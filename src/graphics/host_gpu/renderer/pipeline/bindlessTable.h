@@ -218,14 +218,8 @@ public:
 			return static_cast<size_t>(hash);
 		}
 	};
-	using DescriptorKey = std::pair<uint32_t, std::array<uint32_t, 8>>;
-	using DescriptorSlotMap = std::unordered_map<DescriptorKey, DescriptorSlot, DescriptorKeyHash>;
-	DescriptorSlotMap descriptor_slots;
-	void SetDescriptorSlot(const DescriptorKey& key, const DescriptorSlot& slot);
-	DescriptorSlotMap::iterator EraseDescriptorSlot(DescriptorSlotMap::iterator it);
-	[[nodiscard]] bool HasDescriptorSlotForImage(ImageId id) const noexcept {
-		return m_descriptor_slots_by_image.contains(ImageKey(id));
-	}
+	std::unordered_map<std::pair<uint32_t, std::array<uint32_t, 8>>, DescriptorSlot, DescriptorKeyHash>
+	    descriptor_slots;
 
 	// The heap for (base, table offset, view binding), created with every entry pending and
 	// room to grow, or moved to a larger region when a descriptor covers more keys; null when
@@ -739,7 +733,6 @@ private:
 	};
 	std::unordered_map<uint64_t, KeyDrop> m_key_drops;
 	std::unordered_map<uint64_t, std::vector<std::pair<Heap*, uint32_t>>> m_image_refs;
-	std::unordered_map<uint64_t, std::vector<DescriptorKey>>              m_descriptor_slots_by_image;
 	uint32_t                m_next_region = 1; // translation[0] is the out-of-range entry
 	std::vector<std::pair<uint32_t, uint32_t>> m_free_ranges; // {start, length}, sorted
 	std::array<std::vector<uint32_t>, ImageArrays> m_free_slots;
