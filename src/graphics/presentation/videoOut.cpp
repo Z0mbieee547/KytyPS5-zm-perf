@@ -895,10 +895,17 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 		}
 
 		VblankBegin();
-		bool presented = m_flip_queue.Flip(0);
-		if (!presented && m_presenter.NeedsSystemOverlayRefresh()) {
+		static thread_local uint64_t last_blank_present = 0;
+		static thread_local bool     has_game_frame     = false;
+		const uint64_t blank_interval = std::max(frequency / 60u, uint64_t {1});
+		bool presented       = m_flip_queue.Flip(0);
+		if (presented) has_game_frame = true;
+		bool blank_presented = false;
+		if (!presented && m_presenter.NeedsSystemOverlayRefresh() &&
+		    (has_game_frame || last_blank_present == 0 || frame_begin - last_blank_present >= blank_interval)) {
 			if (m_presenter.PresentLastFrame()) {
 				presented = true;
+				if (!has_game_frame) { last_blank_present = frame_begin; blank_presented = true; }
 			} else {
 				uint32_t width  = 0;
 				uint32_t height = 0;
@@ -909,10 +916,12 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 				}
 				auto& blank = m_presenter.PrepareBlankFrame(width, height, true);
 				m_presenter.Present(blank);
-				presented = true;
+				last_blank_present = frame_begin;
+				presented          = true;
+				blank_presented    = true;
 			}
 		}
-		if (!presented && total_wait < 0) {
+		if (!presented && total_wait < 0 && (last_blank_present == 0 || frame_begin - last_blank_present >= blank_interval)) {
 			bool     any_open = false;
 			uint32_t width    = 0;
 			uint32_t height   = 0;
@@ -927,12 +936,17 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 			if (!any_open) {
 				auto& blank = m_presenter.PrepareBlankFrame(width, height, true);
 				m_presenter.Present(blank);
+				last_blank_present = frame_begin;
+				blank_presented    = true;
 			}
 		}
 		VblankEnd();
 
 		const auto frame_end = Common::Timer::QueryPerformanceCounter();
 		total_wait += static_cast<int64_t>(period) - static_cast<int64_t>(frame_end - frame_begin);
+		if (blank_presented && total_wait < 0) {
+			total_wait = 0;
+		}
 		// This vblank period ended after the next one was due (the loop does not sleep before it).
 		if (total_wait < 0) {
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::LateVblanks);
