@@ -887,7 +887,8 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 
 	auto features13 = WindowContext::RequiredVulkan13Features();
 	features13.pNext = &robustness2;
-	features13.robustImageAccess   = supported_features13.robustImageAccess;
+	features13.robustImageAccess            = supported_features13.robustImageAccess;
+	features13.pipelineCreationCacheControl = supported_features13.pipelineCreationCacheControl;
 	features13.maintenance4        = supported_features13.maintenance4;
 	features13.subgroupSizeControl =
 	    graphics.compute_subgroup_size_control_enabled ? VK_TRUE : VK_FALSE;
