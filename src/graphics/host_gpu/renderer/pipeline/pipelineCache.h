@@ -433,6 +433,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const ShaderComputeInputInfo& input_info,
                             vk::ShaderModule compute_module, vk::PipelineCache driver_cache);
+void DestroyGraphicsPipelineLibraryCache(GraphicContext& graphics);
 // Why the graphics CreatePipelineInternal would exit on this pipeline on this device, or null: a device feature it
 // needs or a value its state helpers reject. The stages' programs must be set. The background compiles
 // (shaderPrecompile.h) skip such records: their journal may hold another build's records.

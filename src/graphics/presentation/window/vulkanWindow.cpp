@@ -477,6 +477,14 @@ bool PipelineBinaryCacheEnabled() {
 	return enabled;
 }
 
+bool GraphicsPipelineLibraryEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_GPL");
+		return value != nullptr && value[0] != '\0' && value[0] != '0';
+	}();
+	return enabled;
+}
+
 static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	                                 const std::vector<const char*>& device_extensions) {
 	const auto physical_device = graphics.physical_device;
@@ -983,6 +991,36 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 			std::erase_if(enabled_extensions, [](const char* n) { return std::strcmp(n, VK_KHR_PIPELINE_BINARY_EXTENSION_NAME) == 0; });
 		}
 	}
+	vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gpl_features {};
+	graphics.gpl_enabled = false;
+	if (GraphicsPipelineLibraryEnabled() &&
+	    HasExtension(enabled_extensions, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
+	    HasExtension(enabled_extensions, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME)) {
+		vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT supported_gpl_feat {};
+		vk::PhysicalDeviceFeatures2                        gpl_feat_query {};
+		gpl_feat_query.pNext = &supported_gpl_feat;
+		physical_device.getFeatures2(&gpl_feat_query);
+
+		vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT supported_gpl_props {};
+		vk::PhysicalDeviceProperties2                          gpl_props_query {};
+		gpl_props_query.pNext = &supported_gpl_props;
+		physical_device.getProperties2(&gpl_props_query);
+
+		if (supported_gpl_feat.graphicsPipelineLibrary == VK_TRUE &&
+		    supported_gpl_props.graphicsPipelineLibraryIndependentInterpolationDecoration == VK_TRUE) {
+			gpl_features.graphicsPipelineLibrary = VK_TRUE;
+			gpl_features.pNext = const_cast<void*>(create_info.pNext);
+			create_info.pNext  = &gpl_features;
+			graphics.gpl_enabled = true;
+		} else {
+			std::erase_if(enabled_extensions, [](const char* n) {
+				return std::strcmp(n, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) == 0 ||
+				       std::strcmp(n, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) == 0;
+			});
+		}
+	}
+	LOGF("Vulkan graphics pipeline library (KYTY_GPL=%d): %s\n",
+	     GraphicsPipelineLibraryEnabled() ? 1 : 0, graphics.gpl_enabled ? "enabled" : "disabled");
 	LOGF("Vulkan pipeline binary cache (KYTY_PIPELINE_BINARY_CACHE=%d): %s\n", PipelineBinaryCacheEnabled() ? 1 : 0, graphics.pipeline_binary_enabled ? "enabled" : "disabled");
 	vk::PhysicalDeviceMemoryPriorityFeaturesEXT memory_priority_features {};
 	graphics.memory_priority_ext_enabled = false;
@@ -1526,6 +1564,12 @@ void WindowContext::CreateVulkan() {
 		}
 		if (PipelineBinaryCacheEnabled() && HasExtension(available_extensions, VK_KHR_PIPELINE_BINARY_EXTENSION_NAME)) {
 			device_extensions.push_back(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME);
+		}
+		if (GraphicsPipelineLibraryEnabled() &&
+		    HasExtension(available_extensions, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
+		    HasExtension(available_extensions, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME)) {
+			device_extensions.push_back(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
+			device_extensions.push_back(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
 		}
 		Vr::OpenXrAppendExtensions(device_extensions, available_extensions, true);
 		StreamlineDlss::AppendDeviceExtensions(device_extensions, available_extensions);
