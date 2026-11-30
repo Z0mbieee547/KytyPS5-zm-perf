@@ -322,7 +322,7 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 	const bool listed = WavePairRequested(program.shader_hash);
 	static const bool wave32_optin = [] {
 		const char* v = std::getenv("KYTY_WAVE32_COMPUTE");
-		return v != nullptr && v[0] == '1';
+		return v == nullptr || (v[0] != '0' || v[1] != '\0');
 	}();
 	const bool wave32_eligible = wave32_optin && !program.info.subgroup_ballot &&
 	                             !program.info.subgroup_barrier &&
