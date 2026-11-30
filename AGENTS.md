@@ -1,8 +1,11 @@
-# Agent Instructions (`KytyPS5-Erlou`)
+﻿# Agent Instructions (`KytyPS5-Erlou`)
+
+## Session Handoff (Read First)
+- **Always read `SESSION_HANDOFF.md` on Turn 1** for current HEAD, build/PGO commands, verified PresentMon v2 baselines, reverted/incompatible changes (DO NOT RE-TRY), and the prioritized next-session queue.
 
 ## Build & Git Hygiene
 - Keep `main` clean (commit changes before benchmarking) so `kytyGitVersion.h` is not marked `-dirty` and `_PipelineCache` stays enabled.
-- Machine-specific tool paths live in the gitignored `TOOLS.local.md` in the repo root � read it before invoking profiling, debugging, or reverse-engineering tools.
+- Machine-specific tool paths live in the gitignored `TOOLS.local.md` in the repo root — read it before invoking profiling, debugging, or reverse-engineering tools.
 
 ## Installed Local Toolchain & When to Use It
 Proactively invoke the matching local CLI tool (exact paths in `TOOLS.local.md`) instead of guessing or relying solely on `KYTY_TRACE_*` logs:
