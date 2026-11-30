@@ -1,12 +1,12 @@
 ﻿# Session Handoff — `KytyPS5-Erlou` (Ghost of Yōtei `PPSA26344`)
 
 > **Read this file on Turn 1 of every new session** alongside `TOOLS.local.md` and `AGENTS.md`.
-> Last updated: 2026-11-30 (code HEAD `01902cf7` on `main`).
+> Last updated: 2026-11-30 (code HEAD `93f289ee` on `main`).
 
 ## 1. Current HEAD, Environment & Build Recipe
 
 - **Repo & Branch**: `E:\Emulator\KytyPS5-Erlou` (`Erlou93/KytyPS5-Erlou`), branch `main`
-- **Code HEAD**: `01902cf7` (*`5e5aaf6f` Wave32 default-on + `0aea0e5e` `PlanStageEntry` helper + `01902cf7` `ApplyNullFormattedShare` lock-skip, built with `yotei-erlou-v2.profdata`*)
+- **Code HEAD**: `93f289ee` (*`01902cf7` + opt-in 4-part `VK_EXT_graphics_pipeline_library` fast-linking behind `KYTY_GPL=1` (default OFF), built with `yotei-erlou-v2.profdata`*)
 - **Deployed Executable**: `E:\Emulator\KytyPS5-Erlou\_Build\windows\install\kyty_emulator.exe`
 - **Target Game**: *Ghost of Yōtei* (`PPSA26344`, `v02.002.000`, `C:/Ghost of Yotei/PPSA26344-app/eboot.bin`)
 - **Host Hardware**: NVIDIA GeForce RTX 5070 (12 GB) + Intel Core Ultra 7 270K Plus (24 logical CPUs) on Windows 11
@@ -120,3 +120,9 @@ All three runs: `BINDLESS_HEAP_FAIL = 0`, `STREAMLINE_ERR = 0`, `RESOLVE_HELPER_
 - **`01902cf7` (`src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp`)**: Leaf-only lock-skip in `ApplyNullFormattedShare` (`HasNonZeroKind` + `[[likely]]`) without touching `MaterializeResourcesImpl` (`818M` PGO counts preserved). Live village HUD lifted to **`102.6 FPS`** (`51.3 FPS` native, **`Worst: 21.7 ms`** vs `97.6 FPS` / `Worst 22.9 ms` on `8aea819e` W32), PresentMon v2 pre-screenshot window `ind[140:585]` (`n=445`): `16.00 ms` (`62.5 FPS`, `>100 ms = 1`, `GPUBusy 12.94 ms`).
 - **Reverted — `5bfcabfe` (`BindlessTable::UpdateTableOwners` swap-and-pop)**: Discarded `103.9M` PGO counts on `UpdateTableOwners` with zero HUD gain (`102.3 FPS` / `Worst 21.6 ms`) and higher `p95` (`49.71 ms`, `>100 ms = 3`). Reverted to **`01902cf7`**.
 - **PresentMon + Streamline Rule**: Always slice PresentMon CSVs strictly **before** taking a Desktop Duplication `screenshot` (Desktop Duplication on fullscreen 2x DLSS FG triggers Streamline `Frame rate over 100.00ms` / `FC feedback: 1` pacing drops).
+
+### Opt-In 4-Part `VK_EXT_graphics_pipeline_library` (`KYTY_GPL=1`, default OFF) (`8c5c35dd`..`93f289ee`)
+- **`graphicContext.h`, `vulkanWindow.cpp`, `pipelineCache.h/.cpp`, `shaders.cpp`**: Probes `VK_KHR_pipeline_library` + `VK_EXT_graphics_pipeline_library` (`graphicsPipelineLibrary` + `graphicsPipelineLibraryIndependentInterpolationDecoration`), caches 4 thread-safe library parts (`VI`, `PR`, `FS`, `FO`) in `tracy::unordered_flat_map`, fast-links without LTO on NVIDIA (depth-only `!ps_active` Z-prepass pipelines use monolithic path to preserve depth writes), logs `GPL_STATS`, and destroys all cached library handles on shutdown.
+- **Verified `KYTY_GPL=0` vs `KYTY_GPL=1` (Fullscreen 1080p Village, 2x DLSS FG, `Hardware: Independent Flip`, `KYTY_TRACE_PERF=0`)**:
+  - **`KYTY_GPL=0` (default, `7d225d78`)**: `12.94 ms` (`77.3 FPS`), `p95 28.85 ms`, `1% Low 7.8 FPS`, `CPUBusy 12.83 ms`, `GPUBusy 9.93 ms`, HUD `101.0 FPS` (`Worst 21.8 ms`), 100% clean visuals and warm `PPSA26344.bin` intact.
+  - **`KYTY_GPL=1` (`93f289ee`)**: 100% clean village/character visuals, `GPL_STATS`: `links=1000`, `fallbacks=0`, **`avg_link=0.007 ms`**, `max_link=1.324 ms`, `VI=930/73` (92.7%), `FO=907/93` (90.7%); PresentMon `29.64 ms` (`33.7 FPS`, `p95 78.76 ms`, `1% Low 6.4 FPS`, `CPUBusy 29.51 ms`, `GPUBusy 19.22 ms`), HUD `101.8 FPS` (`Worst 20.9 ms`). Keep `KYTY_GPL=0` default for warm-cache steady-state FPS, and use `KYTY_GPL=1` opt-in for stutter-free exploration of unvisited areas.
