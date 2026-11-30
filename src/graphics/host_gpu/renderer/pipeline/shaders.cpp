@@ -1054,6 +1054,12 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	const auto create_begin = std::chrono::steady_clock::now();
 	bool       gpl_linked   = false;
 	if (graphics.gpl_enabled && !rect_list && !want_stats) {
+		static const bool gpl_lto = [] {
+			const char* v = std::getenv("KYTY_GPL_LTO");
+			return v != nullptr && v[0] != '\0' && v[0] != '0';
+		}();
+		const vk::PipelineCreateFlags lib_flags = vk::PipelineCreateFlagBits::eLibraryKHR |
+		    (gpl_lto ? vk::PipelineCreateFlagBits::eRetainLinkTimeOptimizationInfoEXT : vk::PipelineCreateFlags {});
 		auto& gpl = GetGplCache();
 		auto create_part = [&](vk::GraphicsPipelineCreateInfo& info) -> vk::Pipeline {
 			vk::Pipeline out = nullptr;
@@ -1097,7 +1103,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 			vi_pipe = gpl.GetOrCreate(gpl.vi_cache, gpl.vi_hits, gpl.vi_misses, graphics.device, vi_h.Finish(), [&] {
 				vk::GraphicsPipelineLibraryCreateInfoEXT lib_info {}; lib_info.flags = vk::GraphicsPipelineLibraryFlagBitsEXT::eVertexInputInterface;
 				vk::GraphicsPipelineCreateInfo info {};
-				info.pNext = &lib_info; info.flags = vk::PipelineCreateFlagBits::eLibraryKHR;
+				info.pNext = &lib_info; info.flags = lib_flags;
 				info.pVertexInputState = &vertex_input_info; info.pInputAssemblyState = &input_assembly; info.basePipelineIndex = -1;
 				return create_part(info);
 			});
@@ -1124,7 +1130,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		vk::Pipeline pr_pipe = vi_ok ? gpl.GetOrCreate(gpl.pr_cache, gpl.pr_hits, gpl.pr_misses, graphics.device, pr_h.Finish(), [&] {
 			vk::GraphicsPipelineLibraryCreateInfoEXT lib_info {}; lib_info.flags = vk::GraphicsPipelineLibraryFlagBitsEXT::ePreRasterizationShaders;
 			vk::GraphicsPipelineCreateInfo info {};
-			info.pNext = &lib_info; info.flags = vk::PipelineCreateFlagBits::eLibraryKHR;
+			info.pNext = &lib_info; info.flags = lib_flags;
 			info.stageCount = pr_stages; info.pStages = shader_stages;
 			info.pTessellationState = tessellation ? &tessellation_state : nullptr;
 			info.pViewportState = &viewport_state; info.pRasterizationState = &rasterizer;
@@ -1160,7 +1166,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		vk::Pipeline fs_pipe = (pr_pipe != nullptr) ? gpl.GetOrCreate(gpl.fs_cache, gpl.fs_hits, gpl.fs_misses, graphics.device, fs_h.Finish(), [&] {
 			vk::GraphicsPipelineLibraryCreateInfoEXT lib_info {}; lib_info.flags = vk::GraphicsPipelineLibraryFlagBitsEXT::eFragmentShader;
 			vk::GraphicsPipelineCreateInfo info {};
-			info.pNext = &lib_info; info.flags = vk::PipelineCreateFlagBits::eLibraryKHR;
+			info.pNext = &lib_info; info.flags = lib_flags;
 			info.stageCount = ps_active ? 1u : 0u; info.pStages = ps_active ? &ps_stage : nullptr;
 			info.pMultisampleState = &multisampling; info.pDepthStencilState = with_depth ? &depth_stencil_info : nullptr;
 			info.pDynamicState = &fs_dyn_st; info.layout = pipeline.pipeline_layout; info.basePipelineIndex = -1;
@@ -1195,7 +1201,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		vk::Pipeline fo_pipe = (fs_pipe != nullptr) ? gpl.GetOrCreate(gpl.fo_cache, gpl.fo_hits, gpl.fo_misses, graphics.device, fo_h.Finish(), [&] {
 			vk::GraphicsPipelineLibraryCreateInfoEXT lib_info {}; lib_info.pNext = &rendering_info; lib_info.flags = vk::GraphicsPipelineLibraryFlagBitsEXT::eFragmentOutputInterface;
 			vk::GraphicsPipelineCreateInfo info {};
-			info.pNext = &lib_info; info.flags = vk::PipelineCreateFlagBits::eLibraryKHR;
+			info.pNext = &lib_info; info.flags = lib_flags;
 			info.pMultisampleState = &multisampling; info.pColorBlendState = &color_blending;
 			info.pDynamicState = &fo_dyn_st; info.basePipelineIndex = -1;
 			return create_part(info);
@@ -1211,7 +1217,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 			libs[lib_count++] = fo_pipe;
 			vk::PipelineLibraryCreateInfoKHR link_libs {}; link_libs.libraryCount = lib_count; link_libs.pLibraries = libs.data();
 			vk::GraphicsPipelineCreateInfo   link_info {};
-			link_info.pNext = &link_libs; link_info.layout = pipeline.pipeline_layout; link_info.basePipelineIndex = -1;
+			link_info.pNext = &link_libs; if (gpl_lto) link_info.flags |= vk::PipelineCreateFlagBits::eLinkTimeOptimizationEXT; link_info.layout = pipeline.pipeline_layout; link_info.basePipelineIndex = -1;
 			const auto link_t0 = std::chrono::steady_clock::now();
 			result = graphics.device.createGraphicsPipelines(driver_cache, 1, &link_info, nullptr, &pipeline.pipeline);
 			const auto link_us = static_cast<uint64_t>(
