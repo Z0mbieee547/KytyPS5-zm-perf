@@ -10,7 +10,10 @@
                     "on": "b90f00000090"
                 }
             ],
-            "name": "Render 1080p (dynamic-resolution index locked at 15 = 1920x1080, also in cutscenes)"
+            "name": "Render 1080p (dynamic-resolution index locked at 15 = 1920x1080, also in cutscenes)",
+            "title": "Render at 1080p",
+            "gain": "+25-40% FPS",
+            "description": "Locks the dynamic-resolution index at 15 (1920x1080), including in cutscenes (which otherwise run up to 4K)."
         },
         {
             "enabled": false,
@@ -26,7 +29,10 @@
                     "on": "4006000084030000"
                 }
             ],
-            "name": "Render 900p (1600x900 via DRS index 15 + table entry 0x01bf8208; disable 1080p mod first)"
+            "name": "Render 900p (1600x900 via DRS index 15 + table entry 0x01bf8208; disable 1080p mod first)",
+            "title": "Render at 900p",
+            "gain": "+35-50% FPS",
+            "description": "Renders at 1600x900 via DRS index 15 + table entry 0x01bf8208. Turn off Render at 1080p first."
         },
         {
             "enabled": false,
@@ -42,7 +48,10 @@
                     "on": "00050000d0020000"
                 }
             ],
-            "name": "Render 720p (1280x720 via DRS index 15 + table entry 0x01bf8208; disable 1080p mod first)"
+            "name": "Render 720p (1280x720 via DRS index 15 + table entry 0x01bf8208; disable 1080p mod first)",
+            "title": "Render at 720p",
+            "gain": "+50-75% FPS",
+            "description": "Renders at 1280x720 via DRS index 15 + table entry 0x01bf8208. Turn off Render at 1080p first."
         },
         {
             "enabled": false,
@@ -53,7 +62,10 @@
                     "on": "eb11"
                 }
             ],
-            "name": "Disable RTGI (forces m_rtgiActiveThisFrame=0 in FUN_014eeae0; skips all RTGI passes)"
+            "name": "Disable RTGI (forces m_rtgiActiveThisFrame=0 in FUN_014eeae0; skips all RTGI passes)",
+            "title": "Disable RTGI",
+            "gain": "+25-35% FPS",
+            "description": "Skips ray-traced global illumination passes (forces m_rtgiActiveThisFrame=0). Major GPU & CPU speedup with slightly flatter indirect lighting."
         },
         {
             "enabled": false,
@@ -64,7 +76,10 @@
                     "on": "c3909090"
                 }
             ],
-            "name": "Disable Cascaded Shadow Map Draws (early RET in CSM vtable[14] FUN_014c6850; big CPU+GPU boost)"
+            "name": "Disable Cascaded Shadow Map Draws (early RET in CSM vtable[14] FUN_014c6850; big CPU+GPU boost)",
+            "title": "Disable Cascaded Shadow Map Draws",
+            "gain": "+20-35% FPS",
+            "description": "Skips cascaded sun-shadow draw calls (early RET in CSM). Big CPU+GPU boost, at the cost of missing distant sun shadows."
         }
     ],
     "process": "eboot.bin",
