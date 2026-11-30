@@ -1565,7 +1565,9 @@ void WindowContext::CreateVulkan() {
 			device_extensions.push_back(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
 			device_extensions.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);
 		}
-		if (PipelineBinaryCacheEnabled() && HasExtension(available_extensions, VK_KHR_PIPELINE_BINARY_EXTENSION_NAME)) {
+		if (PipelineBinaryCacheEnabled() && HasExtension(available_extensions, VK_KHR_PIPELINE_BINARY_EXTENSION_NAME) &&
+		    HasExtension(available_extensions, VK_KHR_MAINTENANCE_5_EXTENSION_NAME)) {
+			device_extensions.push_back(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
 			device_extensions.push_back(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME);
 		}
 		if (GraphicsPipelineLibraryEnabled() &&
