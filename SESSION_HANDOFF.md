@@ -87,3 +87,26 @@ All three runs: `BINDLESS_HEAP_FAIL = 0`, `STREAMLINE_ERR = 0`, `RESOLVE_HELPER_
    - Pre-allocated 64 KiB VMA buffer pool (`ahead.rs`) to cut per-draw staging/allocation overhead.
    - Async `BindlessTable` / `ImageHeap` sync at submit (`heap_marks.rs`).
 4. **Finish `KytyPS5-upstream` `6c8f648` (`ImageHeap` physical-view slot sharing) & `832d6da` (init order)** when/if `m_image_heap` is enabled in `RenderContext` (currently `m_pipeline_cache(graphics, nullptr)` because Erlou uses `BindlessTable`).
+
+## 6. Session Update (2026-11-30, HEAD `8aea819e`)
+
+### Permanent Fix for "Stuck at Loading Shader Cache" Boot Freeze (`731d4a70` + `8aea819e`)
+- **`731d4a70` (`src/graphics/presentation/videoOut.cpp`)**: Paced pre-game blank splash refreshes (`!has_game_frame`) to 60 Hz and clamped negative `total_wait` debt.
+- **`8aea819e` (`src/loader/runtimeLinker.cpp`, `src/graphics/host_gpu/renderer/renderContext.cpp`)**: Caught live with `cdb.exe` (`~*kn`, `!runaway`, `!vprot`, `dps`) + `vtune.exe`. `AllocateUnresolvedImportThunk()` allocated its 4 KiB page of 34-byte (`0x22`) thunks via `AllocateRuntimeMemory(0, 4096, ExecuteReadWrite)` -> landed at `0x1000000000` (`USER_MIN`), which *Ghost of Yōtei* then overwrote with a 620 MB `MEM_MAPPED` `PAGE_READWRITE` direct-memory mapping (`0x1000000000..0x1026c00000`). Calling PLT stub `0x9017e6e30` (`jmp [0x901e79d38]` -> `0x1000000198`) hit NX/DEP `EXCEPTION_EXECUTE_FAULT`, and `RenderContext::HandleFault()` routed `PageFaultAccess::Execute` into `BufferCache::ReadMemory()` (no-op) and returned `true` -> infinite 242,756 faults/s livelock (`3.64M` faults in 15 s) at `3.69 GiB` WS.
+  - **Fix**: Allocated `g_unresolved_stub_thunk_pages` via host `VirtualAlloc(..., PAGE_EXECUTE_READWRITE)` / `VirtualFree` outside guest space, and returned `false` for `PageFaultAccess::Execute` in `RenderContext::HandleFault()`. Verified **4/4 clean boots** straight past shader cache with `KYTY_DLSS_FG=1` (`2x`) + `1.64 GB` `_PipelineCache\PPSA26344.bin`.
+
+### Verified Fullscreen In-Game Village Baselines (`8aea819e`, `KYTY_DLSS_FG=1`, `2x`, `1080p + Disable RTGI`, `KYTY_TRACE_PERF=0`)
+| Build / Mode | PresentMon CSV (`Hardware: Independent Flip`) | FrameTime avg | p95 / p99 | CPUBusy avg | GPUBusy avg | >100ms | Village HUD (Native / 2x FG) |
+|---|---|---|---|---|---|---|---|
+| **`8aea819e` W64 (`KYTY_WAVE32_COMPUTE=0`)** | `presentmon-fs-base-8aea819-2x-live.csv` (`last_600`) | `28.58 ms` (`35.0 FPS`) | `70.82 / 91.45 ms` | `28.46 ms` | `19.87 ms` | `4` | `42.7 / 85.4 FPS` (`Worst 25.0 ms`) |
+| **`8aea819e` W32 (`KYTY_WAVE32_COMPUTE=1`)** | `presentmon-fs-w32-8aea819-2x-20261130-012251.csv` (`last_339`) | **`13.02 ms` (`76.8 FPS`)** | **`28.93 / 45.00 ms`** | **`12.90 ms`** | **`10.02 ms`** | **`2`** | **`48.8 / 97.6 FPS` (`Worst 22.9 ms`)** |
+
+### Real Village VTune HW Hotspots (`vtune-8aea819-village-hw`, 15 s)
+- Top threads: Guest `Thread_Main` (`12.12 s`), `Thread_GpuExecute` (`11.50 s`, `8.84 s` active + `2.66 s` spin), `Thread_VkRecord` (`10.15 s`).
+- Top active `Thread_GpuExecute` functions: `RenderExecutor::FindBuffers` (`0.594 s`), `RebindBuffers` (`0.540 s`), `CommitBindings` (`0.452 s`), `ReadsUnchangedFast` (`0.393 s`), `AdoptResolvedPrograms` (`0.371 s`), `BufferCache::ObtainBuffer` (`0.272 s`), `vcruntime140` `memcpy/memcmp` (`1.065 s`).
+
+### Additional DO NOT RE-TRY / Lessons Learned
+- **Hybrid P-core/E-core `ResolveHelper`/`ResolveDispatcher` re-pinning (`2947636f`..`ea232bfa`)**: Reverted — regressed 1% lows (`33.4 -> 24.5 FPS` or starvation).
+- **Hot-page `VirtualProtect` skipping (`KytyPS5-GTA@c63adc3`, `ed438776`)**: Reverted — same-binary A/B regressed `-0.6 FPS` (Erlou already batches protections via `UploadBatchScope` + `g_cpu_deferred_regions`).
+- **Pre-allocated 64 KiB VMA pool (`ahead.rs`) & `ImageHeap` (`6c8f648`/`832d6da`)**: Not applicable (`vmaCreateBuffer` is `0.000 s` in village VTune; `m_image_heap` is `nullptr`).
+- **LLVM IR PGO v2 CFG-hash sensitivity (`c323dd48`, reverted)**: Editing control flow directly inside hot functions (`RebindBuffers`, `CommitBindings`, `PrepareBindingsToday`) discarded `2.18B` PGO counts and regressed `CPUBusy` (`31.09 -> 38.40 ms`). Keep hot-path edits in separate helpers or re-collect LLVM IR PGO v2 afterward.
