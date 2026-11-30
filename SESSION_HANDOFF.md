@@ -1,12 +1,12 @@
 ﻿# Session Handoff — `KytyPS5-Erlou` (Ghost of Yōtei `PPSA26344`)
 
 > **Read this file on Turn 1 of every new session** alongside `TOOLS.local.md` and `AGENTS.md`.
-> Last updated: 2026-11-30 (code HEAD `0aea0e5e` on `main`).
+> Last updated: 2026-11-30 (code HEAD `01902cf7` on `main`).
 
 ## 1. Current HEAD, Environment & Build Recipe
 
 - **Repo & Branch**: `E:\Emulator\KytyPS5-Erlou` (`Erlou93/KytyPS5-Erlou`), branch `main`
-- **Code HEAD**: `0aea0e5e` (*`5e5aaf6f` Wave32 compute default-on on Wave32 GPUs + `0aea0e5e` PGO-safe `PlanStageEntry`/`PlanBufferFind` helper, built with `yotei-erlou-v2.profdata`*)
+- **Code HEAD**: `01902cf7` (*`5e5aaf6f` Wave32 default-on + `0aea0e5e` `PlanStageEntry` helper + `01902cf7` `ApplyNullFormattedShare` lock-skip, built with `yotei-erlou-v2.profdata`*)
 - **Deployed Executable**: `E:\Emulator\KytyPS5-Erlou\_Build\windows\install\kyty_emulator.exe`
 - **Target Game**: *Ghost of Yōtei* (`PPSA26344`, `v02.002.000`, `C:/Ghost of Yotei/PPSA26344-app/eboot.bin`)
 - **Host Hardware**: NVIDIA GeForce RTX 5070 (12 GB) + Intel Core Ultra 7 270K Plus (24 logical CPUs) on Windows 11
@@ -117,3 +117,6 @@ All three runs: `BINDLESS_HEAP_FAIL = 0`, `STREAMLINE_ERR = 0`, `RESOLVE_HELPER_
 - **`0aea0e5e` (`src/graphics/host_gpu/renderer/cache/bufferCache.cpp`)**: PGO-safe `O(1)` fast-path + ascending-resource early-out in `PlanStageEntry` and zero-division cursor wrap in `PlanBufferFind` (zero PGO warnings, neutral within camera-pan variance, `>100 ms` hitches `2 -> 1`).
 - **Reverted — `25c56435` + `yotei-erlou-v3.profdata`**: Lazy `null_share_kinds` + inline `FastBytesEqual`/`512`-slot `t_fv_cache` discarded `2.58B` counts against `yotei-erlou-v2.profdata`. Re-collecting `yotei-erlou-v3.profdata` from a short run produced only `68.7B` total counts (vs `124.7B` in `yotei-erlou-v2.profdata`, skewed toward boot/Main Menu) and regressed settled fullscreen village to `45.52 ms` (`22.0 FPS`, `p95 158.23 ms`, `>100 ms = 88`). Reverted to `0aea0e5e` + `yotei-erlou-v2.profdata` and redeployed.
 - **Next-Session PGO-Safe Candidate**: Leaf-only lock-skip inside `ApplyNullFormattedShare` (`ResourceMaterialization.cpp:2845`) without touching `MaterializeResourcesImpl` (preserves 100% of `yotei-erlou-v2.profdata`), or a long (`>60s` pure village gameplay) PGO collection if modifying hot-path CFGs.
+- **`01902cf7` (`src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp`)**: Leaf-only lock-skip in `ApplyNullFormattedShare` (`HasNonZeroKind` + `[[likely]]`) without touching `MaterializeResourcesImpl` (`818M` PGO counts preserved). Live village HUD lifted to **`102.6 FPS`** (`51.3 FPS` native, **`Worst: 21.7 ms`** vs `97.6 FPS` / `Worst 22.9 ms` on `8aea819e` W32), PresentMon v2 pre-screenshot window `ind[140:585]` (`n=445`): `16.00 ms` (`62.5 FPS`, `>100 ms = 1`, `GPUBusy 12.94 ms`).
+- **Reverted — `5bfcabfe` (`BindlessTable::UpdateTableOwners` swap-and-pop)**: Discarded `103.9M` PGO counts on `UpdateTableOwners` with zero HUD gain (`102.3 FPS` / `Worst 21.6 ms`) and higher `p95` (`49.71 ms`, `>100 ms = 3`). Reverted to **`01902cf7`**.
+- **PresentMon + Streamline Rule**: Always slice PresentMon CSVs strictly **before** taking a Desktop Duplication `screenshot` (Desktop Duplication on fullscreen 2x DLSS FG triggers Streamline `Frame rate over 100.00ms` / `FC feedback: 1` pacing drops).
