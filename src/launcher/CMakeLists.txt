@@ -89,6 +89,10 @@ if(APPLE)
 endif()
 
 set_target_properties(launcher PROPERTIES OUTPUT_NAME ${launcher_name})
+if(WIN32)
+	# Place launcher.exe directly next to kyty_emulator.exe and the _SaveData/_PipelineCache/_Patches folders
+	set_target_properties(launcher PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+endif()
 
 if(APPLE)
 	# macOS bundle: KytyPS5.app with launcher as main executable and

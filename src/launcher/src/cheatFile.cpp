@@ -48,8 +48,19 @@ QString PlanPath(const QString& title_id) {
 	if (!IsSupportedTitleId(title_id)) {
 		return {};
 	}
-	return QDir(QCoreApplication::applicationDirPath())
-	    .filePath(QStringLiteral("_Patches/%1.json").arg(title_id.trimmed().toUpper()));
+	QDir base_dir(QCoreApplication::applicationDirPath());
+#if defined(_WIN32)
+	const QString emu_name = QStringLiteral("kyty_emulator.exe");
+#else
+	const QString emu_name = QStringLiteral("kyty_emulator");
+#endif
+	if (!QFileInfo::exists(base_dir.filePath(emu_name))) {
+		QDir parent_dir = base_dir;
+		if (parent_dir.cdUp() && QFileInfo::exists(parent_dir.filePath(emu_name))) {
+			base_dir = parent_dir;
+		}
+	}
+	return base_dir.filePath(QStringLiteral("_Patches/%1.json").arg(title_id.trimmed().toUpper()));
 }
 
 QString ParseDocument(const QByteArray& data, QJsonDocument* document) {
