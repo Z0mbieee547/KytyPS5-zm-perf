@@ -145,9 +145,14 @@ static uint64_t AllocateUnresolvedImportThunk(uint64_t record_id) {
 
 	if (g_unresolved_stub_thunk_pages.empty() ||
 	    g_unresolved_stub_thunk_offset + thunk_size > UNRESOLVED_STUB_PAGE_SIZE) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		auto page = reinterpret_cast<uint64_t>(VirtualAlloc(nullptr, UNRESOLVED_STUB_PAGE_SIZE,
+		                                                    MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+#else
 		auto page = Libs::LibKernel::Memory::AllocateRuntimeMemory(
 		    0, UNRESOLVED_STUB_PAGE_SIZE, Common::VirtualMemory::Mode::ExecuteReadWrite,
 		    "unresolved_import_thunk");
+#endif
 		EXIT_NOT_IMPLEMENTED(page == 0);
 		g_unresolved_stub_thunk_pages.push_back(page);
 		g_unresolved_stub_thunk_offset = 0;
@@ -1376,7 +1381,11 @@ void RuntimeLinker::Clear() {
 	}
 	m_programs.clear();
 	for (const auto page: g_unresolved_stub_thunk_pages) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		EXIT_IF(VirtualFree(reinterpret_cast<LPVOID>(page), 0, MEM_RELEASE) == 0);
+#else
 		EXIT_IF(!Libs::LibKernel::Memory::FreeGuestMemory(page, UNRESOLVED_STUB_PAGE_SIZE));
+#endif
 	}
 	g_unresolved_stub_thunk_pages.clear();
 	g_unresolved_stub_thunk_offset = 0;

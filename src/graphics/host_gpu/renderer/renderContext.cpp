@@ -124,6 +124,11 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 	if (m_page_manager.WatchersAllow(fault_vaddr, is_write)) {
 		return true;
 	}
+	if (access == PageFaultAccess::Execute) {
+		// BufferCache::ReadMemory cannot grant PAGE_EXECUTE on a PAGE_READWRITE page; returning true here
+		// causes an infinite NX/DEP fault livelock if guest code jumps into non-executable memory.
+		return false;
+	}
 	if (access == PageFaultAccess::Write) {
 		KYTY_PROFILER_BLOCK("Fault::Write");
 		if (BufferCache::UploadClobberCheck()) m_buffer_cache.NoteGuestWriteFault(fault_vaddr); // KYTY_D6_C0=2/3
