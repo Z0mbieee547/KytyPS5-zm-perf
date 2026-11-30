@@ -1135,6 +1135,10 @@ void MainDialogPrivate::LoadSettingsPages() {
 	const QSignalBlocker block_overlay(m_ui->display_overlay);
 	const QSignalBlocker block_tessellation(m_ui->graphics_tessellation);
 	const QSignalBlocker block_gpu(m_ui->graphics_gpu);
+	const QSignalBlocker block_dlss_fg(m_ui->graphics_dlss_fg);
+	const QSignalBlocker block_dlss_mult(m_ui->graphics_dlss_mult);
+	const QSignalBlocker block_wave32(m_ui->graphics_wave32);
+	const QSignalBlocker block_gpl(m_ui->graphics_gpl);
 
 	m_ui->display_resolution->clear();
 	for (const auto& resolution: EnumToList<Configuration::Resolution>()) {
@@ -1151,6 +1155,31 @@ void MainDialogPrivate::LoadSettingsPages() {
 	m_ui->display_overlay->setCurrentIndex(info->overlay_enabled ? 1 : 0);
 
 	m_ui->graphics_tessellation->setChecked(info->tessellation_enabled);
+	m_ui->graphics_dlss_fg->setChecked(info->dlss_fg_enabled);
+	m_ui->graphics_dlss_mult->clear();
+	m_ui->graphics_dlss_mult->addItem(tr("2x (RTX 40/50)"), 2);
+	m_ui->graphics_dlss_mult->addItem(tr("3x (RTX 50)"), 3);
+	m_ui->graphics_dlss_mult->addItem(tr("4x (RTX 50)"), 4);
+	m_ui->graphics_dlss_mult->setCurrentIndex(std::clamp(info->dlss_fg_multiplier, 2, 4) - 2);
+	m_ui->graphics_dlss_mult->setEnabled(info->dlss_fg_enabled);
+	m_ui->graphics_wave32->setChecked(info->wave32_compute_enabled);
+	m_ui->graphics_gpl->setChecked(info->gpl_enabled);
+
+	m_ui->graphics_dlss_fg->setToolTip(tr(
+	    "Uses NVIDIA AI to generate extra frames between rendered frames (RTX 40/50 GPUs).\n"
+	    "Performance: Greatly increases smoothness/display FPS (2x-4x) with minimal CPU cost,\n"
+	    "but adds slight input latency and uses extra VRAM. Best when native FPS >= ~35."));
+	m_ui->graphics_dlss_mult->setToolTip(tr(
+	    "How many total frames are shown per rendered game frame.\n"
+	    "2x = 1 AI frame (lowest latency). 3x/4x = 2-3 AI frames (RTX 50 only, smoother on 240Hz+ monitors)."));
+	m_ui->graphics_wave32->setToolTip(tr(
+	    "Runs eligible PS5 Wave64 compute shaders natively in 32-thread waves instead of 2-lane emulation.\n"
+	    "Performance: Can boost GPU & CPU FPS by ~1.5x-2x in heavy scenes on NVIDIA/AMD Wave32 GPUs.\n"
+	    "Default OFF for maximum upstream compatibility."));
+	m_ui->graphics_gpl->setToolTip(tr(
+	    "Splits graphics pipelines into 4 reusable parts so new shader/blend combos link in <0.5 ms.\n"
+	    "Performance: Cuts stutter when entering new areas for the first time,\n"
+	    "but lowers steady-state FPS compared to a warm monolithic cache. Keep OFF if cache is warm."));
 	const auto& gpus = HostInfo::Gpus();
 	m_ui->graphics_gpu->clear();
 	const int automatic = HostInfo::ResolveGpuIndex(-1);
@@ -1191,6 +1220,17 @@ void MainDialogPrivate::ConnectSettingsPages() {
 	connect(m_ui->graphics_gpu, &QComboBox::activated, this, [this, apply](int) {
 		apply([this](Configuration& info) { info.gpu_index = m_ui->graphics_gpu->currentData().toInt(); });
 	});
+	connect(m_ui->graphics_dlss_fg, &QCheckBox::toggled, this, [this, apply](bool checked) {
+		m_ui->graphics_dlss_mult->setEnabled(checked);
+		apply([checked](Configuration& info) { info.dlss_fg_enabled = checked; });
+	});
+	connect(m_ui->graphics_dlss_mult, &QComboBox::activated, this, [this, apply](int) {
+		apply([this](Configuration& info) { info.dlss_fg_multiplier = m_ui->graphics_dlss_mult->currentData().toInt(); });
+	});
+	connect(m_ui->graphics_wave32, &QCheckBox::toggled, this,
+	        [apply](bool checked) { apply([checked](Configuration& info) { info.wave32_compute_enabled = checked; }); });
+	connect(m_ui->graphics_gpl, &QCheckBox::toggled, this,
+	        [apply](bool checked) { apply([checked](Configuration& info) { info.gpl_enabled = checked; }); });
 }
 
 // First start "Choose game folder" and Advanced "Game folder: Change...".
