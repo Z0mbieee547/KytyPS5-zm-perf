@@ -1021,6 +1021,9 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	}
 	LOGF("Vulkan graphics pipeline library (KYTY_GPL=%d): %s\n",
 	     GraphicsPipelineLibraryEnabled() ? 1 : 0, graphics.gpl_enabled ? "enabled" : "disabled");
+	std::fprintf(stderr, "Vulkan graphics pipeline library (KYTY_GPL=%d): %s\n",
+	             GraphicsPipelineLibraryEnabled() ? 1 : 0, graphics.gpl_enabled ? "enabled" : "disabled");
+	std::fflush(stderr);
 	LOGF("Vulkan pipeline binary cache (KYTY_PIPELINE_BINARY_CACHE=%d): %s\n", PipelineBinaryCacheEnabled() ? 1 : 0, graphics.pipeline_binary_enabled ? "enabled" : "disabled");
 	vk::PhysicalDeviceMemoryPriorityFeaturesEXT memory_priority_features {};
 	graphics.memory_priority_ext_enabled = false;
