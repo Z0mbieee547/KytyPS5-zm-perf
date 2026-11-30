@@ -5111,11 +5111,12 @@ void TextureCache::CollectGarbageFixed(uint64_t tick) {
 			GcPass pass;
 			// Keep live camera-pan textures (min_age 60 frames) unless VRAM is genuinely critical (>=105% of target).
 			pass.min_age            = critical ? 16 : over ? 60 : 96;
+			pass.max_frees          = critical ? 256 : over ? 64 : 32;
 			pass.usage              = used;
 			pass.goal               = std::max<uint64_t>((target * 90ull) / 100ull, 1);
 			pass.allow_download     = true;
 			pass.allow_pinned       = over;
-			pass.max_download_bytes = over ? 256 * MiB : 128 * MiB;
+			pass.max_download_bytes = critical ? 256 * MiB : over ? 64 * MiB : 32 * MiB;
 			CollectImages(tick, pass);
 			return;
 		}
@@ -5146,7 +5147,8 @@ void TextureCache::CollectImages(uint64_t tick, GcPass& pass) {
 	uint64_t             download_bytes = 0;
 	size_t               examined       = 0;
 	const auto           enough         = [&] {
-        return pass.goal != 0 ? pass.usage < pass.goal : frees.size() + downloads.size() >= pass.max_frees;
+		if (pass.max_frees != 0 && frees.size() + downloads.size() >= pass.max_frees) return true;
+		return pass.goal != 0 && pass.usage < pass.goal;
 	};
 	// Deleting a depth image deletes its stencil associations: finish the LRU walk first.
 	m_lru_cache.ForEachItemBelow(tick - std::min(pass.min_age, tick), [&](ImageId id) {
