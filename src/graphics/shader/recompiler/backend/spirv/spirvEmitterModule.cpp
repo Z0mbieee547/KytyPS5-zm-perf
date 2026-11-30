@@ -635,12 +635,7 @@ void DefineInputs(EmitterState& state) {
 		if (input.kind == IR::StageInputKind::Layer || input.kind == IR::StageInputKind::SampleId) {
 			state.builder.AddAnnotation(spv::OpDecorate, input.variable_id, spv::DecorationFlat);
 		}
-		// The ObjPrimID write: the fragment primitive index. SPIR-V enables PrimitiveId in a fragment shader through
-		// the Tessellation capability as well as Geometry; the device has tessellationShader, not geometryShader.
-		if (input.kind == IR::StageInputKind::PrimitiveId && state.program.stage == ShaderType::Pixel) {
-			state.builder.AddAnnotation(spv::OpDecorate, input.variable_id, spv::DecorationFlat);
-			state.builder.RequireCapability(spv::CapabilityTessellation);
-		}
+
 		if (input.kind == IR::StageInputKind::Parameter) {
 			const auto flat = PixelParameterIsFlat(state, input.location);
 			if (input.per_vertex) {

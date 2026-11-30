@@ -1436,12 +1436,13 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		if (!warm_hit) {
 			vk::PipelineCreateFlags2CreateInfoKHR flags2 {};
 			vk::ComputePipelineCreateInfo cinfo = info;
-			if (graphics.pipeline_binary_enabled && pb_key_ok) {
+			const bool capture_binary = graphics.pipeline_binary_enabled && pb_key_ok;
+			if (capture_binary) {
 				flags2.flags = static_cast<vk::PipelineCreateFlags2KHR>(static_cast<VkPipelineCreateFlags>(info.flags)) | vk::PipelineCreateFlagBits2KHR::eCaptureDataKHR;
 				flags2.pNext = const_cast<void*>(cinfo.pNext);
 				cinfo.pNext = &flags2;
 			}
-			result = graphics.device.createComputePipelines(driver_cache, 1, &cinfo, nullptr, &pipeline.pipeline);
+			result = graphics.device.createComputePipelines(capture_binary ? vk::PipelineCache {} : driver_cache, 1, &cinfo, nullptr, &pipeline.pipeline);
 			if (graphics.pipeline_binary_enabled && pb_key_ok && result == vk::Result::eSuccess && pipeline.pipeline != nullptr) {
 				const auto save_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - create_begin).count();
 				if (save_ms >= 200.0) {
