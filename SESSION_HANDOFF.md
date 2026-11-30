@@ -1,12 +1,12 @@
 ﻿# Session Handoff — `KytyPS5-Erlou` (Ghost of Yōtei `PPSA26344`)
 
 > **Read this file on Turn 1 of every new session** alongside `TOOLS.local.md` and `AGENTS.md`.
-> Last updated: 2026-11-29 (code HEAD `d2f08455` on `main`).
+> Last updated: 2026-11-30 (code HEAD `0aea0e5e` on `main`).
 
 ## 1. Current HEAD, Environment & Build Recipe
 
 - **Repo & Branch**: `E:\Emulator\KytyPS5-Erlou` (`Erlou93/KytyPS5-Erlou`), branch `main`
-- **Code HEAD**: `d2f08455` (*Pace TextureCache VRAM-budget GC per frame (32/64/256 frees, 32/64/256 MiB downloads) to eliminate >100 ms eviction spikes*)
+- **Code HEAD**: `0aea0e5e` (*`5e5aaf6f` Wave32 compute default-on on Wave32 GPUs + `0aea0e5e` PGO-safe `PlanStageEntry`/`PlanBufferFind` helper, built with `yotei-erlou-v2.profdata`*)
 - **Deployed Executable**: `E:\Emulator\KytyPS5-Erlou\_Build\windows\install\kyty_emulator.exe`
 - **Target Game**: *Ghost of Yōtei* (`PPSA26344`, `v02.002.000`, `C:/Ghost of Yotei/PPSA26344-app/eboot.bin`)
 - **Host Hardware**: NVIDIA GeForce RTX 5070 (12 GB) + Intel Core Ultra 7 270K Plus (24 logical CPUs) on Windows 11
@@ -36,7 +36,7 @@
 
 ### Key Runtime Environment Variables
 - `KYTY_DLSS_FG=1` / `KYTY_DLSS_FG_MULT=2|3|4` / `KYTY_STREAMLINE_DIR=E:\Emulator\KytyPS5-Erlou\_Build\windows\install\streamline\bin\x64` (Streamline v2.14.16 downloaded via `Get-NVIDIA-DLSS.cmd`, never committed).
-- `KYTY_WAVE32_COMPUTE=0` (default) | `1` (opt-in selective 1× Wave32 compute lowering for eligible `<=512`-thread wave64 shaders without ballot/barrier/LDS/permute).
+- `KYTY_WAVE32_COMPUTE=1` (**default on Wave32 GPUs as of `5e5aaf6f`**) | `0` (override to disable selective 1× Wave32 compute lowering).
 - `KYTY_PIPELINE_BINARY_CACHE=1`, `KYTY_SHADER_REVISION` pinned to `"bc38662a0c402095b36dc8ff405e733d15579ae2"`, `KYTY_TRACE_PERF=0` (unset for PresentMon runs).
 - Launch via detached hidden PowerShell calling `_Build\windows\run-presentmon-bench.ps1 -Label '<name>'`, and verify boot with `DCC_GPU_CHECK` in stderr + Computer Use MCP `screenshot(target_app="kyty_emulator.exe")`.
 
@@ -100,6 +100,7 @@ All three runs: `BINDLESS_HEAP_FAIL = 0`, `STREAMLINE_ERR = 0`, `RESOLVE_HELPER_
 |---|---|---|---|---|---|---|---|
 | **`8aea819e` W64 (`KYTY_WAVE32_COMPUTE=0`)** | `presentmon-fs-base-8aea819-2x-live.csv` (`last_600`) | `28.58 ms` (`35.0 FPS`) | `70.82 / 91.45 ms` | `28.46 ms` | `19.87 ms` | `4` | `42.7 / 85.4 FPS` (`Worst 25.0 ms`) |
 | **`8aea819e` W32 (`KYTY_WAVE32_COMPUTE=1`)** | `presentmon-fs-w32-8aea819-2x-20261130-012251.csv` (`last_339`) | **`13.02 ms` (`76.8 FPS`)** | **`28.93 / 45.00 ms`** | **`12.90 ms`** | **`10.02 ms`** | **`2`** | **`48.8 / 97.6 FPS` (`Worst 22.9 ms`)** |
+| **`0aea0e5e` W32-default + `PlanStageEntry` (`v2` PGO, locked)** | `presentmon-fs-w32def-plan-0aea0e5-2x-20261130-013301.csv` (`after_load+10 n=333`) | **`13.55 ms` (`73.8 FPS`)** | **`29.01 / 45.72 ms`** | **`13.44 ms`** | **`10.61 ms`** | **`1`** | Verified clean village visuals, 0 PGO warnings |
 
 ### Real Village VTune HW Hotspots (`vtune-8aea819-village-hw`, 15 s)
 - Top threads: Guest `Thread_Main` (`12.12 s`), `Thread_GpuExecute` (`11.50 s`, `8.84 s` active + `2.66 s` spin), `Thread_VkRecord` (`10.15 s`).
@@ -110,3 +111,9 @@ All three runs: `BINDLESS_HEAP_FAIL = 0`, `STREAMLINE_ERR = 0`, `RESOLVE_HELPER_
 - **Hot-page `VirtualProtect` skipping (`KytyPS5-GTA@c63adc3`, `ed438776`)**: Reverted — same-binary A/B regressed `-0.6 FPS` (Erlou already batches protections via `UploadBatchScope` + `g_cpu_deferred_regions`).
 - **Pre-allocated 64 KiB VMA pool (`ahead.rs`) & `ImageHeap` (`6c8f648`/`832d6da`)**: Not applicable (`vmaCreateBuffer` is `0.000 s` in village VTune; `m_image_heap` is `nullptr`).
 - **LLVM IR PGO v2 CFG-hash sensitivity (`c323dd48`, reverted)**: Editing control flow directly inside hot functions (`RebindBuffers`, `CommitBindings`, `PrepareBindingsToday`) discarded `2.18B` PGO counts and regressed `CPUBusy` (`31.09 -> 38.40 ms`). Keep hot-path edits in separate helpers or re-collect LLVM IR PGO v2 afterward.
+
+### Locked-In Commits (`5e5aaf6f` + `0aea0e5e`) & Reverted PGO v3 Experiment
+- **`5e5aaf6f` (`src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.cpp`)**: Enabled `KYTY_WAVE32_COMPUTE` by default on Wave32 GPUs (`host_subgroup_size == 32u`; `KYTY_WAVE32_COMPUTE=0` overrides). Delivers **~2.1×** fullscreen village performance (`28.58 ms` -> `13.02-13.55 ms` avg, `p95` `70.82` -> `29.01 ms`, `GPUBusy` `19.87` -> `10.02-10.61 ms`).
+- **`0aea0e5e` (`src/graphics/host_gpu/renderer/cache/bufferCache.cpp`)**: PGO-safe `O(1)` fast-path + ascending-resource early-out in `PlanStageEntry` and zero-division cursor wrap in `PlanBufferFind` (zero PGO warnings, neutral within camera-pan variance, `>100 ms` hitches `2 -> 1`).
+- **Reverted — `25c56435` + `yotei-erlou-v3.profdata`**: Lazy `null_share_kinds` + inline `FastBytesEqual`/`512`-slot `t_fv_cache` discarded `2.58B` counts against `yotei-erlou-v2.profdata`. Re-collecting `yotei-erlou-v3.profdata` from a short run produced only `68.7B` total counts (vs `124.7B` in `yotei-erlou-v2.profdata`, skewed toward boot/Main Menu) and regressed settled fullscreen village to `45.52 ms` (`22.0 FPS`, `p95 158.23 ms`, `>100 ms = 88`). Reverted to `0aea0e5e` + `yotei-erlou-v2.profdata` and redeployed.
+- **Next-Session PGO-Safe Candidate**: Leaf-only lock-skip inside `ApplyNullFormattedShare` (`ResourceMaterialization.cpp:2845`) without touching `MaterializeResourcesImpl` (preserves 100% of `yotei-erlou-v2.profdata`), or a long (`>60s` pure village gameplay) PGO collection if modifying hot-path CFGs.
