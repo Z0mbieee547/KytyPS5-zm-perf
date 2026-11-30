@@ -1052,7 +1052,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	}
 	const auto create_begin = std::chrono::steady_clock::now();
 	bool       gpl_linked   = false;
-	if (graphics.gpl_enabled && !rect_list && !want_stats) {
+	if (graphics.gpl_enabled && ps_active && !rect_list && !want_stats) {
 		static const bool gpl_lto = [] {
 			const char* v = std::getenv("KYTY_GPL_LTO");
 			return v != nullptr && v[0] != '\0' && v[0] != '0';
