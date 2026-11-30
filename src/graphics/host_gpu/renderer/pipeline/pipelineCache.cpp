@@ -1971,6 +1971,7 @@ PipelineCache::~PipelineCache() {
 	}
 	destroy(m_graphics_pipelines);
 	destroy(m_compute_pipelines);
+	DestroyGraphicsPipelineLibraryCache(m_graphics);
 	if (m_driver_cache != nullptr) {
 		m_graphics.device.destroyPipelineCache(m_driver_cache, nullptr);
 	}

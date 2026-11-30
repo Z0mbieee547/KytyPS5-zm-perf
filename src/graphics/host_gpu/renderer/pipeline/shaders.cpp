@@ -38,6 +38,7 @@
 #include <mutex>
 #include <span>
 #include <vector>
+#include <tracy_robin_hood.h>
 
 namespace Libs::Graphics {
 
@@ -589,6 +590,81 @@ const char* GraphicsPipelineUnsupported(const GraphicContext& graphics, const Pi
 	return nullptr;
 }
 
+struct GplKey {
+	uint64_t h1 = 0;
+	uint64_t h2 = 0;
+	bool operator==(const GplKey&) const noexcept = default;
+};
+
+struct GplKeyHash {
+	size_t operator()(const GplKey& k) const noexcept { return static_cast<size_t>(k.h1 ^ (k.h2 * 0x9e3779b97f4a7c15ull)); }
+};
+
+struct GplHasher {
+	uint64_t h1 = 14695981039346656037ull;
+	uint64_t h2 = 0x9e3779b97f4a7c15ull;
+
+	void MixBytes(const void* data, size_t size) noexcept {
+		const auto* bytes = static_cast<const uint8_t*>(data);
+		for (size_t i = 0; i < size; ++i) {
+			h1 = (h1 ^ bytes[i]) * 1099511628211ull;
+			h2 = (h2 ^ (static_cast<uint64_t>(bytes[i]) + 0x517cc1b727220a95ull)) * 0xbf58476d1ce4e5b9ull;
+			h2 ^= h2 >> 31u;
+		}
+	}
+
+	template <typename T>
+	void Mix(const T& value) noexcept {
+		static_assert(std::is_trivially_copyable_v<T>);
+		MixBytes(&value, sizeof(T));
+	}
+
+	[[nodiscard]] GplKey Finish() const noexcept { return {h1, h2}; }
+};
+
+struct GplCache {
+	std::mutex                                                 mutex;
+	tracy::unordered_flat_map<GplKey, vk::Pipeline, GplKeyHash> vi_cache;
+	tracy::unordered_flat_map<GplKey, vk::Pipeline, GplKeyHash> pr_cache;
+	tracy::unordered_flat_map<GplKey, vk::Pipeline, GplKeyHash> fs_cache;
+	tracy::unordered_flat_map<GplKey, vk::Pipeline, GplKeyHash> fo_cache;
+
+	std::atomic<uint64_t> links {0}, fallbacks {0};
+	std::atomic<uint64_t> vi_hits {0}, vi_misses {0};
+	std::atomic<uint64_t> pr_hits {0}, pr_misses {0};
+	std::atomic<uint64_t> fs_hits {0}, fs_misses {0};
+	std::atomic<uint64_t> fo_hits {0}, fo_misses {0};
+	std::atomic<uint64_t> link_us_total {0}, link_us_max {0};
+
+	template <typename CreateFn>
+	vk::Pipeline GetOrCreate(tracy::unordered_flat_map<GplKey, vk::Pipeline, GplKeyHash>& map,
+	                         std::atomic<uint64_t>& hits, std::atomic<uint64_t>& misses,
+	                         vk::Device device, const GplKey& key, CreateFn&& create_fn) {
+		{
+			std::lock_guard lock(mutex);
+			if (const auto it = map.find(key); it != map.end()) {
+				hits.fetch_add(1, std::memory_order_relaxed);
+				return it->second;
+			}
+		}
+		vk::Pipeline created = create_fn();
+		if (created == nullptr) return nullptr;
+		misses.fetch_add(1, std::memory_order_relaxed);
+		std::lock_guard lock(mutex);
+		auto [it, inserted] = map.try_emplace(key, created);
+		if (!inserted) {
+			device.destroyPipeline(created, nullptr);
+			return it->second;
+		}
+		return created;
+	}
+};
+
+GplCache& GetGplCache() {
+	static GplCache cache;
+	return cache;
+}
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const PipelineRenderingState&          rendering,
@@ -871,6 +947,9 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	uint32_t                               set_layout_count = 0;
 	FillSetLayouts(graphics, pipeline, set_layouts, set_layout_count);
 	vk::PipelineLayoutCreateInfo pipeline_layout_info {};
+	if (graphics.gpl_enabled) {
+		pipeline_layout_info.flags |= vk::PipelineLayoutCreateFlagBits::eIndependentSetsEXT;
+	}
 	pipeline_layout_info.setLayoutCount         = set_layout_count;
 	pipeline_layout_info.pSetLayouts            = set_layouts.data();
 	pipeline_layout_info.pushConstantRangeCount = 1;
@@ -973,8 +1052,190 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		pipeline_info.flags |= vk::PipelineCreateFlagBits::eCaptureStatisticsKHR;
 	}
 	const auto create_begin = std::chrono::steady_clock::now();
-	result = graphics.device.createGraphicsPipelines(driver_cache, 1, &pipeline_info, nullptr,
-	                                                 &pipeline.pipeline);
+	bool       gpl_linked   = false;
+	if (graphics.gpl_enabled && !rect_list && !want_stats) {
+		auto& gpl = GetGplCache();
+		auto create_part = [&](vk::GraphicsPipelineCreateInfo& info) -> vk::Pipeline {
+			vk::Pipeline out = nullptr;
+			return graphics.device.createGraphicsPipelines(driver_cache, 1, &info, nullptr, &out) == vk::Result::eSuccess
+			           ? out
+			           : vk::Pipeline {};
+		};
+		GplHasher layout_h;
+		layout_h.Mix(set_layout_count);
+		layout_h.Mix(pipeline.uses_bindless);
+		layout_h.Mix(pipeline.uses_image_heap);
+		layout_h.Mix(static_cast<uint32_t>(graphics_stages));
+		for (const auto& b: descriptor_bindings) {
+			layout_h.Mix(b.binding);
+			layout_h.Mix(static_cast<uint32_t>(b.descriptorType));
+			layout_h.Mix(b.descriptorCount);
+			layout_h.Mix(static_cast<uint32_t>(b.stageFlags));
+		}
+		const GplKey layout_key = layout_h.Finish();
+
+		// 1. Vertex Input Library (omitted for mesh shaders)
+		vk::Pipeline vi_pipe = nullptr;
+		bool         vi_ok   = true;
+		if (!mesh) {
+			GplHasher vi_h;
+			vi_h.Mix(vertex_input.binding_count);
+			for (uint32_t i = 0; i < vertex_input.binding_count; ++i) {
+				vi_h.Mix(input_desc[i].binding);
+				vi_h.Mix(input_desc[i].stride);
+				vi_h.Mix(static_cast<uint32_t>(input_desc[i].inputRate));
+			}
+			vi_h.Mix(vertex_input.attribute_count);
+			for (uint32_t i = 0; i < vertex_input.attribute_count; ++i) {
+				vi_h.Mix(input_attr[i].location);
+				vi_h.Mix(input_attr[i].binding);
+				vi_h.Mix(static_cast<uint32_t>(input_attr[i].format));
+				vi_h.Mix(input_attr[i].offset);
+			}
+			vi_h.Mix(static_cast<uint32_t>(input_assembly.topology));
+			vi_h.Mix(input_assembly.primitiveRestartEnable);
+			vi_pipe = gpl.GetOrCreate(gpl.vi_cache, gpl.vi_hits, gpl.vi_misses, graphics.device, vi_h.Finish(), [&] {
+				vk::GraphicsPipelineLibraryCreateInfoEXT lib_info {}; lib_info.flags = vk::GraphicsPipelineLibraryFlagBitsEXT::eVertexInputInterface;
+				vk::GraphicsPipelineCreateInfo info {};
+				info.pNext = &lib_info; info.flags = vk::PipelineCreateFlagBits::eLibraryKHR;
+				info.pVertexInputState = &vertex_input_info; info.pInputAssemblyState = &input_assembly; info.basePipelineIndex = -1;
+				return create_part(info);
+			});
+			vi_ok = (vi_pipe != nullptr);
+		}
+
+		// 2. Pre-Rasterization Library
+		constexpr std::array<vk::DynamicState, 5> pr_dyn {
+		    vk::DynamicState::eViewportWithCount, vk::DynamicState::eScissorWithCount,
+		    vk::DynamicState::eLineWidth, vk::DynamicState::eDepthBiasEnable, vk::DynamicState::eDepthBias};
+		vk::PipelineDynamicStateCreateInfo pr_dyn_st {}; pr_dyn_st.dynamicStateCount = static_cast<uint32_t>(pr_dyn.size()); pr_dyn_st.pDynamicStates = pr_dyn.data();
+		const uint32_t pr_stages = static_cast<uint32_t>(vertex_info.size());
+		GplHasher pr_h;
+		pr_h.Mix(layout_key); pr_h.Mix(pr_stages);
+		for (uint32_t i = 0; i < pr_stages; ++i) {
+			pr_h.Mix(static_cast<uint32_t>(shader_stages[i].stage));
+			pr_h.Mix(reinterpret_cast<uint64_t>(static_cast<VkShaderModule>(shader_stages[i].module)));
+		}
+		pr_h.Mix(tessellation); pr_h.Mix(tessellation ? tessellation_state.patchControlPoints : 0u);
+		pr_h.Mix(depth_clip_control.negativeOneToOne); pr_h.Mix(clip_ext.depthClipEnable);
+		pr_h.Mix(graphics.provoking_vertex_last_enabled); pr_h.Mix(static_cast<uint32_t>(provoking_vertex.provokingVertexMode));
+		pr_h.Mix(static_cast<uint32_t>(rasterizer.cullMode)); pr_h.Mix(static_cast<uint32_t>(rasterizer.frontFace));
+		pr_h.Mix(static_cast<uint32_t>(rasterizer.polygonMode));
+		vk::Pipeline pr_pipe = vi_ok ? gpl.GetOrCreate(gpl.pr_cache, gpl.pr_hits, gpl.pr_misses, graphics.device, pr_h.Finish(), [&] {
+			vk::GraphicsPipelineLibraryCreateInfoEXT lib_info {}; lib_info.flags = vk::GraphicsPipelineLibraryFlagBitsEXT::ePreRasterizationShaders;
+			vk::GraphicsPipelineCreateInfo info {};
+			info.pNext = &lib_info; info.flags = vk::PipelineCreateFlagBits::eLibraryKHR;
+			info.stageCount = pr_stages; info.pStages = shader_stages;
+			info.pTessellationState = tessellation ? &tessellation_state : nullptr;
+			info.pViewportState = &viewport_state; info.pRasterizationState = &rasterizer;
+			info.pDynamicState = &pr_dyn_st; info.layout = pipeline.pipeline_layout; info.basePipelineIndex = -1;
+			return create_part(info);
+		}) : nullptr;
+		// 3. Fragment Shader Library
+		std::array<vk::DynamicState, 11> fs_dyn {};
+		uint32_t                         fs_dyn_n = 0;
+		fs_dyn[fs_dyn_n++] = vk::DynamicState::eDepthTestEnable;
+		fs_dyn[fs_dyn_n++] = vk::DynamicState::eDepthWriteEnable;
+		fs_dyn[fs_dyn_n++] = vk::DynamicState::eDepthCompareOp;
+		fs_dyn[fs_dyn_n++] = vk::DynamicState::eStencilTestEnable;
+		fs_dyn[fs_dyn_n++] = vk::DynamicState::eStencilOp;
+		fs_dyn[fs_dyn_n++] = vk::DynamicState::eStencilCompareMask;
+		fs_dyn[fs_dyn_n++] = vk::DynamicState::eStencilReference;
+		fs_dyn[fs_dyn_n++] = vk::DynamicState::eStencilWriteMask;
+#if !defined(__APPLE__)
+		fs_dyn[fs_dyn_n++] = vk::DynamicState::eDepthBoundsTestEnable;
+		fs_dyn[fs_dyn_n++] = vk::DynamicState::eDepthBounds;
+#endif
+		if (graphics.attachment_feedback_loop_enabled) fs_dyn[fs_dyn_n++] = vk::DynamicState::eAttachmentFeedbackLoopEnableEXT;
+		vk::PipelineDynamicStateCreateInfo fs_dyn_st {}; fs_dyn_st.dynamicStateCount = fs_dyn_n; fs_dyn_st.pDynamicStates = fs_dyn.data();
+		vk::PipelineShaderStageCreateInfo  ps_stage {};
+		if (ps_active) ps_stage = {.stage = vk::ShaderStageFlagBits::eFragment, .module = pixel_program.module, .pName = "main"};
+		GplHasher fs_h;
+		fs_h.Mix(layout_key); fs_h.Mix(ps_active);
+		fs_h.Mix(ps_active ? reinterpret_cast<uint64_t>(static_cast<VkShaderModule>(pixel_program.module)) : 0ull);
+		fs_h.Mix(with_depth); fs_h.Mix(static_cast<uint32_t>(rendering.depth_format));
+		fs_h.Mix(static_cast<uint32_t>(rendering.stencil_format));
+		fs_h.Mix(multisampling.sampleShadingEnable); fs_h.Mix(static_cast<uint32_t>(multisampling.rasterizationSamples));
+		fs_h.Mix(multisampling.alphaToCoverageEnable); fs_h.Mix(graphics.attachment_feedback_loop_enabled);
+		vk::Pipeline fs_pipe = (pr_pipe != nullptr) ? gpl.GetOrCreate(gpl.fs_cache, gpl.fs_hits, gpl.fs_misses, graphics.device, fs_h.Finish(), [&] {
+			vk::PipelineRenderingCreateInfo fs_ren {};
+			fs_ren.depthAttachmentFormat = rendering.depth_format; fs_ren.stencilAttachmentFormat = rendering.stencil_format;
+			vk::GraphicsPipelineLibraryCreateInfoEXT lib_info {}; lib_info.pNext = &fs_ren; lib_info.flags = vk::GraphicsPipelineLibraryFlagBitsEXT::eFragmentShader;
+			vk::GraphicsPipelineCreateInfo info {};
+			info.pNext = &lib_info; info.flags = vk::PipelineCreateFlagBits::eLibraryKHR;
+			info.stageCount = ps_active ? 1u : 0u; info.pStages = ps_active ? &ps_stage : nullptr;
+			info.pMultisampleState = &multisampling; info.pDepthStencilState = with_depth ? &depth_stencil_info : nullptr;
+			info.pDynamicState = &fs_dyn_st; info.layout = pipeline.pipeline_layout; info.basePipelineIndex = -1;
+			return create_part(info);
+		}) : nullptr;
+
+		// 4. Fragment Output Library
+		std::array<vk::DynamicState, 3> fo_dyn {};
+		uint32_t                        fo_dyn_n = 0;
+		fo_dyn[fo_dyn_n++] = vk::DynamicState::eBlendConstants;
+#if !defined(__APPLE__)
+		if (rendering.color_count != 0) fo_dyn[fo_dyn_n++] = vk::DynamicState::eColorWriteEnableEXT;
+#endif
+		if (graphics.attachment_feedback_loop_enabled) fo_dyn[fo_dyn_n++] = vk::DynamicState::eAttachmentFeedbackLoopEnableEXT;
+		vk::PipelineDynamicStateCreateInfo fo_dyn_st {}; fo_dyn_st.dynamicStateCount = fo_dyn_n; fo_dyn_st.pDynamicStates = fo_dyn.data();
+		GplHasher fo_h;
+		fo_h.Mix(rendering.color_count);
+		for (uint32_t i = 0; i < rendering.color_count; ++i) {
+			fo_h.Mix(static_cast<uint32_t>(rendering.color_formats[i]));
+			fo_h.Mix(color_blend_attachment[i].blendEnable);
+			fo_h.Mix(static_cast<uint32_t>(color_blend_attachment[i].srcColorBlendFactor));
+			fo_h.Mix(static_cast<uint32_t>(color_blend_attachment[i].dstColorBlendFactor));
+			fo_h.Mix(static_cast<uint32_t>(color_blend_attachment[i].colorBlendOp));
+			fo_h.Mix(static_cast<uint32_t>(color_blend_attachment[i].srcAlphaBlendFactor));
+			fo_h.Mix(static_cast<uint32_t>(color_blend_attachment[i].dstAlphaBlendFactor));
+			fo_h.Mix(static_cast<uint32_t>(color_blend_attachment[i].alphaBlendOp));
+			fo_h.Mix(static_cast<uint32_t>(color_blend_attachment[i].colorWriteMask));
+		}
+		fo_h.Mix(static_cast<uint32_t>(rendering.depth_format)); fo_h.Mix(static_cast<uint32_t>(rendering.stencil_format));
+		fo_h.Mix(multisampling.sampleShadingEnable); fo_h.Mix(static_cast<uint32_t>(multisampling.rasterizationSamples));
+		fo_h.Mix(multisampling.alphaToCoverageEnable); fo_h.Mix(graphics.attachment_feedback_loop_enabled);
+		vk::Pipeline fo_pipe = (fs_pipe != nullptr) ? gpl.GetOrCreate(gpl.fo_cache, gpl.fo_hits, gpl.fo_misses, graphics.device, fo_h.Finish(), [&] {
+			vk::GraphicsPipelineLibraryCreateInfoEXT lib_info {}; lib_info.pNext = &rendering_info; lib_info.flags = vk::GraphicsPipelineLibraryFlagBitsEXT::eFragmentOutputInterface;
+			vk::GraphicsPipelineCreateInfo info {};
+			info.pNext = &lib_info; info.flags = vk::PipelineCreateFlagBits::eLibraryKHR;
+			info.pMultisampleState = &multisampling; info.pColorBlendState = &color_blending;
+			info.pDynamicState = &fo_dyn_st; info.basePipelineIndex = -1;
+			return create_part(info);
+		}) : nullptr;
+
+		// Fast-link the 4 cached library handles (LTO disabled on NVIDIA: fast-linked GPL runs at full speed)
+		if (fo_pipe != nullptr) {
+			std::array<vk::Pipeline, 4> libs {};
+			uint32_t                    lib_count = 0;
+			if (!mesh) libs[lib_count++] = vi_pipe;
+			libs[lib_count++] = pr_pipe;
+			libs[lib_count++] = fs_pipe;
+			libs[lib_count++] = fo_pipe;
+			vk::PipelineLibraryCreateInfoKHR link_libs {}; link_libs.libraryCount = lib_count; link_libs.pLibraries = libs.data();
+			vk::GraphicsPipelineCreateInfo   link_info {};
+			link_info.pNext = &link_libs; link_info.layout = pipeline.pipeline_layout; link_info.basePipelineIndex = -1;
+			const auto link_t0 = std::chrono::steady_clock::now();
+			result = graphics.device.createGraphicsPipelines(driver_cache, 1, &link_info, nullptr, &pipeline.pipeline);
+			const auto link_us = static_cast<uint64_t>(
+			    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - link_t0).count());
+			if (result == vk::Result::eSuccess && pipeline.pipeline != nullptr) {
+				gpl_linked = true;
+				gpl.links.fetch_add(1, std::memory_order_relaxed);
+				gpl.link_us_total.fetch_add(link_us, std::memory_order_relaxed);
+				auto cur_max = gpl.link_us_max.load(std::memory_order_relaxed);
+				while (link_us > cur_max && !gpl.link_us_max.compare_exchange_weak(cur_max, link_us, std::memory_order_relaxed)) {}
+			} else {
+				pipeline.pipeline = nullptr;
+				gpl.fallbacks.fetch_add(1, std::memory_order_relaxed);
+			}
+		} else {
+			gpl.fallbacks.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+	if (!gpl_linked) {
+		result = graphics.device.createGraphicsPipelines(driver_cache, 1, &pipeline_info, nullptr,
+		                                                 &pipeline.pipeline);
+	}
 	// KYTY_TRACE_STARTUP: every graphics pipeline creation (GPU thread or background), 50 ms+ ones also as slow.
 	if (Common::StartupTrace::Enabled()) {
 		const auto ms =
@@ -1202,6 +1463,42 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 
 	EXIT_NOT_IMPLEMENTED(pipeline.pipeline == nullptr);
+}
+
+
+void DestroyGraphicsPipelineLibraryCache(GraphicContext& graphics) {
+	auto&           gpl = GetGplCache();
+	std::lock_guard lock(gpl.mutex);
+	const uint64_t  links = gpl.links.load(std::memory_order_relaxed);
+	if (links > 0 || gpl.fallbacks.load(std::memory_order_relaxed) > 0) {
+		const double avg_ms = links > 0 ? (static_cast<double>(gpl.link_us_total.load(std::memory_order_relaxed)) / (1000.0 * static_cast<double>(links))) : 0.0;
+		const double max_ms = static_cast<double>(gpl.link_us_max.load(std::memory_order_relaxed)) / 1000.0;
+		std::fprintf(stderr,
+		             "GPL_STATS links=%llu fallbacks=%llu avg_link=%.3fms max_link=%.3fms "
+		             "VI=%llu/%llu PR=%llu/%llu FS=%llu/%llu FO=%llu/%llu\n",
+		             static_cast<unsigned long long>(links),
+		             static_cast<unsigned long long>(gpl.fallbacks.load(std::memory_order_relaxed)),
+		             avg_ms, max_ms,
+		             static_cast<unsigned long long>(gpl.vi_hits.load(std::memory_order_relaxed)),
+		             static_cast<unsigned long long>(gpl.vi_misses.load(std::memory_order_relaxed)),
+		             static_cast<unsigned long long>(gpl.pr_hits.load(std::memory_order_relaxed)),
+		             static_cast<unsigned long long>(gpl.pr_misses.load(std::memory_order_relaxed)),
+		             static_cast<unsigned long long>(gpl.fs_hits.load(std::memory_order_relaxed)),
+		             static_cast<unsigned long long>(gpl.fs_misses.load(std::memory_order_relaxed)),
+		             static_cast<unsigned long long>(gpl.fo_hits.load(std::memory_order_relaxed)),
+		             static_cast<unsigned long long>(gpl.fo_misses.load(std::memory_order_relaxed)));
+		std::fflush(stderr);
+	}
+	if (graphics.device != nullptr) {
+		for (const auto& [k, pipe]: gpl.vi_cache) graphics.device.destroyPipeline(pipe, nullptr);
+		for (const auto& [k, pipe]: gpl.pr_cache) graphics.device.destroyPipeline(pipe, nullptr);
+		for (const auto& [k, pipe]: gpl.fs_cache) graphics.device.destroyPipeline(pipe, nullptr);
+		for (const auto& [k, pipe]: gpl.fo_cache) graphics.device.destroyPipeline(pipe, nullptr);
+	}
+	gpl.vi_cache.clear();
+	gpl.pr_cache.clear();
+	gpl.fs_cache.clear();
+	gpl.fo_cache.clear();
 }
 
 } // namespace Libs::Graphics
