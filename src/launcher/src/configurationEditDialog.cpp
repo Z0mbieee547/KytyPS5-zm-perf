@@ -320,6 +320,12 @@ void ConfigurationEditDialog::Init(const Configuration& info) {
 		m_dlss_dir_edit->setText(info.streamline_dir);
 		UpdateDlssStatus();
 	}
+	if (m_wave32_compute_check != nullptr) {
+		m_wave32_compute_check->setChecked(info.wave32_compute_enabled);
+	}
+	if (m_gpl_check != nullptr) {
+		m_gpl_check->setChecked(info.gpl_enabled);
+	}
 }
 
 void ConfigurationEditDialog::InitGameDirectories() {
@@ -394,6 +400,31 @@ void ConfigurationEditDialog::InitDlssGroup() {
 
 	m_dlss_status_label = new QLabel(m_dlss_group);
 	vbox->addWidget(m_dlss_status_label);
+
+	// Hover tooltips for DLSS Frame Generation controls
+	m_dlss_fg_check->setToolTip(tr(
+	    "Uses NVIDIA AI to generate extra frames between rendered frames (RTX 40/50 GPUs).\n"
+	    "Performance impact: Greatly increases smoothness/display FPS (2x-4x) with minimal CPU cost,\n"
+	    "but adds slight input latency and uses extra VRAM. Requires native FPS >= ~35 for best pacing."));
+	m_dlss_mult_combo->setToolTip(tr(
+	    "How many total frames are shown per rendered game frame.\n"
+	    "2x = 1 AI frame (RTX 40/50, lowest latency). 3x/4x = 2-3 AI frames (RTX 50 only, smoother on 240Hz+ monitors)."));
+
+	auto* perf_row        = new QHBoxLayout;
+	m_wave32_compute_check = new QCheckBox(tr("Wave32 Compute Shaders (RTX / RDNA)"), m_dlss_group);
+	m_gpl_check            = new QCheckBox(tr("Fast Graphics Pipeline Linking (VK_EXT_graphics_pipeline_library)"), m_dlss_group);
+	m_wave32_compute_check->setToolTip(tr(
+	    "Runs eligible PS5 Wave64 compute shaders natively in 32-thread waves instead of 2-lane emulation.\n"
+	    "Performance impact: Can boost GPU & CPU frame rate by ~1.5x-2x in heavy scenes on NVIDIA/AMD Wave32 GPUs.\n"
+	    "Default OFF for maximum upstream compatibility; turn ON for higher FPS if your game renders cleanly."));
+	m_gpl_check->setToolTip(tr(
+	    "Splits graphics pipelines into 4 reusable parts so new shader/blend combos link in <0.5 ms.\n"
+	    "Performance impact: Reduces stutter when entering new areas for the first time,\n"
+	    "but can lower steady-state FPS compared to a fully warmed monolithic pipeline cache. Keep OFF if cache is warm."));
+	perf_row->addWidget(m_wave32_compute_check);
+	perf_row->addWidget(m_gpl_check);
+	perf_row->addStretch(1);
+	vbox->addLayout(perf_row);
 
 	m_ui->gridLayout->addWidget(m_dlss_group, 2, 0, 1, 2);
 
@@ -577,6 +608,12 @@ void ConfigurationEditDialog::save() {
 		m_info.dlss_fg_enabled    = m_dlss_fg_check->isChecked();
 		m_info.dlss_fg_multiplier = m_dlss_mult_combo->currentIndex() + 2;
 		m_info.streamline_dir     = m_dlss_dir_edit->text().trimmed();
+	}
+	if (m_wave32_compute_check != nullptr) {
+		m_info.wave32_compute_enabled = m_wave32_compute_check->isChecked();
+	}
+	if (m_gpl_check != nullptr) {
+		m_info.gpl_enabled = m_gpl_check->isChecked();
 	}
 
 	emit accept();

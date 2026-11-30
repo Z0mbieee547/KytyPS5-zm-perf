@@ -49,6 +49,8 @@ private:
 	QComboBox*                   m_dlss_mult_combo        = nullptr;
 	QLineEdit*                   m_dlss_dir_edit          = nullptr;
 	QLabel*                      m_dlss_status_label      = nullptr;
+	QCheckBox*                   m_wave32_compute_check   = nullptr;
+	QCheckBox*                   m_gpl_check              = nullptr;
 	bool                         m_global_settings        = false;
 
 protected:
