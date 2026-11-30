@@ -947,9 +947,8 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	uint32_t                               set_layout_count = 0;
 	FillSetLayouts(graphics, pipeline, set_layouts, set_layout_count);
 	vk::PipelineLayoutCreateInfo pipeline_layout_info {};
-	if (graphics.gpl_enabled) {
-		pipeline_layout_info.flags |= vk::PipelineLayoutCreateFlagBits::eIndependentSetsEXT;
-	}
+	// All GPL parts (PR, FS, link) share the full pipeline_layout (no null descriptor sets), so
+	// eIndependentSetsEXT is unnecessary and avoids NVIDIA push-descriptor + bindless layout issues.
 	pipeline_layout_info.setLayoutCount         = set_layout_count;
 	pipeline_layout_info.pSetLayouts            = set_layouts.data();
 	pipeline_layout_info.pushConstantRangeCount = 1;
