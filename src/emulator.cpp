@@ -226,7 +226,17 @@ static void Execute(const std::filesystem::path& game_patch) {
 #if defined(KYTY_PGO_GEN)
 	__llvm_profile_write_file();
 #endif
+#if defined(_WIN32)
+	// On Windows, std::quick_exit(0) calls ExitProcess() -> LdrShutdownProcess() -> DllMain(DLL_PROCESS_DETACH)
+	// while guest threads and Streamline/Vulkan hooks are still active, causing NULL+0x68/0x18 crashes inside
+	// Streamline/NVIDIA DLL teardown. Flush emergency state (pipeline cache, logs) and terminate cleanly like _Exit().
+	Common::Subsystems::EmergencyShutdownActive();
+	std::fflush(stdout);
+	std::fflush(stderr);
+	::TerminateProcess(::GetCurrentProcess(), 0);
+#else
 	std::quick_exit(0);
+#endif
 }
 
 void Run(const RunOptions& options) {
