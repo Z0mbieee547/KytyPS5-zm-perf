@@ -1744,6 +1744,12 @@ QProcessEnvironment MainDialogPrivate::GameEnvironment(const Configuration& info
 			env.insert(QStringLiteral("KYTY_STREAMLINE_DIR"), info.streamline_dir.trimmed());
 		}
 	}
+	if (info.wave32_compute_enabled) {
+		env.insert(QStringLiteral("KYTY_WAVE32_COMPUTE"), QStringLiteral("1"));
+	}
+	if (info.gpl_enabled) {
+		env.insert(QStringLiteral("KYTY_GPL"), QStringLiteral("1"));
+	}
 	// The Mods page's emulator-setting mods: an enabled plan entry with an "env" object (no memory writes).
 	if (QFile plan(Cheats::PlanPath(info.title_id)); plan.open(QIODevice::ReadOnly)) {
 		for (const auto& value: QJsonDocument::fromJson(plan.readAll()).object().value(QStringLiteral("mods")).toArray()) {
