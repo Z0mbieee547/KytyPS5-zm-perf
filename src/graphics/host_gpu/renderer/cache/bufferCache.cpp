@@ -3683,13 +3683,15 @@ PlanBuffer* PlanBufferFind(uint64_t vaddr, uint64_t size, bool texel, bool bda) 
 	if (g_plan_buffers == nullptr) return nullptr;
 	auto&        entries = *g_plan_buffers;
 	const size_t n       = entries.size();
+	if (n == 0u) return nullptr;
+	size_t i = g_plan_cursor < n ? g_plan_cursor : 0u;
 	for (size_t k = 0; k < n; k++) {
-		const size_t i     = (g_plan_cursor + k) % n;
-		auto&        entry = entries[i];
+		auto& entry = entries[i];
 		if (!entry.used && entry.vaddr == vaddr && entry.size == size && entry.texel == texel && entry.bda == bda) {
-			g_plan_cursor = i + 1;
+			g_plan_cursor = i + 1u;
 			return &entry;
 		}
+		if (++i == n) i = 0u;
 	}
 	return nullptr;
 }
@@ -3720,13 +3722,22 @@ PlanBuffer* BufferCache::PlanStageEntry(const void* program, uint32_t resource) 
 	if (g_plan_buffers == nullptr) return nullptr;
 	auto&        entries = *g_plan_buffers;
 	const size_t n       = entries.size();
+	if (n == 0u) return nullptr;
+	size_t i = g_plan_cursor < n ? g_plan_cursor : 0u;
+	if (auto& cur = entries[i]; !cur.used && cur.kind == 0 && cur.program == program) {
+		if (cur.resource == resource) {
+			g_plan_cursor = i + 1u;
+			return &cur;
+		}
+		if (cur.resource > resource) return nullptr;
+	}
 	for (size_t k = 0; k < n; k++) {
-		const size_t i     = (g_plan_cursor + k) % n;
-		auto&        entry = entries[i];
+		auto& entry = entries[i];
 		if (!entry.used && entry.kind == 0 && entry.program == program && entry.resource == resource) {
-			g_plan_cursor = i + 1;
+			g_plan_cursor = i + 1u;
 			return &entry;
 		}
+		if (++i == n) i = 0u;
 	}
 	return nullptr;
 }
