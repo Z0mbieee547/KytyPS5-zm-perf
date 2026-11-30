@@ -1158,9 +1158,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		fs_h.Mix(multisampling.sampleShadingEnable); fs_h.Mix(static_cast<uint32_t>(multisampling.rasterizationSamples));
 		fs_h.Mix(multisampling.alphaToCoverageEnable); fs_h.Mix(graphics.attachment_feedback_loop_enabled);
 		vk::Pipeline fs_pipe = (pr_pipe != nullptr) ? gpl.GetOrCreate(gpl.fs_cache, gpl.fs_hits, gpl.fs_misses, graphics.device, fs_h.Finish(), [&] {
-			vk::PipelineRenderingCreateInfo fs_ren {};
-			fs_ren.depthAttachmentFormat = rendering.depth_format; fs_ren.stencilAttachmentFormat = rendering.stencil_format;
-			vk::GraphicsPipelineLibraryCreateInfoEXT lib_info {}; lib_info.pNext = &fs_ren; lib_info.flags = vk::GraphicsPipelineLibraryFlagBitsEXT::eFragmentShader;
+			vk::GraphicsPipelineLibraryCreateInfoEXT lib_info {}; lib_info.flags = vk::GraphicsPipelineLibraryFlagBitsEXT::eFragmentShader;
 			vk::GraphicsPipelineCreateInfo info {};
 			info.pNext = &lib_info; info.flags = vk::PipelineCreateFlagBits::eLibraryKHR;
 			info.stageCount = ps_active ? 1u : 0u; info.pStages = ps_active ? &ps_stage : nullptr;
@@ -1220,10 +1218,26 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 			    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - link_t0).count());
 			if (result == vk::Result::eSuccess && pipeline.pipeline != nullptr) {
 				gpl_linked = true;
-				gpl.links.fetch_add(1, std::memory_order_relaxed);
-				gpl.link_us_total.fetch_add(link_us, std::memory_order_relaxed);
+				const uint64_t n = gpl.links.fetch_add(1, std::memory_order_relaxed) + 1;
+				const uint64_t tot = gpl.link_us_total.fetch_add(link_us, std::memory_order_relaxed) + link_us;
 				auto cur_max = gpl.link_us_max.load(std::memory_order_relaxed);
 				while (link_us > cur_max && !gpl.link_us_max.compare_exchange_weak(cur_max, link_us, std::memory_order_relaxed)) {}
+				if (n == 50 || n == 200 || n == 500 || (n % 1000 == 0)) {
+					std::fprintf(stderr, "GPL_STATS links=%llu fallbacks=%llu avg_link=%.3fms max_link=%.3fms VI=%llu/%llu PR=%llu/%llu FS=%llu/%llu FO=%llu/%llu\n",
+					             static_cast<unsigned long long>(n),
+					             static_cast<unsigned long long>(gpl.fallbacks.load(std::memory_order_relaxed)),
+					             static_cast<double>(tot) / (1000.0 * static_cast<double>(n)),
+					             static_cast<double>(gpl.link_us_max.load(std::memory_order_relaxed)) / 1000.0,
+					             static_cast<unsigned long long>(gpl.vi_hits.load(std::memory_order_relaxed)),
+					             static_cast<unsigned long long>(gpl.vi_misses.load(std::memory_order_relaxed)),
+					             static_cast<unsigned long long>(gpl.pr_hits.load(std::memory_order_relaxed)),
+					             static_cast<unsigned long long>(gpl.pr_misses.load(std::memory_order_relaxed)),
+					             static_cast<unsigned long long>(gpl.fs_hits.load(std::memory_order_relaxed)),
+					             static_cast<unsigned long long>(gpl.fs_misses.load(std::memory_order_relaxed)),
+					             static_cast<unsigned long long>(gpl.fo_hits.load(std::memory_order_relaxed)),
+					             static_cast<unsigned long long>(gpl.fo_misses.load(std::memory_order_relaxed)));
+					std::fflush(stderr);
+				}
 			} else {
 				pipeline.pipeline = nullptr;
 				gpl.fallbacks.fetch_add(1, std::memory_order_relaxed);
