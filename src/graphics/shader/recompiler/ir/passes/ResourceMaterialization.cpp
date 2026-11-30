@@ -2842,9 +2842,16 @@ static void ApplyNullShareTo(const ResourcePlan& program, const std::vector<uint
 	}
 }
 
+static bool HasNonZeroKind(const std::vector<uint8_t>& kinds) noexcept {
+	for (uint8_t k: kinds) {
+		if (k != 0u) return true;
+	}
+	return false;
+}
+
 void ApplyNullFormattedShare(const ResourcePlan& program, const std::vector<uint8_t>& kinds,
                              ResourceSpecialization& specialization) {
-	if (program.null_formatted_live == nullptr || kinds.empty()) return;
+	if (program.null_formatted_live == nullptr || kinds.empty() || !HasNonZeroKind(kinds)) [[likely]] return;
 	auto&            shared = *program.null_formatted_live;
 	std::scoped_lock lock(shared.mutex);
 	ApplyNullShareTo(program, kinds, shared.live, specialization, &shared);
