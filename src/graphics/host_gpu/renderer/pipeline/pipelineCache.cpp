@@ -27,6 +27,7 @@
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/pipeline/blendMapping.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderPrecompile.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineBinaryCache.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/rayTracing.h"
@@ -1954,6 +1955,7 @@ PipelineCache::~PipelineCache() {
 	// Background compiles first: they use the driver cache the save below writes out.
 	m_program_cache->precompiler = nullptr;
 	m_precompiler.reset();
+	PipelineBinaryCache::Flush();
 	Save();
 	auto destroy = [this](const auto& pipelines) {
 		for (const auto& [key, pipeline]: pipelines) {
