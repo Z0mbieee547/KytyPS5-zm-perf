@@ -415,6 +415,7 @@ StreamlineDlss::SceneAttachment MakeSlAtt(RenderContext& ctx, const TextureBindi
 	a.view   = tb.image_view ? tb.image_view : (!img.views.empty() ? img.views.front().view : nullptr);
 	a.format = img.backing.format;
 	a.layout = tb.layout != vk::ImageLayout::eUndefined ? tb.layout : img.backing.state.layout;
+	a.usage  = img.backing.usage;
 	a.width  = img.backing.extent.width;
 	a.height = img.backing.extent.height;
 	return a;
@@ -424,7 +425,7 @@ bool IsMvFmt(vk::Format f) {
 	return f == vk::Format::eR16G16Sfloat || f == vk::Format::eR16G16Snorm || f == vk::Format::eR32G32Sfloat;
 }
 
-void TryCaptureFsr3ForStreamline(RenderContext& ctx, const ShaderRecompiler::IR::CompiledShaderInfo& prog, const PreparedBindings& b) {
+void TryCaptureFsr3ForStreamline(RenderContext& ctx, vk::CommandBuffer cmd, const ShaderRecompiler::IR::CompiledShaderInfo& prog, const PreparedBindings& b) {
 	static uint64_t g_prep_h = 0, g_acc_h = 0;
 	static uint32_t g_prep_cb = 0, g_prep_d = 0, g_prep_mv = 0, g_acc_out = 0;
 	auto to_cb = [](const RawCbFsr3& r) {
@@ -443,7 +444,7 @@ void TryCaptureFsr3ForStreamline(RenderContext& ctx, const ShaderRecompiler::IR:
 			const auto& bs = b.buffer_sources[g_prep_cb];
 			RawCbFsr3 r {};
 			if (SafeReadCbFsr3(bs.address, bs.size, r)) {
-				StreamlineDlss::NoteFsr3PrepareInputs(MakeSlAtt(ctx, b.images[g_prep_d]), MakeSlAtt(ctx, b.images[g_prep_mv]), to_cb(r));
+				StreamlineDlss::NoteFsr3PrepareInputs(cmd, MakeSlAtt(ctx, b.images[g_prep_d]), MakeSlAtt(ctx, b.images[g_prep_mv]), to_cb(r));
 			}
 		}
 		return;
@@ -479,7 +480,7 @@ void TryCaptureFsr3ForStreamline(RenderContext& ctx, const ShaderRecompiler::IR:
 	if (g_prep_h == 0 && d_i != UINT32_MAX && mv_i != UINT32_MAX && rw >= 4u) {
 		g_prep_h = prog.shader_hash; g_prep_cb = cb_i; g_prep_d = d_i; g_prep_mv = mv_i;
 		std::fprintf(stderr, "DLSS_FSR3_HOOK prepare_inputs: hash=0x%016llx cb=%u dep=%u mv=%u rw=%u\n", (unsigned long long)g_prep_h, cb_i, d_i, mv_i, rw);
-		StreamlineDlss::NoteFsr3PrepareInputs(MakeSlAtt(ctx, b.images[d_i]), MakeSlAtt(ctx, b.images[mv_i]), to_cb(r));
+		StreamlineDlss::NoteFsr3PrepareInputs(cmd, MakeSlAtt(ctx, b.images[d_i]), MakeSlAtt(ctx, b.images[mv_i]), to_cb(r));
 	} else if (g_acc_h == 0 && rw == 3u && o_i != UINT32_MAX) {
 		g_acc_h = prog.shader_hash; g_acc_out = o_i;
 		std::fprintf(stderr, "DLSS_FSR3_HOOK accumulate: hash=0x%016llx out=%u rw=%u\n", (unsigned long long)g_acc_h, o_i, rw);
@@ -702,13 +703,13 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	census_timer.Mark(5);
 	floor_phase.Next(ChunkLead::FpD6);
 
-	if (StreamlineDlss::Active()) [[unlikely]] TryCaptureFsr3ForStreamline(m_context, program, bindings);
 	auto              vk_buffer        = buffer.Handle();
 	PrepareNativeRayTracing(m_context, vk_buffer, cs_regs, bindings);
 	sub_timer.emplace(DispatchSub::CommitBindings);
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
 	sub_timer.reset();
+	if (StreamlineDlss::Active()) [[unlikely]] TryCaptureFsr3ForStreamline(m_context, vk_buffer, program, bindings);
 	bool has_storage_writes = bindings.shared_memory.buffer != nullptr ||
 	    HasShaderBufferWrites(input_info.stage);
 	has_storage_writes =

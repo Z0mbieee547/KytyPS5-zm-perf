@@ -966,6 +966,7 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 		hudless.view   = m_image_views[m_image_index];
 		hudless.format = m_format;
 		hudless.layout = vk::ImageLayout::ePresentSrcKHR;
+		hudless.usage  = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled;
 		hudless.width  = m_extent.width;
 		hudless.height = m_extent.height;
 		StreamlineDlss::TagFrameForPresent(vk_command, hudless, m_extent);
