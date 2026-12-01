@@ -628,6 +628,11 @@ struct GplCache {
 	tracy::unordered_flat_map<GplKey, vk::Pipeline, GplKeyHash> pr_cache;
 	tracy::unordered_flat_map<GplKey, vk::Pipeline, GplKeyHash> fs_cache;
 	tracy::unordered_flat_map<GplKey, vk::Pipeline, GplKeyHash> fo_cache;
+	struct OwnedLayout {
+		vk::DescriptorSetLayout set_layout      = nullptr;
+		vk::PipelineLayout      pipeline_layout = nullptr;
+	};
+	tracy::unordered_flat_map<GplKey, OwnedLayout, GplKeyHash> layout_cache;
 
 	std::atomic<uint64_t> links {0}, fallbacks {0};
 	std::atomic<uint64_t> vi_hits {0}, vi_misses {0};
@@ -1052,7 +1057,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	}
 	const auto create_begin = std::chrono::steady_clock::now();
 	bool       gpl_linked   = false;
-	if (graphics.gpl_enabled && ps_active && !rect_list && !want_stats) {
+	if (graphics.gpl_enabled && !background && ps_active && !rect_list && !want_stats) {
 		static const bool gpl_lto = [] {
 			const char* v = std::getenv("KYTY_GPL_LTO");
 			return v != nullptr && v[0] != '\0' && v[0] != '0';
@@ -1070,6 +1075,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		layout_h.Mix(set_layout_count);
 		layout_h.Mix(pipeline.uses_bindless);
 		layout_h.Mix(pipeline.uses_image_heap);
+		layout_h.Mix(pipeline.uses_push_descriptors);
 		layout_h.Mix(static_cast<uint32_t>(graphics_stages));
 		for (const auto& b: descriptor_bindings) {
 			layout_h.Mix(b.binding);
@@ -1078,6 +1084,52 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 			layout_h.Mix(static_cast<uint32_t>(b.stageFlags));
 		}
 		const GplKey layout_key = layout_h.Finish();
+		// Own a persistent DescriptorSetLayout + PipelineLayout inside GplCache per layout_key so cached PR/FS
+		// libraries never dangle if EvictIdlePipelines later destroys a transient PipelineCache::Pipeline's layout.
+		vk::PipelineLayout gpl_layout = nullptr;
+		{
+			std::lock_guard lock(gpl.mutex);
+			if (const auto it = gpl.layout_cache.find(layout_key); it != gpl.layout_cache.end()) {
+				gpl_layout = it->second.pipeline_layout;
+			}
+		}
+		if (gpl_layout == nullptr) {
+			vk::DescriptorSetLayoutCreateInfo dsl_ci {};
+			if (pipeline.uses_push_descriptors) {
+				dsl_ci.flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
+			}
+			dsl_ci.bindingCount = static_cast<uint32_t>(descriptor_bindings.size());
+			dsl_ci.pBindings    = descriptor_bindings.data();
+			vk::DescriptorSetLayout owned_dsl = nullptr;
+			vk::PipelineLayout      owned_pl  = nullptr;
+			if (graphics.device.createDescriptorSetLayout(&dsl_ci, nullptr, &owned_dsl) == vk::Result::eSuccess &&
+			    owned_dsl != nullptr) {
+				std::array<vk::DescriptorSetLayout, 2> owned_sets {};
+				owned_sets[0] = owned_dsl;
+				uint32_t owned_count = 1;
+				if (pipeline.uses_bindless && graphics.bindless_layout != nullptr) {
+					owned_sets[1] = graphics.bindless_layout;
+					owned_count   = 2;
+				}
+				vk::PipelineLayoutCreateInfo pl_ci {};
+				pl_ci.setLayoutCount         = owned_count;
+				pl_ci.pSetLayouts            = owned_sets.data();
+				pl_ci.pushConstantRangeCount = 1;
+				pl_ci.pPushConstantRanges    = &push_constants;
+				if (graphics.device.createPipelineLayout(&pl_ci, nullptr, &owned_pl) == vk::Result::eSuccess &&
+				    owned_pl != nullptr) {
+					std::lock_guard lock(gpl.mutex);
+					auto [it, inserted] = gpl.layout_cache.try_emplace(layout_key, GplCache::OwnedLayout {owned_dsl, owned_pl});
+					if (!inserted) {
+						graphics.device.destroyPipelineLayout(owned_pl, nullptr);
+						graphics.device.destroyDescriptorSetLayout(owned_dsl, nullptr);
+					}
+					gpl_layout = it->second.pipeline_layout;
+				} else {
+					graphics.device.destroyDescriptorSetLayout(owned_dsl, nullptr);
+				}
+			}
+		}
 
 		// 1. Vertex Input Library (omitted for mesh shaders)
 		vk::Pipeline vi_pipe = nullptr;
@@ -1119,21 +1171,21 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		pr_h.Mix(layout_key); pr_h.Mix(pr_stages);
 		for (uint32_t i = 0; i < pr_stages; ++i) {
 			pr_h.Mix(static_cast<uint32_t>(shader_stages[i].stage));
-			pr_h.Mix(reinterpret_cast<uint64_t>(static_cast<VkShaderModule>(shader_stages[i].module)));
+			pr_h.Mix(programs.vertex[i].id != 0 ? programs.vertex[i].id : reinterpret_cast<uint64_t>(static_cast<VkShaderModule>(shader_stages[i].module)));
 		}
 		pr_h.Mix(tessellation); pr_h.Mix(tessellation ? tessellation_state.patchControlPoints : 0u);
 		pr_h.Mix(depth_clip_control.negativeOneToOne); pr_h.Mix(clip_ext.depthClipEnable);
 		pr_h.Mix(graphics.provoking_vertex_last_enabled); pr_h.Mix(static_cast<uint32_t>(provoking_vertex.provokingVertexMode));
 		pr_h.Mix(static_cast<uint32_t>(rasterizer.cullMode)); pr_h.Mix(static_cast<uint32_t>(rasterizer.frontFace));
 		pr_h.Mix(static_cast<uint32_t>(rasterizer.polygonMode));
-		vk::Pipeline pr_pipe = vi_ok ? gpl.GetOrCreate(gpl.pr_cache, gpl.pr_hits, gpl.pr_misses, graphics.device, pr_h.Finish(), [&] {
+		vk::Pipeline pr_pipe = (vi_ok && gpl_layout != nullptr) ? gpl.GetOrCreate(gpl.pr_cache, gpl.pr_hits, gpl.pr_misses, graphics.device, pr_h.Finish(), [&] {
 			vk::GraphicsPipelineLibraryCreateInfoEXT lib_info {}; lib_info.flags = vk::GraphicsPipelineLibraryFlagBitsEXT::ePreRasterizationShaders;
 			vk::GraphicsPipelineCreateInfo info {};
 			info.pNext = &lib_info; info.flags = lib_flags;
 			info.stageCount = pr_stages; info.pStages = shader_stages;
 			info.pTessellationState = tessellation ? &tessellation_state : nullptr;
 			info.pViewportState = &viewport_state; info.pRasterizationState = &rasterizer;
-			info.pDynamicState = &pr_dyn_st; info.layout = pipeline.pipeline_layout; info.basePipelineIndex = -1;
+			info.pDynamicState = &pr_dyn_st; info.layout = gpl_layout; info.basePipelineIndex = -1;
 			return create_part(info);
 		}) : nullptr;
 		// 3. Fragment Shader Library
@@ -1157,7 +1209,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		if (ps_active) ps_stage = {.stage = vk::ShaderStageFlagBits::eFragment, .module = pixel_program.module, .pName = "main"};
 		GplHasher fs_h;
 		fs_h.Mix(layout_key); fs_h.Mix(ps_active);
-		fs_h.Mix(ps_active ? reinterpret_cast<uint64_t>(static_cast<VkShaderModule>(pixel_program.module)) : 0ull);
+		fs_h.Mix(ps_active ? (pixel_program.id != 0 ? pixel_program.id : reinterpret_cast<uint64_t>(static_cast<VkShaderModule>(pixel_program.module))) : 0ull);
 		fs_h.Mix(with_depth); fs_h.Mix(static_cast<uint32_t>(rendering.depth_format));
 		fs_h.Mix(static_cast<uint32_t>(rendering.stencil_format));
 		fs_h.Mix(multisampling.sampleShadingEnable); fs_h.Mix(static_cast<uint32_t>(multisampling.rasterizationSamples));
@@ -1168,7 +1220,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 			info.pNext = &lib_info; info.flags = lib_flags;
 			info.stageCount = ps_active ? 1u : 0u; info.pStages = ps_active ? &ps_stage : nullptr;
 			info.pMultisampleState = &multisampling; info.pDepthStencilState = with_depth ? &depth_stencil_info : nullptr;
-			info.pDynamicState = &fs_dyn_st; info.layout = pipeline.pipeline_layout; info.basePipelineIndex = -1;
+			info.pDynamicState = &fs_dyn_st; info.layout = gpl_layout; info.basePipelineIndex = -1;
 			return create_part(info);
 		}) : nullptr;
 
@@ -1514,11 +1566,16 @@ void DestroyGraphicsPipelineLibraryCache(GraphicContext& graphics) {
 		for (const auto& [k, pipe]: gpl.pr_cache) graphics.device.destroyPipeline(pipe, nullptr);
 		for (const auto& [k, pipe]: gpl.fs_cache) graphics.device.destroyPipeline(pipe, nullptr);
 		for (const auto& [k, pipe]: gpl.fo_cache) graphics.device.destroyPipeline(pipe, nullptr);
+		for (const auto& [k, owned]: gpl.layout_cache) {
+			if (owned.pipeline_layout != nullptr) graphics.device.destroyPipelineLayout(owned.pipeline_layout, nullptr);
+			if (owned.set_layout != nullptr) graphics.device.destroyDescriptorSetLayout(owned.set_layout, nullptr);
+		}
 	}
 	gpl.vi_cache.clear();
 	gpl.pr_cache.clear();
 	gpl.fs_cache.clear();
 	gpl.fo_cache.clear();
+	gpl.layout_cache.clear();
 }
 
 } // namespace Libs::Graphics
