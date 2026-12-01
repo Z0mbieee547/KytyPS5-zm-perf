@@ -1904,7 +1904,7 @@ void ShaderPrecompiler::Start(uint32_t requested_threads) {
 		    arg));
 	}
 	if (EarlyComputeEnabled() && !Config::PrecompileOnly()) {
-		uint32_t early_threads = 2u;
+		uint32_t early_threads = 1u;
 		if (const char* v = std::getenv("KYTY_EARLY_COMPUTE_THREADS"); v != nullptr && v[0] != '\0') {
 			early_threads = static_cast<uint32_t>(std::clamp(std::atoi(v), 1, 4));
 		}

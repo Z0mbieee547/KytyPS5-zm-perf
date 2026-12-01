@@ -10,6 +10,7 @@
 #include <cinttypes>
 #include <cstdio>
 #include <memory>
+#include <mutex>
 
 // The record packets: the recording thread's descriptor heap and the statistics (recordPackets.h).
 // Based on chenxiao07/KytyPS5 v20261020b (src/local/vulkan-recording.h, vulkan-descriptor-packet.inc), GPL-2.0.
@@ -19,6 +20,7 @@ namespace Libs::Graphics::RecordPackets {
 namespace {
 
 // The recording thread's heap: created and used by that thread only, destroyed by Shutdown after it stopped.
+std::mutex                      g_worker_heap_mutex;
 std::unique_ptr<DescriptorHeap> g_worker_heap;
 
 std::array<std::atomic<uint64_t>, static_cast<size_t>(Stat::Count)> g_stats {};
@@ -31,6 +33,7 @@ bool On() {
 }
 
 vk::DescriptorSet WorkerHeapCommit(RenderContext& context, vk::DescriptorSetLayout layout, uint64_t tick) {
+	std::scoped_lock lock(g_worker_heap_mutex);
 	if (g_worker_heap == nullptr) {
 		g_worker_heap = std::make_unique<DescriptorHeap>(context.GetGraphics(),
 		                                                 context.GetCommandScheduler().GetMasterSemaphore());
@@ -40,6 +43,7 @@ vk::DescriptorSet WorkerHeapCommit(RenderContext& context, vk::DescriptorSetLayo
 }
 
 void Shutdown() {
+	std::scoped_lock lock(g_worker_heap_mutex);
 	g_worker_heap.reset();
 }
 
