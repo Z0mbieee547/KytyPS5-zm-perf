@@ -3427,9 +3427,11 @@ void PrecompileWarmList::WriteLocked(uint64_t cache_payload_bytes) const {
 }
 
 bool ShaderPrecompiler::EarlyComputeEnabled() {
+	// Opt-in only (=1): speculative translation of undispatched AgcCreateShader compute shaders can hit
+	// non-exception-safe EXIT paths in ResourceTracking when guest descriptors are not yet bound.
 	static const bool enabled = [] {
 		const char* v = std::getenv("KYTY_EARLY_COMPUTE_COMPILE");
-		return v == nullptr || v[0] != '0';
+		return v != nullptr && v[0] == '1';
 	}();
 	return enabled;
 }
@@ -3526,7 +3528,6 @@ void ShaderPrecompiler::CompileEarlyCompute(const EarlyComputeJob& job) {
 	std::vector<uint32_t>                    spirv;
 	ShaderRecompiler::IR::CompiledShaderInfo program_info;
 	try {
-		Common::ScopedSoftExit soft_exit;
 		auto source = ShaderRecompiler::PrepareShaderSource(desc.code, options);
 		if (!source.calls.empty() || source.unsupported_call_pc != UINT32_MAX) {
 			m_early_skipped.fetch_add(1, std::memory_order_relaxed);
@@ -3572,9 +3573,6 @@ void ShaderPrecompiler::CompileEarlyCompute(const EarlyComputeJob& job) {
 		}
 		spirv        = std::move(compiled.spirv);
 		program_info = std::move(compiled.program).TakeCompiledInfo();
-	} catch (const Common::SoftExitException&) {
-		m_early_skipped.fetch_add(1, std::memory_order_relaxed);
-		return;
 	} catch (...) {
 		m_early_skipped.fetch_add(1, std::memory_order_relaxed);
 		return;
