@@ -574,6 +574,16 @@ bool IsDepthVkFormat(vk::Format f) {
 
 void DestroySnapImage(State::SnapImage& s) {
 	if (g_sl.gfx_ctx == nullptr) return;
+	if (s.img.image != nullptr) {
+		std::scoped_lock lock(g_sl.inputs_mutex);
+		if (g_sl.last_depth.image == s.img.image) { g_sl.last_depth = {}; g_sl.fsr3_fresh = false; }
+		if (g_sl.last_mvec.image == s.img.image) { g_sl.last_mvec = {}; g_sl.fsr3_fresh = false; }
+	}
+	if ((s.view != nullptr || s.img.image != nullptr) && g_sl.gfx_ctx->device != nullptr) {
+		g_sl.gfx_ctx->queue_mutex.Lock();
+		(void)g_sl.gfx_ctx->device.waitIdle();
+		g_sl.gfx_ctx->queue_mutex.Unlock();
+	}
 	if (s.view != nullptr && g_sl.gfx_ctx->device != nullptr) {
 		g_sl.gfx_ctx->device.destroyImageView(s.view, nullptr);
 		s.view = nullptr;
@@ -691,7 +701,8 @@ void TagFrameForPresent(vk::CommandBuffer cmd, const SceneAttachment& hudless_co
 		fsr3_fresh   = g_sl.fsr3_fresh;
 		g_sl.fsr3_fresh = false;
 	}
-	const SceneAttachment& chosen_hudless = (fsr3_hudless.image != nullptr && fsr3_hudless.view != nullptr && fsr3_hudless.width == swapchain_extent.width && fsr3_hudless.height == swapchain_extent.height) ? fsr3_hudless : hudless_color;
+	(void)fsr3_hudless;
+	const SceneAttachment& chosen_hudless = hudless_color;
 	SlViewportHandle vp {};
 	SlConstants      consts {};
 	if (swapchain_extent.height > 0) {
