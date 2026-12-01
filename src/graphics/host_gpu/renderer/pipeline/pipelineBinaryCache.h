@@ -1,6 +1,11 @@
-﻿#pragma once
+#pragma once
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
 #include <filesystem>
 #include <mutex>
 #include <string>
@@ -10,6 +15,119 @@
 
 namespace Libs::Graphics::PipelineBinaryCache {
 inline constexpr uint32_t kMagic = 0x3142504Bu; // "KPB1"
+
+inline bool AsyncWriteEnabled() {
+	static const bool enabled = [] {
+		const char* v = std::getenv("KYTY_ASYNC_PIPELINE_BINARY_WRITE");
+		return v == nullptr || v[0] != '0';
+	}();
+	return enabled;
+}
+
+inline void WritePayloadToDisk(const std::filesystem::path& path, const std::vector<uint8_t>& payload,
+                               uint64_t hash, size_t bytes, double ms, bool async_mode) {
+	static std::atomic<uint64_t> tmp_seq {0};
+	const uint64_t seq = tmp_seq.fetch_add(1, std::memory_order_relaxed);
+	const auto tmp = path.string() + ".tmp." + std::to_string(seq);
+	std::FILE* f = std::fopen(tmp.c_str(), "wb");
+	bool ok = (f != nullptr);
+	if (ok) {
+		ok = payload.empty() || std::fwrite(payload.data(), 1, payload.size(), f) == payload.size();
+		if (std::fclose(f) != 0) ok = false;
+	}
+	std::error_code ec;
+	if (ok) {
+		std::filesystem::rename(tmp, path, ec);
+		if (ec) {
+			std::filesystem::remove(tmp, ec);
+		} else if (ms >= 200.0) {
+			std::fprintf(stderr, "PIPELINE_BINARY saved cs=0x%016llx bytes=%zu compile_ms=%.0f async=%d\n",
+			             static_cast<unsigned long long>(hash), bytes, ms, async_mode ? 1 : 0);
+			std::fflush(stderr);
+		}
+	} else {
+		std::filesystem::remove(tmp, ec);
+	}
+}
+
+struct WriteJob {
+	std::filesystem::path path;
+	std::vector<uint8_t>  payload;
+	uint64_t              hash  = 0;
+	size_t                bytes = 0;
+	double                ms    = 0.0;
+};
+
+class AsyncWriter {
+public:
+	~AsyncWriter() {
+		{
+			std::lock_guard<std::mutex> lock(m_mutex);
+			m_stop = true;
+		}
+		m_cv.notify_all();
+		if (m_thread.joinable()) m_thread.join();
+	}
+
+	void Enqueue(WriteJob&& job) {
+		{
+			std::lock_guard<std::mutex> lock(m_mutex);
+			if (m_stop) return;
+			if (!m_thread.joinable()) m_thread = std::thread([this] { WorkerLoop(); });
+			for (auto& existing: m_queue) {
+				if (existing.path == job.path) { existing = std::move(job); return; }
+			}
+			m_queue.push_back(std::move(job));
+		}
+		m_cv.notify_one();
+	}
+
+	void Flush() {
+		std::unique_lock<std::mutex> lock(m_mutex);
+		m_idle_cv.wait(lock, [this] { return m_queue.empty() && !m_writing; });
+	}
+
+private:
+	void WorkerLoop() {
+		for (;;) {
+			WriteJob job;
+			{
+				std::unique_lock<std::mutex> lock(m_mutex);
+				m_cv.wait(lock, [this] { return m_stop || !m_queue.empty(); });
+				if (m_queue.empty()) {
+					if (m_stop) break;
+					continue;
+				}
+				job = std::move(m_queue.front());
+				m_queue.pop_front();
+				m_writing = true;
+			}
+			WritePayloadToDisk(job.path, job.payload, job.hash, job.bytes, job.ms, true);
+			{
+				std::lock_guard<std::mutex> lock(m_mutex);
+				m_writing = false;
+				if (m_queue.empty()) m_idle_cv.notify_all();
+			}
+		}
+	}
+
+	std::mutex              m_mutex;
+	std::condition_variable m_cv;
+	std::condition_variable m_idle_cv;
+	std::deque<WriteJob>    m_queue;
+	std::thread             m_thread;
+	bool                    m_writing = false;
+	bool                    m_stop    = false;
+};
+
+inline AsyncWriter& Writer() {
+	static AsyncWriter instance;
+	return instance;
+}
+
+inline void Flush() {
+	Writer().Flush();
+}
 
 inline std::filesystem::path FilePath(const vk::PipelineBinaryKeyKHR& key) {
 	static std::once_flag once;
@@ -80,6 +198,7 @@ inline bool TryLoadCompute(GraphicContext& graphics, const vk::ComputePipelineCr
 
 inline void SaveCompute(GraphicContext& graphics, vk::Pipeline pipe,
                         const vk::PipelineBinaryKeyKHR& key, uint64_t hash, double ms) {
+	// Keep all Vulkan pipeline-binary handle calls on the calling thread; only serialized bytes go to the writer thread.
 	vk::PipelineBinaryCreateInfoKHR bci {}; bci.pipeline = pipe;
 	vk::PipelineBinaryHandlesInfoKHR hi {};
 	auto res = graphics.device.createPipelineBinariesKHR(&bci, nullptr, &hi);
@@ -97,38 +216,49 @@ inline void SaveCompute(GraphicContext& graphics, vk::Pipeline pipe,
 		for (auto h: handles) if (h) graphics.device.destroyPipelineBinaryKHR(h, nullptr);
 		return;
 	}
-	const auto path = FilePath(key);
-	const auto tmp = path.string() + ".tmp." + std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id()));
-	std::FILE* f = std::fopen(tmp.c_str(), "wb");
-	bool ok = (f != nullptr);
+
+	std::vector<uint8_t> payload;
+	auto append_raw = [&payload](const void* data, size_t n) {
+		if (n == 0) return;
+		const size_t off = payload.size();
+		payload.resize(off + n);
+		std::memcpy(payload.data() + off, data, n);
+	};
+
+	const uint32_t magic = kMagic;
+	const uint32_t count = hi.pipelineBinaryCount;
+	append_raw(&magic, sizeof(magic));
+	append_raw(&count, sizeof(count));
+
+	bool ok = true;
 	size_t bytes = 0;
-	if (ok) {
-		const uint32_t magic = kMagic, count = hi.pipelineBinaryCount;
-		ok = std::fwrite(&magic, 4, 1, f) == 1 && std::fwrite(&count, 4, 1, f) == 1;
-		for (uint32_t i = 0; ok && i < count; ++i) {
-			vk::PipelineBinaryDataInfoKHR di {}; di.pipelineBinary = handles[i];
-			vk::PipelineBinaryKeyKHR bk {}; size_t ds = 0;
-			if (graphics.device.getPipelineBinaryDataKHR(&di, &bk, &ds, nullptr) != vk::Result::eSuccess || ds == 0) { ok = false; break; }
-			std::vector<uint8_t> buf(ds);
-			if (graphics.device.getPipelineBinaryDataKHR(&di, &bk, &ds, buf.data()) != vk::Result::eSuccess) { ok = false; break; }
-			const uint32_t ks = bk.keySize; const uint64_t ds64 = ds;
-			ok = std::fwrite(&ks, 4, 1, f) == 1 && (ks == 0 || std::fwrite(bk.key.data(), 1, ks, f) == ks) &&
-			     std::fwrite(&ds64, 8, 1, f) == 1 && std::fwrite(buf.data(), 1, ds, f) == ds;
-			bytes += ds;
+	for (uint32_t i = 0; i < count; ++i) {
+		vk::PipelineBinaryDataInfoKHR di {}; di.pipelineBinary = handles[i];
+		vk::PipelineBinaryKeyKHR bk {}; size_t ds = 0;
+		if (graphics.device.getPipelineBinaryDataKHR(&di, &bk, &ds, nullptr) != vk::Result::eSuccess || ds == 0) {
+			ok = false; break;
 		}
-		std::fclose(f);
+		const uint32_t ks = bk.keySize;
+		const uint64_t ds64 = ds;
+		append_raw(&ks, sizeof(ks));
+		append_raw(bk.key.data(), ks);
+		append_raw(&ds64, sizeof(ds64));
+		const size_t data_off = payload.size();
+		payload.resize(data_off + ds);
+		if (graphics.device.getPipelineBinaryDataKHR(&di, &bk, &ds, payload.data() + data_off) != vk::Result::eSuccess) {
+			ok = false; break;
+		}
+		bytes += ds;
 	}
 	for (auto h: handles) if (h) graphics.device.destroyPipelineBinaryKHR(h, nullptr);
-	std::error_code ec;
-	if (ok) {
-		std::filesystem::rename(tmp, path, ec);
-		if (ec) std::filesystem::remove(tmp, ec);
-		else if (ms >= 200.0) {
-			std::fprintf(stderr, "PIPELINE_BINARY saved cs=0x%016llx bytes=%zu compile_ms=%.0f\n",
-			             static_cast<unsigned long long>(hash), bytes, ms);
-			std::fflush(stderr);
-		}
-	} else { std::filesystem::remove(tmp, ec); }
+	if (!ok || payload.empty()) return;
+
+	const auto path = FilePath(key);
+	if (AsyncWriteEnabled()) {
+		Writer().Enqueue(WriteJob {path, std::move(payload), hash, bytes, ms});
+	} else {
+		WritePayloadToDisk(path, payload, hash, bytes, ms, false);
+	}
 }
 
 } // namespace Libs::Graphics::PipelineBinaryCache
