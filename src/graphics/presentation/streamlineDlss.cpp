@@ -302,6 +302,19 @@ struct State {
 	bool            fg_ever_ready     = false;
 	uint32_t        fsr3_stale_frames = 0;
 	bool            queried_max_gen   = false;
+	GraphicContext* gfx_ctx      = nullptr;
+	struct SnapImage {
+		VulkanImage   img {};
+		vk::ImageView view        = nullptr;
+		vk::Format    format      = vk::Format::eUndefined;
+		uint32_t      width       = 0;
+		uint32_t      height      = 0;
+		bool          initialized = false;
+	};
+	static constexpr uint32_t         kSnapSlots = 3u;
+	std::array<SnapImage, kSnapSlots> snap_depth {};
+	std::array<SnapImage, kSnapSlots> snap_mvec {};
+	uint32_t                          snap_cursor = 0u;
 	bool            opts_applied      = false;
 	SlDlssgOptions  last_opts {};
 };
@@ -547,17 +560,86 @@ bool OnDeviceCreated(GraphicContext& ctx) {
 
 	g_sl.max_gen     = 5u;
 	g_sl.target_mult = std::clamp(g_sl.target_mult, 2u, 4u);
+	g_sl.gfx_ctx     = &ctx;
 	g_sl.active      = true;
 	std::fprintf(stderr, "DLSS_FG: active on '%s' (target=%ux, gen=%u)\n",
 	             ctx.physical_device_properties.deviceName.data(), g_sl.target_mult, g_sl.target_mult - 1u);
 	return true;
 }
 
-void NoteFsr3PrepareInputs(const SceneAttachment& depth, const SceneAttachment& mvec, const Fsr3Constants& cb) {
+bool IsDepthVkFormat(vk::Format f) {
+	return f == vk::Format::eD16Unorm || f == vk::Format::eD32Sfloat ||
+	       f == vk::Format::eD16UnormS8Uint || f == vk::Format::eD24UnormS8Uint || f == vk::Format::eD32SfloatS8Uint;
+}
+
+void DestroySnapImage(State::SnapImage& s) {
+	if (g_sl.gfx_ctx == nullptr) return;
+	if (s.view != nullptr && g_sl.gfx_ctx->device != nullptr) {
+		g_sl.gfx_ctx->device.destroyImageView(s.view, nullptr);
+		s.view = nullptr;
+	}
+	if (s.img.image != nullptr) g_sl.gfx_ctx->DestroyImageNow(s.img);
+	s.width = 0; s.height = 0; s.format = vk::Format::eUndefined; s.initialized = false;
+}
+
+bool EnsureSnapImage(State::SnapImage& s, uint32_t w, uint32_t h, vk::Format fmt) {
+	if (g_sl.gfx_ctx == nullptr || g_sl.gfx_ctx->device == nullptr || w == 0 || h == 0 || fmt == vk::Format::eUndefined) return false;
+	if (s.img.image != nullptr && s.view != nullptr && s.width == w && s.height == h && s.format == fmt) return true;
+	DestroySnapImage(s);
+	vk::ImageCreateInfo info {};
+	info.imageType = vk::ImageType::e2D; info.format = fmt; info.extent = vk::Extent3D {w, h, 1u};
+	info.mipLevels = 1u; info.arrayLayers = 1u; info.samples = vk::SampleCountFlagBits::e1;
+	info.tiling = vk::ImageTiling::eOptimal;
+	info.usage = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled;
+	info.sharingMode = vk::SharingMode::eExclusive; info.initialLayout = vk::ImageLayout::eUndefined;
+	if (!g_sl.gfx_ctx->CreateImage(info, s.img)) return false;
+	vk::ImageViewCreateInfo vi {};
+	vi.image = s.img.image; vi.viewType = vk::ImageViewType::e2D; vi.format = fmt;
+	vi.subresourceRange = {IsDepthVkFormat(fmt) ? vk::ImageAspectFlagBits::eDepth : vk::ImageAspectFlagBits::eColor, 0u, 1u, 0u, 1u};
+	if (g_sl.gfx_ctx->device.createImageView(&vi, nullptr, &s.view) != vk::Result::eSuccess) { DestroySnapImage(s); return false; }
+	s.width = w; s.height = h; s.format = fmt; s.initialized = false;
+	return true;
+}
+
+SceneAttachment SnapshotToPrivate(vk::CommandBuffer cmd, const SceneAttachment& src, State::SnapImage& dst) {
+	if (cmd == nullptr || src.image == nullptr || src.width == 0 || src.height == 0) return src;
+	if (!EnsureSnapImage(dst, src.width, src.height, src.format)) return src;
+	const auto aspect  = IsDepthVkFormat(src.format) ? vk::ImageAspectFlagBits::eDepth : vk::ImageAspectFlagBits::eColor;
+	const auto src_lay = (src.layout != vk::ImageLayout::eUndefined) ? src.layout : vk::ImageLayout::eGeneral;
+	auto make_barrier = [&](vk::Image img, vk::AccessFlags src_a, vk::AccessFlags dst_a, vk::ImageLayout old_l, vk::ImageLayout new_l) {
+		vk::ImageMemoryBarrier b {};
+		b.srcAccessMask = src_a; b.dstAccessMask = dst_a; b.oldLayout = old_l; b.newLayout = new_l;
+		b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		b.image = img; b.subresourceRange = {aspect, 0u, 1u, 0u, 1u};
+		return b;
+	};
+	vk::ImageMemoryBarrier pre[2] {
+	    make_barrier(src.image, vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eShaderRead, vk::AccessFlagBits::eTransferRead, src_lay, vk::ImageLayout::eTransferSrcOptimal),
+	    make_barrier(dst.img.image, dst.initialized ? vk::AccessFlagBits::eShaderRead : vk::AccessFlags {}, vk::AccessFlagBits::eTransferWrite,
+	                 dst.initialized ? vk::ImageLayout::eShaderReadOnlyOptimal : vk::ImageLayout::eUndefined, vk::ImageLayout::eTransferDstOptimal)};
+	cmd.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr, 0, nullptr, 2, pre);
+
+	vk::ImageCopy region {{aspect, 0u, 0u, 1u}, {0, 0, 0}, {aspect, 0u, 0u, 1u}, {0, 0, 0}, {src.width, src.height, 1u}};
+	cmd.copyImage(src.image, vk::ImageLayout::eTransferSrcOptimal, dst.img.image, vk::ImageLayout::eTransferDstOptimal, 1, &region);
+
+	vk::ImageMemoryBarrier post[2] {
+	    make_barrier(src.image, vk::AccessFlagBits::eTransferRead, vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite, vk::ImageLayout::eTransferSrcOptimal, src_lay),
+	    make_barrier(dst.img.image, vk::AccessFlagBits::eTransferWrite, vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eMemoryRead, vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eShaderReadOnlyOptimal)};
+	cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eAllCommands, {}, 0, nullptr, 0, nullptr, 2, post);
+	dst.initialized = true;
+
+	return {dst.img.image, dst.view, dst.format, vk::ImageLayout::eShaderReadOnlyOptimal,
+	        vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled, dst.width, dst.height};
+}
+
+void NoteFsr3PrepareInputs(vk::CommandBuffer cmd, const SceneAttachment& depth, const SceneAttachment& mvec, const Fsr3Constants& cb) {
 	if (!g_sl.active) return;
+	const uint32_t  slot   = g_sl.snap_cursor++ % State::kSnapSlots;
+	SceneAttachment snap_d = SnapshotToPrivate(cmd, depth, g_sl.snap_depth[slot]);
+	SceneAttachment snap_m = SnapshotToPrivate(cmd, mvec, g_sl.snap_mvec[slot]);
 	std::scoped_lock lock(g_sl.inputs_mutex);
-	if (depth.image != nullptr && depth.view != nullptr) g_sl.last_depth = depth;
-	if (mvec.image != nullptr && mvec.view != nullptr) g_sl.last_mvec = mvec;
+	if (snap_d.image != nullptr && snap_d.view != nullptr) g_sl.last_depth = snap_d;
+	if (snap_m.image != nullptr && snap_m.view != nullptr) g_sl.last_mvec = snap_m;
 	if (cb.valid) g_sl.last_fsr3 = cb;
 	g_sl.fsr3_fresh = true;
 }
@@ -651,6 +733,7 @@ void TagFrameForPresent(vk::CommandBuffer cmd, const SceneAttachment& hudless_co
 		r.nativeFormat = static_cast<uint32_t>(att.format);
 		r.mipLevels    = 1;
 		r.arrayLayers  = 1;
+		r.usage        = static_cast<uint32_t>(att.usage);
 		auto& t        = tags[tag_count];
 		t.resource     = &r;
 		t.type         = buf_type;
@@ -761,6 +844,19 @@ void ShutdownBeforeSwapchain() {
 		SlDlssgOptions   off {};
 		off.mode = kDlssgOff;
 		(void)g_sl.slDLSSGSetOptions(&vp, &off);
+	}
+	if (g_sl.gfx_ctx != nullptr && g_sl.gfx_ctx->device != nullptr) {
+		g_sl.gfx_ctx->queue_mutex.Lock();
+		(void)g_sl.gfx_ctx->device.waitIdle();
+		g_sl.gfx_ctx->queue_mutex.Unlock();
+		for (auto& snap: g_sl.snap_depth) {
+			if (snap.view != nullptr) { g_sl.gfx_ctx->device.destroyImageView(snap.view, nullptr); snap.view = nullptr; }
+			if (snap.img.image != nullptr) g_sl.gfx_ctx->DestroyImageNow(snap.img);
+		}
+		for (auto& snap: g_sl.snap_mvec) {
+			if (snap.view != nullptr) { g_sl.gfx_ctx->device.destroyImageView(snap.view, nullptr); snap.view = nullptr; }
+			if (snap.img.image != nullptr) g_sl.gfx_ctx->DestroyImageNow(snap.img);
+		}
 	}
 	g_sl.active = false;
 }

@@ -14,6 +14,7 @@ struct SceneAttachment {
 	vk::ImageView   view   = nullptr;
 	vk::Format      format = vk::Format::eUndefined;
 	vk::ImageLayout layout = vk::ImageLayout::eUndefined;
+	vk::ImageUsageFlags usage  = {};
 	uint32_t        width  = 0;
 	uint32_t        height = 0;
 };
@@ -64,7 +65,7 @@ struct Fsr3Constants {
 	float    tan_half_fov            = 0.0f;
 	bool     valid                   = false;
 };
-void NoteFsr3PrepareInputs(const SceneAttachment& depth, const SceneAttachment& mvec, const Fsr3Constants& cb);
+void NoteFsr3PrepareInputs(vk::CommandBuffer cmd, const SceneAttachment& depth, const SceneAttachment& mvec, const Fsr3Constants& cb);
 void NoteFsr3HudlessColor(const SceneAttachment& hudless);
 void NoteDepthAttachment(const SceneAttachment& depth);
 void NoteMotionVectors(const SceneAttachment& mvec);
