@@ -173,10 +173,10 @@ Worker& GetWorker() noexcept {
 
 bool Enabled() noexcept {
 	static const bool enabled = [] {
-		if (const char* v = std::getenv("KYTY_ASYNC_HOST_COPY"); v != nullptr && v[0] == '0' && v[1] == '\0') {
-			return false;
-		}
-		return true;
+		// Default OFF (matches upstream Erlou93/KytyPS5-Erlou): async guest reads & deferred protections race with guest
+		// vertex/skinning writes (stretched-polygon explosions) and MemoryTracker mutations (0xc0000374 heap corruption).
+		const char* v = std::getenv("KYTY_ASYNC_HOST_COPY");
+		return v != nullptr && v[0] == '1' && v[1] == '\0';
 	}();
 	return enabled;
 }
