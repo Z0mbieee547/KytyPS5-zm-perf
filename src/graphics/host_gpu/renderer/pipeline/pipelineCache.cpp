@@ -1777,6 +1777,11 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 		m_precompiler = std::make_unique<ShaderPrecompiler>(m_graphics, m_driver_cache, journal, graphics_journal,
 		                                                    m_precompiled_since_save, m_warm.get());
 		m_program_cache->precompiler = m_precompiler.get();
+		if (!Config::PrecompileOnly() && ShaderPrecompiler::EarlyComputeEnabled()) {
+			SetEarlyComputeShaderCallback([p = m_precompiler.get()](EarlyComputeShaderDesc&& desc) {
+				p->EnqueueEarlyCompute(std::move(desc));
+			});
+		}
 	}
 }
 
@@ -1821,6 +1826,7 @@ void PipelineCache::StopBackgroundCompiles() {
 	// nothing is queued after this.
 	if (m_table_workers != nullptr) m_table_workers->Stop();
 	m_table_workers_stopped = true;
+	SetEarlyComputeShaderCallback(nullptr);
 	if (m_precompiler != nullptr) m_precompiler->Stop();
 }
 
@@ -1953,6 +1959,7 @@ PipelineCache::~PipelineCache() {
 	}
 	m_table_pending.clear();
 	// Background compiles first: they use the driver cache the save below writes out.
+	SetEarlyComputeShaderCallback(nullptr);
 	m_program_cache->precompiler = nullptr;
 	m_precompiler.reset();
 	PipelineBinaryCache::Flush();

@@ -16,6 +16,14 @@
 
 namespace Common {
 
+namespace {
+thread_local int g_soft_exit_depth = 0;
+} // namespace
+
+ScopedSoftExit::ScopedSoftExit() { ++g_soft_exit_depth; }
+ScopedSoftExit::~ScopedSoftExit() { --g_soft_exit_depth; }
+
+
 static std::string BuildFatalReport(const char* title, std::string_view text, const char* file,
                                     int line) {
 	return fmt::format("--- Build ---\n{}\n{}\n{} in {}:{}\n", KYTY_BUILD_LABEL, title, text, file,
@@ -49,21 +57,25 @@ static int DbgReport(const char* title, std::string_view text, const char* file,
 }
 
 int DbgExitIfHandler(const char* expr, const char* file, int line) {
+	if (g_soft_exit_depth > 0) throw SoftExitException {};
 	return DbgReport("--- Fatal Error ---", fmt::format("Error: condition ({}) is true", expr),
 	                 file, line);
 }
 
 int DbgNotImplementedHandler(const char* expr, const char* file, int line) {
+	if (g_soft_exit_depth > 0) throw SoftExitException {};
 	return DbgReport("--- Fatal Error ---", fmt::format("Not implemented ({})", expr), file, line);
 }
 
 int DbgExitHandler(const char* file, int line, std::string_view text) {
+	if (g_soft_exit_depth > 0) throw SoftExitException {};
 	PrintFatalFrames();
 	Log::WriteFatal(BuildFatalReport("--- Error ---", text, file, line));
 	return 1;
 }
 
 int DbgExitHandler(const char* file, int line, fmt::text_style style, std::string_view text) {
+	if (g_soft_exit_depth > 0) throw SoftExitException {};
 	PrintFatalFrames();
 	Log::WriteFatal(style, BuildFatalReport("--- Error ---", text, file, line));
 	return 1;
