@@ -1769,9 +1769,11 @@ void MainDialog::RunInterpreter(QProcess* process, const Configuration& info) {
 
 QProcessEnvironment MainDialogPrivate::GameEnvironment(const Configuration& info) const {
 	auto env = QProcessEnvironment::systemEnvironment();
+	// Always keep KYTY_SHADER_PRECOMPILE=1 enabled so shader journaling and early background compute
+	// compilation stay active; unchecking "Precompile on start" only skips the blocking startup wait.
+	env.insert(QStringLiteral("KYTY_SHADER_PRECOMPILE"), QStringLiteral("1"));
 	if (!g_precompile_on_start) {
-		// Off: no background compiles and no shader journals (Common::EnvDefaults has it on).
-		env.insert(QStringLiteral("KYTY_SHADER_PRECOMPILE"), QStringLiteral("0"));
+		env.insert(QStringLiteral("KYTY_SHADER_PRECOMPILE_WAIT"), QStringLiteral("0"));
 	}
 	if (g_precompile_threads > 0) {
 		env.insert(QStringLiteral("KYTY_SHADER_PRECOMPILE_THREADS"), QString::number(g_precompile_threads));

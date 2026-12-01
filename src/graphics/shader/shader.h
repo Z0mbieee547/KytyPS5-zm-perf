@@ -11,6 +11,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <functional>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -418,6 +419,32 @@ struct ShaderMappedData {
 
 void ShaderInit();
 void ShaderMapUserData(uint64_t addr, const ShaderMappedData& data);
+
+// Early background compute shader registration (KYTY_EARLY_COMPUTE_COMPILE):
+// snapshot of AgcCreateShader metadata + bytecode for compute shaders so ShaderPrecompiler
+// can warm the Vulkan driver cache / PipelineBinaryCache minutes before first dispatch.
+struct EarlyComputeShaderDesc {
+	uint64_t              base_addr           = 0;
+	uint32_t              code_size_bytes     = 0;
+	uint32_t              scratch_size_dwords = 0;
+	uint32_t              user_sgpr           = 0;
+	uint32_t              num_thread_x        = 0;
+	uint32_t              num_thread_y        = 0;
+	uint32_t              num_thread_z        = 0;
+	uint32_t              lds_size            = 0;
+	uint32_t              float_mode          = 0;
+	uint32_t              tidig_comp_cnt      = 0;
+	uint8_t               wave_size           = 64;
+	bool                  dx10_clamp          = false;
+	bool                  tgid_x_en           = false;
+	bool                  tgid_y_en           = false;
+	bool                  tgid_z_en           = false;
+	bool                  tg_size_en          = false;
+	std::vector<uint32_t> code;
+};
+using EarlyComputeShaderCallback = std::function<void(EarlyComputeShaderDesc&&)>;
+void SetEarlyComputeShaderCallback(EarlyComputeShaderCallback cb);
+void NotifyEarlyComputeShader(EarlyComputeShaderDesc&& desc);
 // Milliseconds since the game first created the shader with this code hash (AgcCreateShader), -1 if never.
 [[nodiscard]] double ShaderCreatedMsAgo(uint64_t hash);
 // The shader mapped at addr and the hash of its code, if there is one (the preparation of a program exits

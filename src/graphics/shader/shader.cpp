@@ -107,6 +107,49 @@ void ShaderMapUserData(uint64_t addr, const ShaderMappedData& data) {
 	g_shader_created.try_emplace(hash, std::chrono::steady_clock::now());
 }
 
+namespace {
+std::mutex                          g_early_compute_mutex;
+EarlyComputeShaderCallback          g_early_compute_cb;
+std::vector<EarlyComputeShaderDesc> g_early_compute_pending;
+} // namespace
+
+void SetEarlyComputeShaderCallback(EarlyComputeShaderCallback cb) {
+	std::vector<EarlyComputeShaderDesc> pending;
+	{
+		std::scoped_lock lock(g_early_compute_mutex);
+		g_early_compute_cb = std::move(cb);
+		if (g_early_compute_cb) {
+			pending.swap(g_early_compute_pending);
+		}
+	}
+	if (!pending.empty()) {
+		EarlyComputeShaderCallback local_cb;
+		{
+			std::scoped_lock lock(g_early_compute_mutex);
+			local_cb = g_early_compute_cb;
+		}
+		if (local_cb) {
+			for (auto& d: pending) local_cb(std::move(d));
+		}
+	}
+}
+
+void NotifyEarlyComputeShader(EarlyComputeShaderDesc&& desc) {
+	EarlyComputeShaderCallback cb;
+	{
+		std::scoped_lock lock(g_early_compute_mutex);
+		if (g_early_compute_cb) {
+			cb = g_early_compute_cb;
+		} else {
+			if (g_early_compute_pending.size() < 8192u) {
+				g_early_compute_pending.push_back(std::move(desc));
+			}
+			return;
+		}
+	}
+	if (cb) cb(std::move(desc));
+}
+
 double ShaderCreatedMsAgo(uint64_t hash) {
 	std::scoped_lock lock(g_shader_map_mutex);
 	const auto found = g_shader_created.find(hash);

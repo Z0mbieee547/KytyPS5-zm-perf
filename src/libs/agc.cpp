@@ -674,6 +674,43 @@ int KYTY_SYSV_ABI AgcCreateShader(Shader** dst, void* header, const volatile voi
 		return patch_result;
 	}
 
+	if (static_cast<Prospero::ShaderBinaryType>(h->type) == Prospero::ShaderBinaryType::kCs &&
+	    h->sh_registers != nullptr && h->num_sh_registers > 0 &&
+	    h->shader_size >= sizeof(uint32_t) && h->shader_size <= (4u << 20)) {
+		EarlyComputeShaderDesc desc {};
+		desc.base_addr           = base;
+		desc.code_size_bytes     = h->shader_size;
+		desc.scratch_size_dwords = h->scratch_size_dw_per_thread;
+		for (uint32_t i = 0; i < h->num_sh_registers; ++i) {
+			const uint32_t off = h->sh_registers[i].offset;
+			const uint32_t val = h->sh_registers[i].value;
+			if (off == Pm4::COMPUTE_PGM_RSRC1) {
+				desc.float_mode = (val >> Pm4::COMPUTE_PGM_RSRC1_FLOAT_MODE_SHIFT) & Pm4::COMPUTE_PGM_RSRC1_FLOAT_MODE_MASK;
+				desc.dx10_clamp = ((val >> Pm4::COMPUTE_PGM_RSRC1_DX10_CLAMP_SHIFT) & Pm4::COMPUTE_PGM_RSRC1_DX10_CLAMP_MASK) != 0u;
+			} else if (off == Pm4::COMPUTE_PGM_RSRC2) {
+				desc.user_sgpr      = (val >> Pm4::COMPUTE_PGM_RSRC2_USER_SGPR_SHIFT) & Pm4::COMPUTE_PGM_RSRC2_USER_SGPR_MASK;
+				desc.tgid_x_en      = ((val >> Pm4::COMPUTE_PGM_RSRC2_TGID_X_EN_SHIFT) & Pm4::COMPUTE_PGM_RSRC2_TGID_X_EN_MASK) != 0u;
+				desc.tgid_y_en      = ((val >> Pm4::COMPUTE_PGM_RSRC2_TGID_Y_EN_SHIFT) & Pm4::COMPUTE_PGM_RSRC2_TGID_Y_EN_MASK) != 0u;
+				desc.tgid_z_en      = ((val >> Pm4::COMPUTE_PGM_RSRC2_TGID_Z_EN_SHIFT) & Pm4::COMPUTE_PGM_RSRC2_TGID_Z_EN_MASK) != 0u;
+				desc.tg_size_en     = ((val >> Pm4::COMPUTE_PGM_RSRC2_TG_SIZE_EN_SHIFT) & Pm4::COMPUTE_PGM_RSRC2_TG_SIZE_EN_MASK) != 0u;
+				desc.tidig_comp_cnt = (val >> Pm4::COMPUTE_PGM_RSRC2_TIDIG_COMP_CNT_SHIFT) & Pm4::COMPUTE_PGM_RSRC2_TIDIG_COMP_CNT_MASK;
+				desc.lds_size       = (val >> Pm4::COMPUTE_PGM_RSRC2_LDS_SIZE_SHIFT) & Pm4::COMPUTE_PGM_RSRC2_LDS_SIZE_MASK;
+			} else if (off == Pm4::COMPUTE_NUM_THREAD_X) {
+				desc.num_thread_x = val;
+			} else if (off == Pm4::COMPUTE_NUM_THREAD_Y) {
+				desc.num_thread_y = val;
+			} else if (off == Pm4::COMPUTE_NUM_THREAD_Z) {
+				desc.num_thread_z = val;
+			}
+		}
+		if (desc.num_thread_x > 0) {
+			const size_t words = h->shader_size / sizeof(uint32_t);
+			desc.code.resize(words);
+			std::memcpy(desc.code.data(), const_cast<const void*>(static_cast<const volatile void*>(code)), words * sizeof(uint32_t));
+			NotifyEarlyComputeShader(std::move(desc));
+		}
+	}
+
 	*dst = h;
 
 	dbg_dump_shader(h);

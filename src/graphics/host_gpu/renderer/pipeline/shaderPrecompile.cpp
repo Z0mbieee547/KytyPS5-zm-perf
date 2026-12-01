@@ -1808,6 +1808,7 @@ ShaderPrecompiler::ShaderPrecompiler(GraphicContext& graphics, vk::PipelineCache
 	// The null share journal: the records are fixed now (m_stages is node-based).
 	const bool seed_disk = m_disk != nullptr && ShaderReuseDiskMode() == 1 && ShaderReuseOnDemand();
 	for (const auto& record: m_compute_records) {
+		m_early_known_hashes.insert(record.shader_hash);
 		const uint64_t program = ProgramKey(RecordIdentity(record));
 		m_program_records[program].push_back(&record);
 		if (seed_disk) {
@@ -1902,6 +1903,21 @@ void ShaderPrecompiler::Start(uint32_t requested_threads) {
 		    },
 		    arg));
 	}
+	if (EarlyComputeEnabled() && !Config::PrecompileOnly()) {
+		uint32_t early_threads = 2u;
+		if (const char* v = std::getenv("KYTY_EARLY_COMPUTE_THREADS"); v != nullptr && v[0] != '\0') {
+			early_threads = static_cast<uint32_t>(std::clamp(std::atoi(v), 1, 4));
+		}
+		for (uint32_t i = 0; i < early_threads; i++) {
+			auto* arg = new WorkerArg {this, i};
+			m_early_workers.push_back(SpawnWorkerThread(
+			    [](void* p) {
+				    std::unique_ptr<WorkerArg> owned(static_cast<WorkerArg*>(p));
+				    owned->self->EarlyComputeWorker(owned->index);
+			    },
+			    arg));
+		}
+	}
 }
 
 void ShaderPrecompiler::RequestStop() {
@@ -1910,12 +1926,28 @@ void ShaderPrecompiler::RequestStop() {
 		m_stop = true;
 	}
 	m_done.notify_all();
+	{
+		std::lock_guard lock(m_early_mutex);
+		m_early_stop = true;
+	}
+	m_early_cv.notify_all();
 }
 
 void ShaderPrecompiler::Stop() {
 	RequestStop();
 	for (auto& worker: m_workers) {
 		JoinWorkerThread(worker);
+	}
+	for (auto& worker: m_early_workers) {
+		JoinWorkerThread(worker);
+	}
+	m_early_workers.clear();
+	if (const uint32_t queued = m_early_queued.load(std::memory_order_relaxed); queued > 0) {
+		std::fprintf(stderr, "EARLY_COMPUTE summary: queued=%u compiled=%u warmed=%u skipped=%u\n",
+		             queued, m_early_compiled.load(std::memory_order_relaxed),
+		             m_early_warmed.load(std::memory_order_relaxed),
+		             m_early_skipped.load(std::memory_order_relaxed));
+		std::fflush(stderr);
 	}
 }
 
@@ -3393,6 +3425,198 @@ void PrecompileWarmList::WriteLocked(uint64_t cache_payload_bytes) const {
 		}
 	}
 }
+
+bool ShaderPrecompiler::EarlyComputeEnabled() {
+	static const bool enabled = [] {
+		const char* v = std::getenv("KYTY_EARLY_COMPUTE_COMPILE");
+		return v == nullptr || v[0] != '0';
+	}();
+	return enabled;
+}
+
+void ShaderPrecompiler::EnqueueEarlyCompute(EarlyComputeShaderDesc&& desc) {
+	if (!EarlyComputeEnabled() || Config::PrecompileOnly() || desc.code.empty() || desc.num_thread_x == 0) {
+		return;
+	}
+	const uint64_t shader_hash = PrecompileCodeHash(desc.code, {});
+	{
+		std::lock_guard lock(m_early_mutex);
+		if (m_early_stop) return;
+		if (!m_early_known_hashes.insert(shader_hash).second) return;
+		m_early_queue.push_back(EarlyComputeJob {.shader_hash = shader_hash, .desc = std::move(desc)});
+		m_early_queued.fetch_add(1, std::memory_order_relaxed);
+	}
+	m_early_cv.notify_one();
+}
+
+void ShaderPrecompiler::EarlyComputeWorker(uint32_t index) {
+	g_background_thread = true;
+	Common::Thread::SetCurrentName(fmt::format("Thread_EarlyCompute{}", index).c_str());
+	LowerCurrentThreadPriority();
+	for (;;) {
+		while (Busy()) {
+			std::unique_lock lock(m_early_mutex);
+			if (m_early_stop) return;
+			m_early_cv.wait_for(lock, std::chrono::milliseconds(100), [this] { return m_early_stop; });
+			if (m_early_stop) return;
+		}
+		EarlyComputeJob job;
+		{
+			std::unique_lock lock(m_early_mutex);
+			m_early_cv.wait(lock, [this] { return m_early_stop || !m_early_queue.empty(); });
+			if (m_early_stop) return;
+			job = std::move(m_early_queue.front());
+			m_early_queue.pop_front();
+		}
+		LowerCurrentThreadPriority();
+		CompileEarlyCompute(job);
+	}
+}
+
+void ShaderPrecompiler::CompileEarlyCompute(const EarlyComputeJob& job) {
+	const auto& desc = job.desc;
+	static const std::string skip_list = Common::EnvRead::SkipCsHashes();
+	if (!skip_list.empty()) {
+		char hex[17];
+		std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(job.shader_hash));
+		if (skip_list.find(hex) != std::string::npos) {
+			m_early_skipped.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+	}
+
+	ShaderComputeInputInfo input {};
+	input.host_subgroup_size  = m_graphics.SupportsComputeWave64() ? 64u : 32u;
+	input.threads_num[0]      = desc.num_thread_x;
+	input.threads_num[1]      = std::max(desc.num_thread_y, 1u);
+	input.threads_num[2]      = std::max(desc.num_thread_z, 1u);
+	input.lds_size_dwords     = desc.lds_size * 128u;
+	input.lds_storage         = input.lds_size_dwords * 4u >
+	    m_graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize;
+	input.scratch_size_dwords = desc.scratch_size_dwords;
+	input.float_mode          = desc.float_mode;
+	input.dx10_clamp          = desc.dx10_clamp;
+	input.group_id[0]         = desc.tgid_x_en;
+	input.group_id[1]         = desc.tgid_y_en;
+	input.group_id[2]         = desc.tgid_z_en;
+	input.wave_size           = desc.wave_size;
+	input.thread_ids_num      = desc.tidig_comp_cnt + 1u;
+	input.tg_size_en          = desc.tg_size_en;
+	input.workgroup_register  = desc.user_sgpr;
+
+	std::vector<uint32_t> zero_user_data(desc.user_sgpr, 0u);
+	ShaderStageInputInfo  stage_input {};
+	stage_input.compute = &input;
+
+	ShaderRecompiler::CompileOptions options;
+	options.stage              = ShaderType::Compute;
+	options.shader_hash        = job.shader_hash;
+	options.user_data          = zero_user_data;
+	options.emit_debug_info    = Config::GraphicsDebugDumpEnabled();
+	options.native_ray_tracing = RayTracing::NativeTraversals();
+	options.ray_stats          = options.native_ray_tracing && Config::RayTracingStatsEnabled();
+	options.rt_oracle          = options.native_ray_tracing ? Config::RayTracingOracle() : 0u;
+	options.dump_label         = StageLabel(ShaderType::Compute);
+	options.input_info         = stage_input;
+	SetStageCompileOptions(options);
+	static const auto profile = ShaderCompileProfile(m_graphics);
+	options.profile           = &profile;
+
+	const auto begin = std::chrono::steady_clock::now();
+	std::vector<uint32_t>                    spirv;
+	ShaderRecompiler::IR::CompiledShaderInfo program_info;
+	try {
+		Common::ScopedSoftExit soft_exit;
+		auto source = ShaderRecompiler::PrepareShaderSource(desc.code, options);
+		if (!source.calls.empty() || source.unsupported_call_pc != UINT32_MAX) {
+			m_early_skipped.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+		for (const auto& inst: source.decoded.instructions) {
+			if (inst.opcode == ShaderRecompiler::Decoder::Opcode::UNKNOWN ||
+			    inst.opcode == ShaderRecompiler::Decoder::Opcode::UNSUPPORTED) {
+				m_early_skipped.fetch_add(1, std::memory_order_relaxed);
+				return;
+			}
+		}
+
+		auto translated   = ShaderRecompiler::TranslateProgram(source.decoded, options);
+		const auto& tinfo = translated.program.info;
+		ShaderRecompiler::IR::ResourceSpecialization spec;
+		spec.buffers.resize(tinfo.buffers.size());
+		spec.images.resize(tinfo.images.size());
+		for (size_t i = 0; i < tinfo.images.size(); ++i) {
+			const auto& src_img = tinfo.images[i];
+			auto&       dst_img = spec.images[i];
+			dst_img.numeric_class = src_img.numeric_class != Prospero::TextureNumericClass::Unsupported
+			                            ? src_img.numeric_class
+			                            : Prospero::TextureNumericClass::Float;
+			dst_img.dimension     = src_img.dimension != ShaderRecompiler::Decoder::ImageDimension::Unknown
+			                            ? src_img.dimension
+			                            : ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+			dst_img.cube                   = src_img.cube;
+			dst_img.bindless               = src_img.bindless;
+			dst_img.bindless_stride_dwords = src_img.bindless_stride_dwords;
+			dst_img.heap                   = src_img.heap;
+			if (!ShaderRecompiler::Spirv::ImageConversionEmittable(src_img, dst_img.conversion_format)) {
+				m_early_skipped.fetch_add(1, std::memory_order_relaxed);
+				return;
+			}
+		}
+		spec.samplers.resize(tinfo.samplers.size());
+
+		auto compiled = ShaderRecompiler::CompileProgram(std::move(translated), options, spec, 0u);
+		if (compiled.spirv.empty()) {
+			m_early_skipped.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+		spirv        = std::move(compiled.spirv);
+		program_info = std::move(compiled.program).TakeCompiledInfo();
+	} catch (const Common::SoftExitException&) {
+		m_early_skipped.fetch_add(1, std::memory_order_relaxed);
+		return;
+	} catch (...) {
+		m_early_skipped.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+	if (m_graphics.bindless_layout == nullptr &&
+	    std::ranges::any_of(program_info.info.images, &ShaderRecompiler::IR::ImageResource::bindless)) {
+		m_early_skipped.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+	vk::ShaderModule module = TryCompileSPV(spirv, m_graphics.device);
+	if (module == nullptr) {
+		m_early_skipped.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+
+	const ShaderRecompiler::IR::ResourceSnapshot resources {};
+	input.stage = {.program = &program_info, .resources = &resources};
+	PipelineCache::Pipeline pipeline;
+	const auto              create_begin = std::chrono::steady_clock::now();
+	CreatePipelineInternal(m_graphics, pipeline, input, module, m_driver_cache);
+	const auto create_ms =
+	    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - create_begin).count();
+	const bool created = pipeline.pipeline != nullptr;
+	if (pipeline.pipeline != nullptr) m_graphics.device.destroyPipeline(pipeline.pipeline, nullptr);
+	if (pipeline.pipeline_layout != nullptr) m_graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
+	if (pipeline.descriptor_set_layout != nullptr) m_graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
+	m_graphics.device.destroyShaderModule(module, nullptr);
+
+	m_early_compiled.fetch_add(1, std::memory_order_relaxed);
+	if (created && create_ms >= 10.0) {
+		m_created.fetch_add(1, std::memory_order_relaxed);
+		m_early_warmed.fetch_add(1, std::memory_order_relaxed);
+	}
+	const auto total_ms =
+	    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+	if (create_ms >= 200.0) {
+		std::fprintf(stderr, "EARLY_COMPUTE hash=0x%016llx driver_ms=%.0f total_ms=%.0f spirv_words=%zu\n",
+		             static_cast<unsigned long long>(job.shader_hash), create_ms, total_ms, spirv.size());
+		std::fflush(stderr);
+	}
+}
+
 
 } // namespace Libs::Graphics
 

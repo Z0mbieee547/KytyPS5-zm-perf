@@ -24,6 +24,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <deque>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -263,6 +264,8 @@ public:
 	ShaderPrecompiler& operator=(const ShaderPrecompiler&) = delete;
 
 	[[nodiscard]] static bool Enabled();
+	[[nodiscard]] static bool EarlyComputeEnabled();
+	void                      EnqueueEarlyCompute(EarlyComputeShaderDesc&& desc);
 	// KYTY_SHADER_PRECOMPILE_GRAPHICS=0: graphics pipelines are neither recorded nor compiled (default: they are,
 	// with KYTY_SHADER_PRECOMPILE=1).
 	[[nodiscard]] static bool GraphicsEnabled();
@@ -360,6 +363,12 @@ private:
 	// `stage_jobs`: the shader reuse, the stage-only jobs (queued after all others).
 	void LoadGraphics(const std::unordered_set<uint64_t>& skipped, std::vector<Job>& jobs, std::vector<Job>& stage_jobs);
 	void Worker(uint32_t index);
+	struct EarlyComputeJob {
+		uint64_t               shader_hash = 0;
+		EarlyComputeShaderDesc desc;
+	};
+	void EarlyComputeWorker(uint32_t index);
+	void CompileEarlyCompute(const EarlyComputeJob& job);
 	// `key`: the record's key. `need_module`: false for a warm job's permutation (no pipeline is made from it).
 	bool CompileModule(const PrecompileStageRecord& record, uint64_t key, bool need_module, vk::ShaderModule& module,
 	                   ShaderRecompiler::IR::CompiledShaderInfo& info, size_t& spirv_words);
@@ -437,6 +446,18 @@ private:
 	// decompressed SPIR-V and ResourcePlans in host RAM once persisted in _PipelineCache/<title>.reuse.
 	std::unordered_map<uint64_t, const PrecompileStageRecord*> m_disk_records;
 	std::unordered_map<uint64_t, const PrecompileStageRecord*> m_disk_program_records;
+
+	// Early background compute compilation on AgcCreateShader (KYTY_EARLY_COMPUTE_COMPILE):
+	mutable std::mutex             m_early_mutex;
+	std::condition_variable        m_early_cv;
+	std::unordered_set<uint64_t>   m_early_known_hashes;
+	std::deque<EarlyComputeJob>    m_early_queue;
+	std::vector<void*>             m_early_workers;
+	bool                           m_early_stop = false;
+	std::atomic<uint32_t>          m_early_queued {0};
+	std::atomic<uint32_t>          m_early_compiled {0};
+	std::atomic<uint32_t>          m_early_warmed {0};
+	std::atomic<uint32_t>          m_early_skipped {0};
 };
 
 } // namespace Libs::Graphics
