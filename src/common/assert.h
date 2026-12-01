@@ -31,17 +31,6 @@ void DbgExit(int status);
 // FATAL_ABORT with the call stack (FATAL_FRAMES) before the process ends; without them it ends silently (0xC0000409).
 void InstallAbortReporters();
 
-// Speculative background thread guard: while active on the current thread, EXIT / EXIT_IF /
-// EXIT_NOT_IMPLEMENTED throw SoftExitException instead of terminating the process.
-struct SoftExitException {};
-class ScopedSoftExit {
-public:
-	ScopedSoftExit();
-	~ScopedSoftExit();
-	ScopedSoftExit(const ScopedSoftExit&)            = delete;
-	ScopedSoftExit& operator=(const ScopedSoftExit&) = delete;
-};
-
 } // namespace Common
 
 #define EXIT_HALT() (Common::DbgExit(321), 1)

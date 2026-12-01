@@ -1060,13 +1060,35 @@ struct SystemOverlay::Impl {
 		ImFont*     body      = ui_font != nullptr ? ui_font : ImGui::GetFont();
 		const auto  name_dim  = brand->CalcTextSizeA(name_size, std::numeric_limits<float>::max(), 0.0f, name);
 		const auto  stage_dim = body->CalcTextSizeA(body_size, std::numeric_limits<float>::max(), 0.0f, stage.c_str());
-		const float block_h   = 38.0f * s + gap + 20.0f * s;
+		const float bar_w     = 320.0f * s;
+		const float bar_h     = 6.0f * s;
+		const float bar_gap   = 14.0f * s;
+		const float block_h   = 38.0f * s + gap + 20.0f * s + bar_gap + bar_h;
 		float       y         = centre.y - block_h * 0.5f;
 		draw->AddText(brand, name_size, {centre.x - name_dim.x * 0.5f, y}, a(0x17, 0x15, 0x13, 1.0f), name);
 		y += 38.0f * s + gap;
-		(void)value; // the progress itself is the corner badge's
 		draw->AddText(body, body_size, {centre.x - stage_dim.x * 0.5f, y + (20.0f * s - stage_dim.y) * 0.5f},
 		              a(0x6f, 0x6a, 0x62, 1.0f), stage.c_str());
+		y += 20.0f * s + bar_gap;
+		const ImVec2 bar_pos {centre.x - bar_w * 0.5f, y};
+		const bool   determinate = ShaderPrecompiler::Enabled() && progress.started && !progress.done && progress.queued > 0;
+		if (determinate) {
+			DrawGoldBar(draw, bar_pos, {bar_w, bar_h}, value, alpha);
+		} else {
+			// Smooth animated gold activity sweep so startup/cache loading is visibly alive and never looks frozen.
+			const double elapsed = std::chrono::duration<double>(now - badge_epoch).count();
+			const float  phase   = static_cast<float>(std::fmod(elapsed * 0.65, 1.0));
+			const float  radius  = std::min(bar_h * 0.5f, 6.0f);
+			const auto   o       = static_cast<int>(255.0f * alpha);
+			draw->AddRectFilled(bar_pos, {bar_pos.x + bar_w, bar_pos.y + bar_h}, IM_COL32(0x6f, 0x6a, 0x62, o / 2), radius);
+			const float seg_w = bar_w * 0.30f;
+			const float travel = bar_w + seg_w;
+			const float x0 = std::clamp(bar_pos.x - seg_w + phase * travel, bar_pos.x, bar_pos.x + bar_w);
+			const float x1 = std::clamp(bar_pos.x + phase * travel, bar_pos.x, bar_pos.x + bar_w);
+			if (x1 > x0) {
+				draw->AddRectFilled({x0, bar_pos.y}, {x1, bar_pos.y + bar_h}, IM_COL32(0xe0, 0xa5, 0x26, o), radius);
+			}
+		}
 		// Version, 12 px, 48 px from the bottom.
 		const char* version     = "v0.1";
 		const float small_size  = 12.0f * s;
