@@ -5,7 +5,7 @@
 
 ## 1. Current Baseline & Build Workflow
 
-- **Repository**: https://github.com/akshay-kamloo/KytyPS5-zm-perf (branch main)
+- **Repository**: https://github.com/Z0mbieee547/KytyPS5-zm-perf (branch main)
 - **Verified Stable Gameplay Tag**: stable-2026-12-02-v2 (8e13493f), followed by the zm-perf branding and launcher version cleanup (44e219b9).
 - **Reference Test Hardware**: NVIDIA GeForce RTX 5070 (12 GB) + Intel Core Ultra 7 270K Plus on Windows 11, Vulkan 1.3.
 - **Build Toolchain**: Ninja + clang-cl + lld-link + sccache + ThinLTO (KYTY_ENABLE_THINLTO=ON) + optional LLVM IR PGO (KYTY_PGO_MODE=USE).

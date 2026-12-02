@@ -1,5 +1,5 @@
 
-- **Report a problem:** [Issues](https://github.com/akshay-kamloo/KytyPS5-zm-perf/issues): attach the zip from the launcher's
+- **Report a problem:** [Issues](https://github.com/Z0mbieee547/KytyPS5-zm-perf/issues): attach the zip from the launcher's
   Advanced → Export bug report.
 - **Developers:** [CONTRIBUTING.md](../CONTRIBUTING.md), [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md),
   [docs/FIXES.md](../docs/FIXES.md), [docs/PERFORMANCE.md](../docs/PERFORMANCE.md).
