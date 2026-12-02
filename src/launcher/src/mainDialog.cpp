@@ -1163,6 +1163,13 @@ void MainDialogPrivate::LoadSettingsPages() {
 
 	m_ui->graphics_tessellation->setChecked(info->tessellation_enabled);
 	m_ui->graphics_dlss_fg->setChecked(info->dlss_fg_enabled);
+	if (m_ui->graphics_recommended_preset != nullptr && m_ui->graphics_recommended_preset->count() == 0) {
+		const QSignalBlocker block_preset(m_ui->graphics_recommended_preset);
+		m_ui->graphics_recommended_preset->addItem(tr("Normal (Safe)"), 0);
+		m_ui->graphics_recommended_preset->addItem(tr("Max (Highest Safe)"), 1);
+		m_ui->graphics_recommended_preset->setCurrentIndex(0);
+		m_ui->graphics_recommended_preset->setToolTip(tr("Normal: balanced safe VRAM & RAM limits for everyday play.\nMax: highest safe RAM & GPU VRAM budgets (close background apps or use a game booster first)."));
+	}
 	m_ui->graphics_dlss_mult->clear();
 	m_ui->graphics_dlss_mult->addItem(tr("2x (RTX 40/50)"), 2);
 	m_ui->graphics_dlss_mult->addItem(tr("3x (RTX 50)"), 3);
@@ -1330,34 +1337,38 @@ void MainDialogPrivate::ApplyRecommendedSettings() {
 		rec_res = Configuration::Resolution::R2560X1440;
 	}
 
+	const bool max_mode = m_ui->graphics_recommended_preset != nullptr &&
+	                      m_ui->graphics_recommended_preset->currentData().toInt() == 1;
+
 	// VRAM budget & headroom tuned to prevent Windows WDDM VRAM paging cliffs
-	int rec_vram_mb       = 0;
-	int rec_headroom_pct  = 15;
+	int rec_vram_mb      = 0;
+	int rec_headroom_pct = max_mode ? 8 : 15;
 	if (vram_mib >= 20480ULL) {
-		rec_vram_mb      = 0;     // Auto on 24 GB+ GPUs
-		rec_headroom_pct = 10;
+		rec_vram_mb      = 0;                       // Auto on 24 GB+ GPUs
+		rec_headroom_pct = max_mode ? 5 : 10;
 	} else if (vram_mib >= 14336ULL) {
-		rec_vram_mb      = 13312; // 13 GiB cap on 16 GB GPUs
-		rec_headroom_pct = 10;
+		rec_vram_mb      = max_mode ? 14848 : 13312; // 14.5 GiB (Max) vs 13 GiB (Normal) on 16 GB GPUs
+		rec_headroom_pct = max_mode ? 6 : 10;
 	} else if (vram_mib >= 10240ULL) {
-		rec_vram_mb      = 9728;  // 9.5 GiB cap on 12 GB GPUs (safe below ~10.9 GiB Windows budget)
-		rec_headroom_pct = 12;
+		rec_vram_mb      = max_mode ? 10752 : 9728;  // 10.5 GiB (Max) vs 9.5 GiB (Normal) on 12 GB GPUs
+		rec_headroom_pct = max_mode ? 6 : 12;
 	} else if (vram_mib >= 7168ULL) {
-		rec_vram_mb      = 6400;  // 6.25 GiB cap on 8 GB GPUs
-		rec_headroom_pct = 15;
+		rec_vram_mb      = max_mode ? 7168 : 6400;   // 7 GiB (Max) vs 6.25 GiB (Normal) on 8 GB GPUs
+		rec_headroom_pct = max_mode ? 8 : 15;
 	}
 
-	// RAM shader cache budget (leave comfortable headroom for OS + game commit)
-	int rec_ram_cache_mb = 2048;
+	// RAM shader cache budget
+	int rec_ram_cache_mb = max_mode ? 4096 : 2048;
 	if (ram_gib >= 48ULL) {
-		rec_ram_cache_mb = 12288;
+		rec_ram_cache_mb = max_mode ? 16384 : 12288;
 	} else if (ram_gib >= 28ULL) {
-		rec_ram_cache_mb = 8192;
+		rec_ram_cache_mb = max_mode ? 12288 : 8192;
 	} else if (ram_gib >= 20ULL) {
-		rec_ram_cache_mb = 4096;
+		rec_ram_cache_mb = max_mode ? 8192 : 4096;
 	}
 
-	const int rec_threads = std::clamp(cores - std::max(2, cores / 6), 2, 24);
+	const int rec_threads = max_mode ? std::clamp(cores - 2, 2, 24)
+	                                 : std::clamp(cores - std::max(2, cores / 6), 2, 24);
 
 	info->gpu_index                  = -1;
 	info->screen_resolution          = rec_res;
@@ -1395,7 +1406,7 @@ void MainDialogPrivate::ApplyRecommendedSettings() {
 	       "  System RAM: %2\n"
 	       "  CPU Threads: %3\n"
 	       "  Display: %4x%5\n\n"
-	       "Applied recommended settings:\n"
+	       "Applied preset: %14\n"
 	       "  Resolution: %6 (Fullscreen, Mailbox)\n"
 	       "  DLSS Frame Generation: %7\n"
 	       "  Wave32 Compute: %8 | Fast-First Compute: %9\n"
@@ -1415,8 +1426,13 @@ void MainDialogPrivate::ApplyRecommendedSettings() {
 	        .arg(vram_str)
 	        .arg(rec_headroom_pct)
 	        .arg(rec_ram_cache_mb)
-	        .arg(rec_threads);
-	QMessageBox::information(m_main_dialog, tr("Recommended Settings Applied"), summary);
+	        .arg(rec_threads)
+	        .arg(max_mode ? tr("Max (Highest Safe Memory)") : tr("Normal (Safe)"));
+	QString full_summary = summary;
+	if (max_mode) {
+		full_summary += tr("\n\nAdvice (Max Mode):\nClose background apps using RAM/VRAM (browsers, Overwolf, Discord hardware acceleration, Steam overlays, recorders) or run a game booster to free memory before launching.");
+	}
+	QMessageBox::information(m_main_dialog, tr("Recommended Settings Applied"), full_summary);
 }
 
 // First start "Choose game folder" and Advanced "Game folder: Change...".

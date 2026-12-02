@@ -671,10 +671,11 @@
 <property name="maximumSize"><size><width>280</width><height>16777215</height></size></property><property name="text"><string>Recommended settings</string></property><property name="textStyle" stdset="0"><string notr="true">Body/Strong</string></property></widget></item>
 <item><layout class="QVBoxLayout" name="rowRecommendedControl"><property name="spacing"><number>8</number></property>
 <item><layout class="QHBoxLayout" name="rowRecommendedButtonLine"><property name="spacing"><number>12</number></property>
+<item><widget class="QComboBox" name="graphics_recommended_preset"><property name="minimumSize"><size><width>220</width><height>40</height></size></property><property name="maximumSize"><size><width>220</width><height>40</height></size></property><property name="select" stdset="0"><bool>true</bool></property><property name="textStyle" stdset="0"><string notr="true">Body/Default</string></property></widget></item>
 <item><widget class="QPushButton" name="graphics_recommended_button"><property name="text"><string>Apply Recommended Settings</string></property><property name="kind" stdset="0"><string notr="true">secondary</string></property><property name="textStyle" stdset="0"><string notr="true">Body/Strong</string></property></widget></item>
 <item><spacer name="rowRecommendedSpacer"><property name="orientation"><enum>Qt::Horizontal</enum></property><property name="sizeHint" stdset="0"><size><width>40</width><height>20</height></size></property></spacer></item>
 </layout></item>
-<item><widget class="QLabel" name="row_recommended_description"><property name="text"><string>Detects your GPU, VRAM, CPU, RAM, and display, then calculates and applies the best balanced Display, Graphics, and Shaders settings for this PC.</string></property>
+<item><widget class="QLabel" name="row_recommended_description"><property name="text"><string>Normal uses safe balanced settings for everyday play. Max uses the highest safe RAM &amp; GPU VRAM budgets — close background GPU/RAM apps or use a game booster before launching.</string></property>
 <property name="wordWrap"><bool>true</bool></property><property name="textStyle" stdset="0"><string notr="true">Body/Description</string></property><property name="tone" stdset="0"><string notr="true">secondary</string></property></widget></item>
 </layout></item></layout></item>
 <item><widget class="QFrame" name="row_recommended_divider"><property name="divider" stdset="0"><bool>true</bool></property></widget></item>
