@@ -329,6 +329,9 @@ void ConfigurationEditDialog::Init(const Configuration& info) {
 	if (m_fast_first_compute_check != nullptr) {
 		m_fast_first_compute_check->setChecked(info.compute_fast_first_enabled);
 	}
+	if (m_vram_budget_spin != nullptr) m_vram_budget_spin->setValue(std::clamp(info.vram_budget_mb, 0, 32768));
+	if (m_vram_headroom_spin != nullptr) m_vram_headroom_spin->setValue(std::clamp(info.vram_headroom_pct, 5, 40));
+	if (m_ram_cache_spin != nullptr) m_ram_cache_spin->setValue(std::clamp(info.ram_shader_cache_mb, 512, 16384));
 }
 
 void ConfigurationEditDialog::InitGameDirectories() {
@@ -437,6 +440,18 @@ void ConfigurationEditDialog::InitDlssGroup() {
 	perf_row2->addWidget(m_fast_first_compute_check);
 	perf_row2->addStretch(1);
 	vbox->addLayout(perf_row2);
+	auto* mem_row = new QHBoxLayout;
+	m_vram_budget_spin = new QSpinBox(m_dlss_group);
+	m_vram_budget_spin->setRange(0, 32768); m_vram_budget_spin->setSingleStep(256); m_vram_budget_spin->setSpecialValueText(tr("Auto")); m_vram_budget_spin->setSuffix(tr(" MiB"));
+	m_vram_headroom_spin = new QSpinBox(m_dlss_group);
+	m_vram_headroom_spin->setRange(5, 40); m_vram_headroom_spin->setSuffix(tr(" %"));
+	m_ram_cache_spin = new QSpinBox(m_dlss_group);
+	m_ram_cache_spin->setRange(512, 16384); m_ram_cache_spin->setSingleStep(512); m_ram_cache_spin->setSuffix(tr(" MiB"));
+	mem_row->addWidget(new QLabel(tr("VRAM Limit:"), m_dlss_group)); mem_row->addWidget(m_vram_budget_spin);
+	mem_row->addWidget(new QLabel(tr("Headroom:"), m_dlss_group)); mem_row->addWidget(m_vram_headroom_spin);
+	mem_row->addWidget(new QLabel(tr("RAM Cache:"), m_dlss_group)); mem_row->addWidget(m_ram_cache_spin);
+	mem_row->addStretch(1);
+	vbox->addLayout(mem_row);
 
 	m_ui->gridLayout->addWidget(m_dlss_group, 2, 0, 1, 2);
 
@@ -630,6 +645,9 @@ void ConfigurationEditDialog::save() {
 	if (m_fast_first_compute_check != nullptr) {
 		m_info.compute_fast_first_enabled = m_fast_first_compute_check->isChecked();
 	}
+	if (m_vram_budget_spin != nullptr) m_info.vram_budget_mb = m_vram_budget_spin->value();
+	if (m_vram_headroom_spin != nullptr) m_info.vram_headroom_pct = m_vram_headroom_spin->value();
+	if (m_ram_cache_spin != nullptr) m_info.ram_shader_cache_mb = m_ram_cache_spin->value();
 
 	emit accept();
 }

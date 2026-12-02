@@ -127,6 +127,9 @@ public:
 	bool                   wave32_compute_enabled      = false;
 	bool                   gpl_enabled                 = false;
 	bool                   compute_fast_first_enabled  = true;
+	int                    vram_budget_mb              = 11264;
+	int                    vram_headroom_pct           = 15;
+	int                    ram_shader_cache_mb         = 4096;
 	bool                   tessellation_enabled        = true;
 	// --perf-overlay for the game: the performance panel shown from the start (F2 hides or shows it, Shift+F2 its
 	// details).
@@ -169,6 +172,9 @@ public:
 		wave32_compute_enabled      = other.wave32_compute_enabled;
 		gpl_enabled                 = other.gpl_enabled;
 		compute_fast_first_enabled  = other.compute_fast_first_enabled;
+		vram_budget_mb              = other.vram_budget_mb;
+		vram_headroom_pct           = other.vram_headroom_pct;
+		ram_shader_cache_mb         = other.ram_shader_cache_mb;
 		tessellation_enabled        = other.tessellation_enabled;
 		overlay_enabled             = other.overlay_enabled;
 		trophy_enabled              = other.trophy_enabled;
@@ -224,6 +230,9 @@ public:
 		KYTY_CFG_SET(wave32_compute_enabled);
 		KYTY_CFG_SET(gpl_enabled);
 		KYTY_CFG_SET(compute_fast_first_enabled);
+		KYTY_CFG_SET(vram_budget_mb);
+		KYTY_CFG_SET(vram_headroom_pct);
+		KYTY_CFG_SET(ram_shader_cache_mb);
 		s->setValue("readback_default_v016", true); // the one-time switch below is done
 		KYTY_CFG_SET(tessellation_enabled);
 		KYTY_CFG_SET(overlay_enabled);
@@ -277,6 +286,9 @@ public:
 		KYTY_CFG_GET(wave32_compute_enabled);
 		KYTY_CFG_GET(gpl_enabled);
 		compute_fast_first_enabled = s->value("compute_fast_first_enabled", compute_fast_first_enabled).toBool();
+		vram_budget_mb             = std::clamp(s->value("vram_budget_mb", vram_budget_mb).toInt(), 0, 32768);
+		vram_headroom_pct          = std::clamp(s->value("vram_headroom_pct", vram_headroom_pct).toInt(), 5, 40);
+		ram_shader_cache_mb        = std::clamp(s->value("ram_shader_cache_mb", ram_shader_cache_mb).toInt(), 512, 16384);
 		// v0.1.6: the read-back of GPU-written linear images is on by default (players: faces that stayed missing appear with
 		// it; the town walk costs ~1.7% fps). Settings saved before keep the old default "false", so it is switched on once;
 		// a choice saved after that is kept.
