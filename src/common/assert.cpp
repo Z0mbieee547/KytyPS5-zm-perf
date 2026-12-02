@@ -42,6 +42,7 @@ static void PrintFatalFrames() {
 }
 
 static int DbgReport(const char* title, std::string_view text, const char* file, int line) {
+	std::fprintf(stderr, "FATAL_ERROR %s:%d: %.*s\n", file, line, static_cast<int>(text.size()), text.data());
 	PrintFatalFrames();
 	Log::WriteFatal(BuildFatalReport(title, text, file, line));
 	Subsystems::EmergencyShutdownActive();
@@ -58,6 +59,7 @@ int DbgNotImplementedHandler(const char* expr, const char* file, int line) {
 }
 
 int DbgExitHandler(const char* file, int line, std::string_view text) {
+	std::fprintf(stderr, "FATAL_ERROR %s:%d: %.*s\n", file, line, static_cast<int>(text.size()), text.data());
 	PrintFatalFrames();
 	Log::WriteFatal(BuildFatalReport("--- Error ---", text, file, line));
 	return 1;

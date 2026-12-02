@@ -661,7 +661,16 @@ Swapchain::Status Swapchain::AcquireNextImage(CommandScheduler& scheduler) {
 		case vk::Result::eErrorSurfaceLostKHR:
 			LOGF("vkAcquireNextImageKHR returned vk::Result::eErrorSurfaceLostKHR\n");
 			return Status::SurfaceLost;
-		default: EXIT("vkAcquireNextImageKHR failed: %s\n", vk::to_string(result).c_str());
+		case vk::Result::eTimeout:
+		case vk::Result::eNotReady:
+			std::fprintf(stderr, "vkAcquireNextImageKHR recoverable result: %s\n", vk::to_string(result).c_str());
+			return Status::Recreate;
+		default:
+			if (static_cast<int32_t>(result) == -1000255000) { // VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT
+				std::fprintf(stderr, "vkAcquireNextImageKHR fullscreen exclusive lost, recreating swapchain\n");
+				return Status::Recreate;
+			}
+			EXIT("vkAcquireNextImageKHR failed: %s\n", vk::to_string(result).c_str());
 	}
 	EXIT_IF(m_image_index >= m_images.size());
 	return Status::Success;
@@ -1014,7 +1023,12 @@ Swapchain::Status Swapchain::Present() {
 		case vk::Result::eErrorSurfaceLostKHR:
 			LOGF("vkQueuePresentKHR returned vk::Result::eErrorSurfaceLostKHR\n");
 			return Status::SurfaceLost;
-		default: EXIT("vkQueuePresentKHR failed: %s\n", vk::to_string(result).c_str());
+		default:
+			if (static_cast<int32_t>(result) == -1000255000) { // VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT
+				std::fprintf(stderr, "vkQueuePresentKHR fullscreen exclusive lost, recreating swapchain\n");
+				return Status::Recreate;
+			}
+			EXIT("vkQueuePresentKHR failed: %s\n", vk::to_string(result).c_str());
 	}
 	m_frame_index = (m_frame_index + 1u) % static_cast<uint32_t>(m_images.size());
 	return Status::Success;
