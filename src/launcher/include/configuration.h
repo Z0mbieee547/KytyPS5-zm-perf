@@ -126,6 +126,7 @@ public:
 	QString                streamline_dir;
 	bool                   wave32_compute_enabled      = false;
 	bool                   gpl_enabled                 = false;
+	bool                   compute_fast_first_enabled  = true;
 	bool                   tessellation_enabled        = true;
 	// --perf-overlay for the game: the performance panel shown from the start (F2 hides or shows it, Shift+F2 its
 	// details).
@@ -167,6 +168,7 @@ public:
 		streamline_dir              = other.streamline_dir;
 		wave32_compute_enabled      = other.wave32_compute_enabled;
 		gpl_enabled                 = other.gpl_enabled;
+		compute_fast_first_enabled  = other.compute_fast_first_enabled;
 		tessellation_enabled        = other.tessellation_enabled;
 		overlay_enabled             = other.overlay_enabled;
 		trophy_enabled              = other.trophy_enabled;
@@ -221,6 +223,7 @@ public:
 		KYTY_CFG_SET(streamline_dir);
 		KYTY_CFG_SET(wave32_compute_enabled);
 		KYTY_CFG_SET(gpl_enabled);
+		KYTY_CFG_SET(compute_fast_first_enabled);
 		s->setValue("readback_default_v016", true); // the one-time switch below is done
 		KYTY_CFG_SET(tessellation_enabled);
 		KYTY_CFG_SET(overlay_enabled);
@@ -273,6 +276,7 @@ public:
 		KYTY_CFG_GET(streamline_dir);
 		KYTY_CFG_GET(wave32_compute_enabled);
 		KYTY_CFG_GET(gpl_enabled);
+		compute_fast_first_enabled = s->value("compute_fast_first_enabled", compute_fast_first_enabled).toBool();
 		// v0.1.6: the read-back of GPU-written linear images is on by default (players: faces that stayed missing appear with
 		// it; the town walk costs ~1.7% fps). Settings saved before keep the old default "false", so it is switched on once;
 		// a choice saved after that is kept.

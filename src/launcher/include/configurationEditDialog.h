@@ -51,6 +51,7 @@ private:
 	QLabel*                      m_dlss_status_label      = nullptr;
 	QCheckBox*                   m_wave32_compute_check   = nullptr;
 	QCheckBox*                   m_gpl_check              = nullptr;
+	QCheckBox*                   m_fast_first_compute_check = nullptr;
 	bool                         m_global_settings        = false;
 
 protected:
