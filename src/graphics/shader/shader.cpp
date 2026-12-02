@@ -135,6 +135,11 @@ void SetEarlyComputeShaderCallback(EarlyComputeShaderCallback cb) {
 }
 
 void NotifyEarlyComputeShader(EarlyComputeShaderDesc&& desc) {
+	static const bool enabled = [] {
+		const char* v = std::getenv("KYTY_EARLY_COMPUTE_COMPILE");
+		return v != nullptr && v[0] == '1';
+	}();
+	if (!enabled) return;
 	EarlyComputeShaderCallback cb;
 	{
 		std::scoped_lock lock(g_early_compute_mutex);
