@@ -7,7 +7,7 @@ constexpr char FORK_VERSION[] = "";
 
 // The fork's GitHub repository (no trailing slash): the About "Source code" button opens it and the bug report opens
 // <address>/issues/new after saving the zip. Empty: the button is hidden and the bug report only saves the zip.
-constexpr char FORK_REPOSITORY_URL[] = "https://github.com/zm-perf/KytyPS5-zm-perf";
+constexpr char FORK_REPOSITORY_URL[] = "https://github.com/akshay-kamloo/KytyPS5-zm-perf";
 
 // The GitHub API address of the fork's latest release, "https://api.github.com/repos/<owner>/<repo>/releases/latest".
 // Empty: the update check is off (the upstream KytyPS5 feeds announce upstream releases, not the fork's). Fill it in

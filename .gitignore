@@ -9,3 +9,9 @@ _PipelineCache/
 TOOLS.local.md
 streamline/
 nvidia-sdk/
+tools/ghidra-yotei.ps1
+*.kyhints
+*.profdata
+*.profraw
+*.dmp
+*.log
