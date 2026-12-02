@@ -1,0 +1,27 @@
+1 VERSIONINFO
+ FILEVERSION 0,3,0,0
+ PRODUCTVERSION 0,3,0,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS 0x00040004L
+ FILETYPE 0x00000001L
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "KytyPS5 zm-perf"
+            VALUE "FileDescription", "KytyPS5 zm-perf Launcher"
+            VALUE "FileVersion", "0.3.0.0"
+            VALUE "InternalName", "launcher"
+            VALUE "OriginalFilename", "launcher.exe"
+            VALUE "ProductName", "KytyPS5 zm-perf"
+            VALUE "ProductVersion", "0.3.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
