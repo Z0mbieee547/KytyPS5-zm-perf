@@ -329,6 +329,7 @@ void ConfigurationEditDialog::Init(const Configuration& info) {
 	if (m_fast_first_compute_check != nullptr) {
 		m_fast_first_compute_check->setChecked(info.compute_fast_first_enabled);
 	}
+	if (m_ir_dom_loads_check != nullptr) m_ir_dom_loads_check->setChecked(info.ir_dom_loads_enabled);
 	if (m_vram_budget_spin != nullptr) m_vram_budget_spin->setValue(std::clamp(info.vram_budget_mb, 0, 32768));
 	if (m_vram_headroom_spin != nullptr) m_vram_headroom_spin->setValue(std::clamp(info.vram_headroom_pct, 5, 40));
 	if (m_ram_cache_spin != nullptr) m_ram_cache_spin->setValue(std::clamp(info.ram_shader_cache_mb, 512, 16384));
@@ -438,6 +439,9 @@ void ConfigurationEditDialog::InitDlssGroup() {
 	    "then compiles the full-speed optimized pipeline on background threads and swaps it in automatically.\n"
 	    "Recommended ON for NVIDIA GPUs (KYTY_PIPELINE_FAST_FIRST_COMPUTE=1)."));
 	perf_row2->addWidget(m_fast_first_compute_check);
+	m_ir_dom_loads_check = new QCheckBox(tr("Dominated Buffer Load Reuse (IR)"), m_dlss_group);
+	m_ir_dom_loads_check->setToolTip(tr("Reuses identical read-only buffer loads across dominated IR blocks (KYTY_PERF_IR_DOM_LOADS=1). Default OFF."));
+	perf_row2->addWidget(m_ir_dom_loads_check);
 	perf_row2->addStretch(1);
 	vbox->addLayout(perf_row2);
 	auto* mem_row = new QHBoxLayout;
@@ -645,6 +649,7 @@ void ConfigurationEditDialog::save() {
 	if (m_fast_first_compute_check != nullptr) {
 		m_info.compute_fast_first_enabled = m_fast_first_compute_check->isChecked();
 	}
+	if (m_ir_dom_loads_check != nullptr) m_info.ir_dom_loads_enabled = m_ir_dom_loads_check->isChecked();
 	if (m_vram_budget_spin != nullptr) m_info.vram_budget_mb = m_vram_budget_spin->value();
 	if (m_vram_headroom_spin != nullptr) m_info.vram_headroom_pct = m_vram_headroom_spin->value();
 	if (m_ram_cache_spin != nullptr) m_info.ram_shader_cache_mb = m_ram_cache_spin->value();
