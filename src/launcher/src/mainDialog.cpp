@@ -1140,6 +1140,9 @@ void MainDialogPrivate::LoadSettingsPages() {
 	const QSignalBlocker block_wave32(m_ui->graphics_wave32);
 	const QSignalBlocker block_gpl(m_ui->graphics_gpl);
 	const QSignalBlocker block_fast_first_compute(m_ui->graphics_fast_first_compute);
+	const QSignalBlocker block_vram_budget(m_ui->graphics_vram_budget_mb);
+	const QSignalBlocker block_vram_headroom(m_ui->graphics_vram_headroom_pct);
+	const QSignalBlocker block_ram_cache(m_ui->graphics_ram_cache_mb);
 
 	m_ui->display_resolution->clear();
 	for (const auto& resolution: EnumToList<Configuration::Resolution>()) {
@@ -1166,6 +1169,9 @@ void MainDialogPrivate::LoadSettingsPages() {
 	m_ui->graphics_wave32->setChecked(info->wave32_compute_enabled);
 	m_ui->graphics_gpl->setChecked(info->gpl_enabled);
 	m_ui->graphics_fast_first_compute->setChecked(info->compute_fast_first_enabled);
+	m_ui->graphics_vram_budget_mb->setValue(std::clamp(info->vram_budget_mb, 0, 32768));
+	m_ui->graphics_vram_headroom_pct->setValue(std::clamp(info->vram_headroom_pct, 5, 40));
+	m_ui->graphics_ram_cache_mb->setValue(std::clamp(info->ram_shader_cache_mb, 512, 16384));
 
 	m_ui->graphics_dlss_fg->setToolTip(tr(
 	    "Uses NVIDIA AI to generate extra frames between rendered frames (RTX 40/50 GPUs).\n"
@@ -1186,6 +1192,15 @@ void MainDialogPrivate::LoadSettingsPages() {
 	    "On cold compute shader misses, builds a quick unoptimized pipeline immediately so gameplay does not freeze,\n"
 	    "then compiles the full-speed optimized pipeline on background threads and swaps it in automatically.\n"
 	    "Recommended ON for NVIDIA GPUs (KYTY_PIPELINE_FAST_FIRST_COMPUTE=1)."));
+	m_ui->graphics_vram_budget_mb->setToolTip(tr(
+	    "Hard VRAM threshold cap in MiB (KYTY_VRAM_BUDGET_MB). Set to 0 (Auto) to follow live GPU budget minus headroom.\n"
+	    "Effective GC target = min(VRAM cap, live driver budget * (100 - headroom)%)."));
+	m_ui->graphics_vram_headroom_pct->setToolTip(tr(
+	    "Percentage of live GPU VRAM budget kept free before texture eviction starts (KYTY_VRAM_HEADROOM_PCT, 5-40%).\n"
+	    "Default 15%. Lowering to 5-8% lets the emulator keep more textures resident in spare VRAM."));
+	m_ui->graphics_ram_cache_mb->setToolTip(tr(
+	    "System RAM limit in MiB for the in-memory translated shader reuse store (KYTY_PERF_SHADER_REUSE_MB, 512-16384).\n"
+	    "Default 4096 MiB. Raising to 8192-12288 MiB on 32 GB+ RAM avoids evicting translated shaders."));
 	const auto& gpus = HostInfo::Gpus();
 	m_ui->graphics_gpu->clear();
 	const int automatic = HostInfo::ResolveGpuIndex(-1);
@@ -1239,6 +1254,12 @@ void MainDialogPrivate::ConnectSettingsPages() {
 	        [apply](bool checked) { apply([checked](Configuration& info) { info.gpl_enabled = checked; }); });
 	connect(m_ui->graphics_fast_first_compute, &QCheckBox::toggled, this,
 	        [apply](bool checked) { apply([checked](Configuration& info) { info.compute_fast_first_enabled = checked; }); });
+	connect(m_ui->graphics_vram_budget_mb, qOverload<int>(&QSpinBox::valueChanged), this,
+	        [apply](int value) { apply([value](Configuration& info) { info.vram_budget_mb = value; }); });
+	connect(m_ui->graphics_vram_headroom_pct, qOverload<int>(&QSpinBox::valueChanged), this,
+	        [apply](int value) { apply([value](Configuration& info) { info.vram_headroom_pct = value; }); });
+	connect(m_ui->graphics_ram_cache_mb, qOverload<int>(&QSpinBox::valueChanged), this,
+	        [apply](int value) { apply([value](Configuration& info) { info.ram_shader_cache_mb = value; }); });
 }
 
 // First start "Choose game folder" and Advanced "Game folder: Change...".
@@ -1802,6 +1823,9 @@ QProcessEnvironment MainDialogPrivate::GameEnvironment(const Configuration& info
 	}
 	env.insert(QStringLiteral("KYTY_PIPELINE_FAST_FIRST_COMPUTE"),
 	           info.compute_fast_first_enabled ? QStringLiteral("1") : QStringLiteral("0"));
+	env.insert(QStringLiteral("KYTY_VRAM_BUDGET_MB"), QString::number(std::clamp(info.vram_budget_mb, 0, 32768)));
+	env.insert(QStringLiteral("KYTY_VRAM_HEADROOM_PCT"), QString::number(std::clamp(info.vram_headroom_pct, 5, 40)));
+	env.insert(QStringLiteral("KYTY_PERF_SHADER_REUSE_MB"), QString::number(std::clamp(info.ram_shader_cache_mb, 512, 16384)));
 	// The Mods page's emulator-setting mods: an enabled plan entry with an "env" object (no memory writes).
 	if (QFile plan(Cheats::PlanPath(info.title_id)); plan.open(QIODevice::ReadOnly)) {
 		for (const auto& value: QJsonDocument::fromJson(plan.readAll()).object().value(QStringLiteral("mods")).toArray()) {

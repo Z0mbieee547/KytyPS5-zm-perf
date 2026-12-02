@@ -6,6 +6,7 @@
 #include <QStringList>
 class QByteArray;
 class QCheckBox;
+class QSpinBox;
 class QComboBox;
 class QGroupBox;
 class QLabel;
@@ -52,6 +53,9 @@ private:
 	QCheckBox*                   m_wave32_compute_check   = nullptr;
 	QCheckBox*                   m_gpl_check              = nullptr;
 	QCheckBox*                   m_fast_first_compute_check = nullptr;
+	QSpinBox*                    m_vram_budget_spin         = nullptr;
+	QSpinBox*                    m_vram_headroom_spin       = nullptr;
+	QSpinBox*                    m_ram_cache_spin           = nullptr;
 	bool                         m_global_settings        = false;
 
 protected:
