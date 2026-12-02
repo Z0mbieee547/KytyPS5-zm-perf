@@ -1142,6 +1142,7 @@ void MainDialogPrivate::LoadSettingsPages() {
 	const QSignalBlocker block_gpl(m_ui->graphics_gpl);
 	const QSignalBlocker block_fast_first_compute(m_ui->graphics_fast_first_compute);
 	const QSignalBlocker block_ir_dom_loads(m_ui->graphics_ir_dom_loads);
+	const QSignalBlocker block_zero_debug(m_ui->graphics_zero_debug);
 	const QSignalBlocker block_vram_budget(m_ui->graphics_vram_budget_mb);
 	const QSignalBlocker block_vram_headroom(m_ui->graphics_vram_headroom_pct);
 	const QSignalBlocker block_ram_cache(m_ui->graphics_ram_cache_mb);
@@ -1179,6 +1180,7 @@ void MainDialogPrivate::LoadSettingsPages() {
 	m_ui->graphics_gpl->setChecked(info->gpl_enabled);
 	m_ui->graphics_fast_first_compute->setChecked(info->compute_fast_first_enabled);
 	m_ui->graphics_ir_dom_loads->setChecked(info->ir_dom_loads_enabled);
+	m_ui->graphics_zero_debug->setChecked(info->zero_debug_mode_enabled);
 	m_ui->graphics_vram_budget_mb->setValue(std::clamp(info->vram_budget_mb, 0, 32768));
 	m_ui->graphics_vram_headroom_pct->setValue(std::clamp(info->vram_headroom_pct, 5, 40));
 	m_ui->graphics_ram_cache_mb->setValue(std::clamp(info->ram_shader_cache_mb, 512, 16384));
@@ -1202,6 +1204,7 @@ void MainDialogPrivate::LoadSettingsPages() {
 	    "On cold compute shader misses, builds a quick unoptimized pipeline immediately so gameplay does not freeze,\n"
 	    "then compiles the full-speed optimized pipeline on background threads and swaps it in automatically.\n"
 	    "Recommended ON for NVIDIA GPUs (KYTY_PIPELINE_FAST_FIRST_COMPUTE=1)."));
+	m_ui->graphics_zero_debug->setToolTip(tr("0 Debug Mode (KYTY_ZERO_DEBUG=1): disables validation, perf overlay, profiler, RenderDoc, trace vars, and Streamline/runtime debug logging to maximize FPS. Default OFF."));
 	m_ui->graphics_ir_dom_loads->setToolTip(tr(
 	    "Reuses identical read-only buffer loads across dominated IR blocks (KYTY_PERF_IR_DOM_LOADS=1).\n"
 	    "Never reuses writable/atomic/coherent buffers and invalidates on barriers, stores, or loop headers.\n"
@@ -1270,6 +1273,8 @@ void MainDialogPrivate::ConnectSettingsPages() {
 	        [apply](bool checked) { apply([checked](Configuration& info) { info.compute_fast_first_enabled = checked; }); });
 	connect(m_ui->graphics_ir_dom_loads, &QCheckBox::toggled, this,
 	        [apply](bool checked) { apply([checked](Configuration& info) { info.ir_dom_loads_enabled = checked; }); });
+	connect(m_ui->graphics_zero_debug, &QCheckBox::toggled, this,
+	        [apply](bool checked) { apply([checked](Configuration& info) { info.zero_debug_mode_enabled = checked; }); });
 	connect(m_ui->graphics_vram_budget_mb, qOverload<int>(&QSpinBox::valueChanged), this,
 	        [apply](int value) { apply([value](Configuration& info) { info.vram_budget_mb = value; }); });
 	connect(m_ui->graphics_vram_headroom_pct, qOverload<int>(&QSpinBox::valueChanged), this,
@@ -1721,7 +1726,8 @@ static QStringList CreateEmulatorArgs(const Configuration& info) {
 	if (info.hide_cursor_enabled) {
 		args << "--hide-cursor";
 	}
-	if (info.overlay_enabled) {
+	const bool zero_debug = info.zero_debug_mode_enabled;
+	if (info.overlay_enabled && !zero_debug) {
 		args << "--perf-overlay";
 	}
 	args << "--readback-linear-images" << BoolArg(info.readback_linear_images);
@@ -1733,16 +1739,16 @@ static QStringList CreateEmulatorArgs(const Configuration& info) {
 	args << (info.tessellation_enabled ? "--tessellation" : "--no-tessellation");
 	args << "--vblank-frequency" << QString::number(info.vblank_frequency);
 	args << "--console-language" << QString::number(info.console_language);
-	args << "--vulkan-validation" << BoolArg(info.vulkan_validation_enabled);
-	args << "--shader-validation" << BoolArg(info.shader_validation_enabled);
+	args << "--vulkan-validation" << BoolArg(!zero_debug && info.vulkan_validation_enabled);
+	args << "--shader-validation" << BoolArg(!zero_debug && info.shader_validation_enabled);
 	args << "--shader-optimization-type" << EnumToText(info.shader_optimization_type);
-	args << "--shader-log-direction" << EnumToText(info.shader_log_direction);
+	args << "--shader-log-direction" << (zero_debug ? QStringLiteral("Silent") : EnumToText(info.shader_log_direction));
 	args << "--shader-log-folder" << info.shader_log_folder;
-	args << "--command-buffer-dump" << BoolArg(info.command_buffer_dump_enabled);
+	args << "--command-buffer-dump" << BoolArg(!zero_debug && info.command_buffer_dump_enabled);
 	args << "--command-buffer-dump-folder" << info.command_buffer_dump_folder;
-	args << "--printf-direction" << EnumToText(info.printf_direction);
+	args << "--printf-direction" << (zero_debug ? QStringLiteral("Silent") : EnumToText(info.printf_direction));
 	args << "--printf-output-file" << info.printf_output_file;
-	if (info.profiler_enabled) {
+	if (info.profiler_enabled && !zero_debug) {
 		args << "--profile";
 	}
 	args << "--spirv-debug-printf" << "false";
@@ -1755,7 +1761,7 @@ static QStringList CreateEmulatorArgs(const Configuration& info) {
 	for (const auto& binding: info.host_input_mapping) {
 		args << "--keymap" << binding;
 	}
-	if (info.renderdoc_enabled) {
+	if (info.renderdoc_enabled && !zero_debug) {
 		args << "--rd";
 	}
 
@@ -1995,6 +2001,16 @@ QProcessEnvironment MainDialogPrivate::GameEnvironment(const Configuration& info
 	}
 	env.insert(QStringLiteral("KYTY_PIPELINE_FAST_FIRST_COMPUTE"),
 	           info.compute_fast_first_enabled ? QStringLiteral("1") : QStringLiteral("0"));
+	if (info.zero_debug_mode_enabled) {
+		env.insert(QStringLiteral("KYTY_ZERO_DEBUG"), QStringLiteral("1"));
+		env.insert(QStringLiteral("VK_LOADER_DEBUG"), QStringLiteral("none"));
+		env.remove(QStringLiteral("KYTY_TRACE_PERF"));
+		env.remove(QStringLiteral("KYTY_TRACE_FRAMETIME"));
+		env.remove(QStringLiteral("KYTY_TRACE_SLOW_FRAMES"));
+		env.remove(QStringLiteral("KYTY_TRACE_STARTUP"));
+		env.remove(QStringLiteral("KYTY_TRACE_VK_LABELS"));
+		env.remove(QStringLiteral("KYTY_DLSS_VERBOSE"));
+	}
 	if (info.ir_dom_loads_enabled) {
 		env.insert(QStringLiteral("KYTY_PERF_IR_DOM_LOADS"), QStringLiteral("1"));
 	}

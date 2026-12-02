@@ -1,3 +1,4 @@
+#include "common/envRead.h"
 #include "graphics/presentation/streamlineDlss.h"
 
 
@@ -466,8 +467,13 @@ bool InitBeforeVulkan(PFN_vkGetInstanceProcAddr& get_instance_proc_addr, bool fo
 	SlPreferences      pref {};
 	pref.pathsToPlugins    = plugin_paths;
 	pref.numPathsToPlugins = 1;
-	pref.logMessageCallback = &SlLogCallback;
-	if ((std::getenv("KYTY_DLSS_VERBOSE") != nullptr && std::getenv("KYTY_DLSS_VERBOSE")[0] == '1')) pref.logLevel = 2;
+	if (Common::EnvRead::ZeroDebug()) {
+		pref.logLevel           = 0; // sl::LogLevel::eOff
+		pref.logMessageCallback = nullptr;
+	} else {
+		pref.logMessageCallback = &SlLogCallback;
+		if ((std::getenv("KYTY_DLSS_VERBOSE") != nullptr && std::getenv("KYTY_DLSS_VERBOSE")[0] == '1')) pref.logLevel = 2;
+	}
 	pref.featuresToLoad    = features;
 	pref.numFeaturesToLoad = 3;
 	pref.applicationId     = 231313132u;
@@ -842,7 +848,7 @@ void OnAfterPresent() {
 			g_sl.dlssg_status   = st.status;
 		}
 		if ((g_sl.frame_index % 120u) == 0u) {
-			std::fprintf(stderr, "DLSS_FG status: app_frames=%u presented_last=%u total_presented=%llu mult=%ux status=%u\n",
+			if (!Common::EnvRead::ZeroDebug()) std::fprintf(stderr, "DLSS_FG status: app_frames=%u presented_last=%u total_presented=%llu mult=%ux status=%u\n",
 			             g_sl.frame_index, pres,
 			             static_cast<unsigned long long>(g_sl.total_presented), g_sl.target_mult, st.status);
 		}

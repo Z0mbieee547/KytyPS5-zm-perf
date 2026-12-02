@@ -76,7 +76,17 @@ namespace Common::EnvRead {
 	return range;
 }
 
+// KYTY_ZERO_DEBUG=1 (opt-in, default off): disables runtime diagnostic/perf logging & Streamline log callbacks.
+[[nodiscard]] inline bool ZeroDebug() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_ZERO_DEBUG");
+		return value != nullptr && value[0] == '1';
+	}();
+	return on;
+}
+
 [[nodiscard]] inline bool Perf() {
+	if (ZeroDebug()) return false;
 	const char* value = std::getenv("KYTY_TRACE_PERF");
 	return value != nullptr && value[0] == '1';
 }
@@ -85,7 +95,7 @@ namespace Common::EnvRead {
 // KYTY_TRACE_PERF=1; without it the run log keeps the start-up lines and the first lines of each event, not a line
 // every few seconds (the release log grew ~3 KB/s in play). Read once.
 [[nodiscard]] inline bool PerfLines() {
-	static const bool on = Perf();
+	static const bool on = !ZeroDebug() && Perf();
 	return on;
 }
 
