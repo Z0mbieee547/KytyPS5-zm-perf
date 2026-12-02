@@ -175,6 +175,36 @@ uint32_t LoadImageDescriptor(EmitterState& state, uint32_t resource, uint32_t mi
 	return image;
 }
 
+static bool CacheStaticSamplersEnabled() {
+	static const bool enabled = [] {
+		const char* v = std::getenv("KYTY_SPIRV_CACHE_STATIC_SAMPLERS");
+		return v == nullptr || v[0] != '0';
+	}();
+	return enabled;
+}
+
+void PreloadStaticSamplers(EmitterState& state) {
+	state.cached_static_samplers.clear();
+	if (!CacheStaticSamplersEnabled() || state.sampler_variable == 0u ||
+	    state.program.info.samplers.empty()) {
+		return;
+	}
+	for (uint32_t s = 0; s < static_cast<uint32_t>(state.program.info.samplers.size()); ++s) {
+		const auto& info = state.program.info.samplers[s];
+		// Only cache static, non-indirect samplers (array_index == 0); leave GPU-selected/dynamic samplers untouched.
+		if (info.indirect_resources.size() >= 2u ||
+		    info.indirect_root != IR::SamplerResource::NoIndirectSampler) {
+			continue;
+		}
+		const auto pointer = DescriptorElementPointer(
+		    state, state.sampler_pointer_type, state.sampler_variable, ConstantU32(state, s),
+		    IR::DescriptorBindingKind::Samplers, s, "sampler descriptor array was not emitted");
+		const auto sampler_id = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, state.sampler_type, sampler_id, pointer);
+		state.cached_static_samplers.emplace(s, sampler_id);
+	}
+}
+
 uint32_t LoadSamplerDescriptor(EmitterState& state, uint32_t sampler, uint32_t array_index) {
 	if (sampler >= state.program.info.samplers.size()) {
 		ExitDescriptorBindingFailure(state, IR::DescriptorBindingKind::Samplers, sampler,
@@ -182,6 +212,12 @@ uint32_t LoadSamplerDescriptor(EmitterState& state, uint32_t sampler, uint32_t a
 	}
 	if (array_index == 0u && state.program.info.samplers[sampler].indirect_resources.size() >= 2u) {
 		EXIT("GPU-selected sampler %u requires its runtime key\n", sampler);
+	}
+	if (array_index == 0u) {
+		if (const auto it = state.cached_static_samplers.find(sampler);
+		    it != state.cached_static_samplers.end()) {
+			return it->second;
+		}
 	}
 	const auto pointer = DescriptorElementPointer(
 	    state, state.sampler_pointer_type, state.sampler_variable,

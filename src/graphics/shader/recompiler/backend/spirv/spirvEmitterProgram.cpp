@@ -1183,6 +1183,7 @@ void EmitProgram(EmitterState& state) {
 		                                     ConstantU32(state, LdsDwordCount(state)));
 	}
 	EmitMemoryOffsets(state);
+	PreloadStaticSamplers(state);
 	EmitPairInitialize(state);
 	if (state.objprim_output_variable != 0) {
 		EmitObjprimIdOutput(state);

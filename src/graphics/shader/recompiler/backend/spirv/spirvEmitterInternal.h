@@ -267,6 +267,7 @@ struct EmitterState {
 	std::array<ImageDefinition, IR::ImageBindingCount> images {};
 	std::array<ImageDefinition, IR::ImageBindingCount> heap_images {};
 	uint32_t                   sampler_variable                      = 0;
+	std::unordered_map<uint32_t, uint32_t> cached_static_samplers;
 	uint32_t                   sampler_type                          = 0;
 	uint32_t                   sampler_pointer_type                  = 0;
 	uint32_t                   main_func                             = 0;
@@ -509,6 +510,7 @@ uint32_t ImageDescriptorPointer(EmitterState& state, uint32_t resource, uint32_t
 uint32_t LoadImageDescriptor(EmitterState& state, uint32_t resource, uint32_t mip = 0,
                              uint32_t array_index = 0);
 
+void     PreloadStaticSamplers(EmitterState& state);
 uint32_t LoadSamplerDescriptor(EmitterState& state, uint32_t sampler, uint32_t array_index = 0);
 uint32_t LoadSamplerDescriptorAt(EmitterState& state, uint32_t sampler, uint32_t slot);
 // The descriptor array slot of a resource of that binding kind: buffers and images carry their descriptor_index,
