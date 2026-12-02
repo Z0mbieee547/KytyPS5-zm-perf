@@ -28,6 +28,7 @@
 #include "graphics/host_gpu/renderer/pipeline/blendMapping.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderPrecompile.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineBinaryCache.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineFastFirst.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/rayTracing.h"
@@ -1732,6 +1733,166 @@ void AppendNativeRayTracingKey(ShaderType stage, std::vector<uint32_t>& key, boo
 	}
 }
 
+class PipelineCache::FastFirstComputeWorkers {
+public:
+	struct Job {
+		uint64_t           program_id      = 0;
+		vk::ShaderModule   compute_module  = nullptr;
+		vk::PipelineLayout pipeline_layout = nullptr;
+		bool               uses_gds        = false;
+		uint32_t           wave_size       = 0;
+		uint64_t           shader_hash     = 0;
+		vk::Pipeline       expected_fast   = nullptr;
+	};
+
+	FastFirstComputeWorkers(GraphicContext& graphics, vk::PipelineCache driver_cache, PipelineFastFirst::Config cfg)
+	    : m_graphics(graphics), m_driver_cache(driver_cache), m_cfg(cfg) {
+		m_threads.reserve(m_cfg.threads);
+		for (uint32_t i = 0; i < m_cfg.threads; ++i) m_threads.emplace_back([this] { WorkerLoop(); });
+		std::fprintf(stderr, "PIPELINE_FAST_FIRST_COMPUTE enabled=1 threads=%u max_pending=%u retire_s=%u drain_s=%u\n",
+		             m_cfg.threads, m_cfg.max_pending, m_cfg.retire_seconds, m_cfg.drain_seconds);
+		std::fflush(stderr);
+	}
+	~FastFirstComputeWorkers() { Stop(); }
+
+	[[nodiscard]] bool CanAccept() const noexcept {
+		return !m_stopping.load(std::memory_order_acquire) &&
+		       m_pending_count.load(std::memory_order_relaxed) < m_cfg.max_pending;
+	}
+	bool Enqueue(const Job& job) {
+		std::unique_lock lock(m_mutex);
+		if (m_stop || m_draining) return false;
+		m_in_flight.insert(job.program_id);
+		m_jobs.push_back(job);
+		m_pending_count.fetch_add(1, std::memory_order_relaxed);
+		m_counters.bg_enqueued.fetch_add(1, std::memory_order_relaxed);
+		lock.unlock();
+		m_cv.notify_one();
+		return true;
+	}
+	[[nodiscard]] bool IsPending(uint64_t program_id) {
+		std::scoped_lock lock(m_mutex);
+		return m_in_flight.find(program_id) != m_in_flight.end();
+	}
+	void TakeReady(std::vector<PipelineFastFirst::ReadyItem<vk::Pipeline>>& out) {
+		std::scoped_lock lock(m_mutex);
+		if (!m_ready.empty()) out.swap(m_ready);
+	}
+	void RetireFastHandle(vk::Pipeline handle) {
+		if (handle == nullptr) return;
+		m_retired.Push(handle, std::chrono::steady_clock::now());
+		m_counters.retired_queued.fetch_add(1, std::memory_order_relaxed);
+	}
+	void DrainExpiredRetired() {
+		const size_t n = m_retired.DrainExpired(std::chrono::steady_clock::now(),
+		                                        std::chrono::seconds(m_cfg.retire_seconds),
+		                                        [d = m_graphics.device](vk::Pipeline h) {
+			                                        if (h != nullptr) d.destroyPipeline(h, nullptr);
+		                                        });
+		if (n != 0) m_counters.retired_destroyed.fetch_add(n, std::memory_order_relaxed);
+	}
+	PipelineFastFirst::Counters& Counters() noexcept { return m_counters; }
+	void Stop();
+
+private:
+	void WorkerLoop();
+
+	GraphicContext&                                         m_graphics;
+	vk::PipelineCache                                       m_driver_cache = nullptr;
+	PipelineFastFirst::Config                               m_cfg {};
+	PipelineFastFirst::Counters                             m_counters {};
+	std::mutex                                              m_mutex;
+	std::condition_variable                                 m_cv;
+	std::deque<Job>                                         m_jobs;
+	std::unordered_set<uint64_t>                            m_in_flight;
+	std::vector<PipelineFastFirst::ReadyItem<vk::Pipeline>> m_ready;
+	PipelineFastFirst::RetireList<vk::Pipeline>             m_retired;
+	std::vector<std::thread>                                m_threads;
+	std::atomic<uint32_t>                                   m_pending_count {0};
+	std::atomic<bool>                                       m_stopping {false};
+	bool                                                    m_stop = false, m_draining = false, m_stopped = false;
+	std::chrono::steady_clock::time_point                   m_drain_deadline {};
+};
+
+void PipelineCache::FastFirstComputeWorkers::Stop() {
+	{
+		std::scoped_lock lock(m_mutex);
+		if (m_stopped) return;
+		m_stopped = true;
+		m_stopping.store(true, std::memory_order_release);
+		m_draining       = true;
+		m_drain_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(m_cfg.drain_seconds);
+		if (m_cfg.drain_seconds == 0u) {
+			m_stop = true;
+			for (const auto& j: m_jobs) m_in_flight.erase(j.program_id);
+			m_pending_count.fetch_sub(static_cast<uint32_t>(m_jobs.size()), std::memory_order_relaxed);
+			m_jobs.clear();
+		}
+	}
+	m_cv.notify_all();
+	for (auto& t: m_threads) if (t.joinable()) t.join();
+	m_threads.clear();
+	std::vector<PipelineFastFirst::ReadyItem<vk::Pipeline>> leftover;
+	{ std::scoped_lock lock(m_mutex); leftover.swap(m_ready); }
+	for (const auto& item: leftover) {
+		if (item.optimized != nullptr) {
+			m_graphics.device.destroyPipeline(item.optimized, nullptr);
+			m_counters.discarded.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+	const size_t dr = m_retired.DrainAll([d = m_graphics.device](vk::Pipeline h) {
+		if (h != nullptr) d.destroyPipeline(h, nullptr);
+	});
+	if (dr != 0) m_counters.retired_destroyed.fetch_add(dr, std::memory_order_relaxed);
+	std::fprintf(stderr,
+	             "PIPELINE_FAST_FIRST_COMPUTE summary cache_hits=%llu fast=%llu bg_enqueued=%llu bg_done=%llu "
+	             "bg_fail=%llu swapped=%llu discarded=%llu retired_queued=%llu retired_destroyed=%llu "
+	             "backpressure_sync=%llu\n",
+	             static_cast<unsigned long long>(m_counters.cache_hits.load(std::memory_order_relaxed)),
+	             static_cast<unsigned long long>(m_counters.fast_created.load(std::memory_order_relaxed)),
+	             static_cast<unsigned long long>(m_counters.bg_enqueued.load(std::memory_order_relaxed)),
+	             static_cast<unsigned long long>(m_counters.bg_completed.load(std::memory_order_relaxed)),
+	             static_cast<unsigned long long>(m_counters.bg_failed.load(std::memory_order_relaxed)),
+	             static_cast<unsigned long long>(m_counters.swapped.load(std::memory_order_relaxed)),
+	             static_cast<unsigned long long>(m_counters.discarded.load(std::memory_order_relaxed)),
+	             static_cast<unsigned long long>(m_counters.retired_queued.load(std::memory_order_relaxed)),
+	             static_cast<unsigned long long>(m_counters.retired_destroyed.load(std::memory_order_relaxed)),
+	             static_cast<unsigned long long>(m_counters.backpressure_sync.load(std::memory_order_relaxed)));
+	std::fflush(stderr);
+}
+
+void PipelineCache::FastFirstComputeWorkers::WorkerLoop() {
+	for (;;) {
+		Job job {};
+		{
+			std::unique_lock lock(m_mutex);
+			m_cv.wait(lock, [this] { return !m_jobs.empty() || m_stop || m_draining; });
+			if (m_stop) break;
+			if (m_draining && (m_jobs.empty() || std::chrono::steady_clock::now() >= m_drain_deadline)) {
+				for (const auto& d: m_jobs) m_in_flight.erase(d.program_id);
+				m_pending_count.fetch_sub(static_cast<uint32_t>(m_jobs.size()), std::memory_order_relaxed);
+				m_jobs.clear();
+				break;
+			}
+			job = m_jobs.front();
+			m_jobs.pop_front();
+		}
+		vk::Pipeline opt = CreateComputeOptimizedPipelineBackground(
+		    m_graphics, job.compute_module, job.pipeline_layout, job.uses_gds, job.wave_size, job.shader_hash, m_driver_cache);
+		{
+			std::scoped_lock lock(m_mutex);
+			m_in_flight.erase(job.program_id);
+			m_pending_count.fetch_sub(1, std::memory_order_relaxed);
+			if (opt != nullptr) {
+				m_counters.bg_completed.fetch_add(1, std::memory_order_relaxed);
+				m_ready.push_back(PipelineFastFirst::ReadyItem<vk::Pipeline> {job.program_id, job.expected_fast, opt});
+			} else {
+				m_counters.bg_failed.fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+	}
+}
+
 PipelineCache::PipelineCache(GraphicContext&                         graphics,
                              ShaderRecompiler::IR::ImageHeapSource* image_heap)
     : m_graphics(graphics), m_program_cache(std::make_unique<ProgramCache>(graphics, image_heap)) {
@@ -1783,6 +1944,12 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 			});
 		}
 	}
+	if (!Config::PrecompileOnly()) {
+		const auto ff_cfg = PipelineFastFirst::LoadConfig(m_graphics.GetPhysicalDeviceProperties().vendorID);
+		if (ff_cfg.enabled) {
+			m_fast_first_compute = std::make_unique<FastFirstComputeWorkers>(m_graphics, m_driver_cache, ff_cfg);
+		}
+	}
 }
 
 // The renderer is complete once the GPU thread asks for a pipeline (the bindless table is built after this cache).
@@ -1828,6 +1995,7 @@ void PipelineCache::StopBackgroundCompiles() {
 	m_table_workers_stopped = true;
 	SetEarlyComputeShaderCallback(nullptr);
 	if (m_precompiler != nullptr) m_precompiler->Stop();
+	if (m_fast_first_compute != nullptr) m_fast_first_compute->Stop();
 }
 
 // --precompile-only: one PRECOMPILE_* line on stdout (the launcher reads them), flushed at once.
@@ -1962,6 +2130,7 @@ PipelineCache::~PipelineCache() {
 	SetEarlyComputeShaderCallback(nullptr);
 	m_program_cache->precompiler = nullptr;
 	m_precompiler.reset();
+	m_fast_first_compute.reset();
 	PipelineBinaryCache::Flush();
 	Save();
 	auto destroy = [this](const auto& pipelines) {
@@ -3043,8 +3212,38 @@ PipelineCache::GraphicsPipelineKey PipelineCache::MakeGraphicsPipelineKeyFrom(
 	return key;
 }
 
+void PipelineCache::DrainFastFirstCompute() {
+	if (m_fast_first_compute == nullptr) return;
+	std::vector<PipelineFastFirst::ReadyItem<vk::Pipeline>> ready;
+	m_fast_first_compute->TakeReady(ready);
+	for (const auto& item: ready) {
+		bool swapped = false;
+		if (auto iter = m_compute_pipelines.find(item.program_id); iter != m_compute_pipelines.end()) {
+			if (PipelineFastFirst::TryApplySwap(iter->second->pipeline, item.expected_fast, item.optimized) ==
+			    PipelineFastFirst::SwapDecision::Swapped) {
+				swapped = true;
+				m_fast_first_compute->RetireFastHandle(item.expected_fast);
+				m_fast_first_compute->Counters().swapped.fetch_add(1, std::memory_order_relaxed);
+				m_pipelines_since_save++;
+				if (m_warm != nullptr) {
+					if (const auto found = m_program_cache->precompile_stages.find(item.program_id);
+					    found != m_program_cache->precompile_stages.end()) {
+						m_warm->Mark(found->second.key, false);
+					}
+				}
+			}
+		}
+		if (!swapped) {
+			if (item.optimized != nullptr) m_graphics.device.destroyPipeline(item.optimized, nullptr);
+			m_fast_first_compute->Counters().discarded.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+	m_fast_first_compute->DrainExpiredRetired();
+}
+
 void PipelineCache::PipelineHousekeeping() {
 	StartBackgroundCompiles();
+	DrainFastFirstCompute();
 	SaveIfDue();
 }
 
@@ -3332,20 +3531,29 @@ PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info,
 		ShaderDbgDumpInputInfo(input_info);
 	}
 
-	auto cached = std::make_unique<Pipeline>();
+	auto                   cached = std::make_unique<Pipeline>();
+	ComputeFastFirstResult ff {};
+	if (m_fast_first_compute != nullptr) {
+		ff.allow_fast_first = m_fast_first_compute->CanAccept();
+		if (!ff.allow_fast_first) m_fast_first_compute->Counters().backpressure_sync.fetch_add(1, std::memory_order_relaxed);
+	}
 	{
 		ChunkCensus::t_pipelines++; // KYTY_TRACE_CHUNK_CENSUS (hole)
 		Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::PipelinesCreated,
 		                                         Common::DebugCounters::Counter::PipelineCreateNs,
 		                                         Common::DebugCounters::Peak::PipelineCreateNs);
-		CreatePipelineInternal(m_graphics, *cached, input_info, compute_program.module, m_driver_cache);
+		CreatePipelineInternal(m_graphics, *cached, input_info, compute_program.module, m_driver_cache,
+		                       m_fast_first_compute != nullptr ? &ff : nullptr);
 	}
-	m_pipelines_since_save++;
+	if (m_fast_first_compute != nullptr) {
+		if (ff.cache_hit) m_fast_first_compute->Counters().cache_hits.fetch_add(1, std::memory_order_relaxed);
+		if (ff.used_fast_first) m_fast_first_compute->Counters().fast_created.fetch_add(1, std::memory_order_relaxed);
+	}
+	if (!ff.used_fast_first) m_pipelines_since_save++;
 
 	EXIT_NOT_IMPLEMENTED(cached->pipeline == nullptr);
 	EXIT_NOT_IMPLEMENTED(cached->pipeline_layout == nullptr);
-	// The warm list: a recorded permutation's pipeline is in the driver cache now.
-	if (m_warm != nullptr) {
+	if (!ff.used_fast_first && m_warm != nullptr) {
 		if (const auto found = m_program_cache->precompile_stages.find(compute_program.id);
 		    found != m_program_cache->precompile_stages.end()) {
 			m_warm->Mark(found->second.key, false);
@@ -3356,6 +3564,12 @@ PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info,
 	auto [iter, inserted] = m_compute_pipelines.emplace(compute_program.id, std::move(cached));
 	EXIT_IF(!inserted);
 	fast_slot = {compute_program.id, iter->second.get()};
+	if (ff.used_fast_first && m_fast_first_compute != nullptr) {
+		m_fast_first_compute->Enqueue(FastFirstComputeWorkers::Job {
+		    compute_program.id, compute_program.module, iter->second->pipeline_layout,
+		    input_info.stage.program->info.uses_gds, input_info.stage.program->wave_size,
+		    input_info.stage.program->shader_hash, iter->second->pipeline});
+	}
 	// (Upstream 959bee479 checkpoints the driver cache here; ours saves it with SaveIfDue, m_pipelines_since_save.)
 
 	return *iter->second;
@@ -3363,9 +3577,24 @@ PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info,
 
 void PipelineCache::RecreateComputePipeline(Pipeline& pipeline, const ShaderComputeInputInfo& input_info,
                                             const ShaderProgram& compute_program) {
-	// EvictIdlePipelines gave its objects back: created again from the same inputs.
-	CreatePipelineInternal(m_graphics, pipeline, input_info, compute_program.module, m_driver_cache);
+	ComputeFastFirstResult ff {};
+	if (m_fast_first_compute != nullptr) {
+		ff.allow_fast_first = m_fast_first_compute->CanAccept();
+		if (!ff.allow_fast_first) m_fast_first_compute->Counters().backpressure_sync.fetch_add(1, std::memory_order_relaxed);
+	}
+	CreatePipelineInternal(m_graphics, pipeline, input_info, compute_program.module, m_driver_cache,
+	                       m_fast_first_compute != nullptr ? &ff : nullptr);
 	EXIT_NOT_IMPLEMENTED(pipeline.pipeline == nullptr || pipeline.pipeline_layout == nullptr);
+	if (m_fast_first_compute != nullptr) {
+		if (ff.cache_hit) m_fast_first_compute->Counters().cache_hits.fetch_add(1, std::memory_order_relaxed);
+		if (ff.used_fast_first) {
+			m_fast_first_compute->Counters().fast_created.fetch_add(1, std::memory_order_relaxed);
+			m_fast_first_compute->Enqueue(FastFirstComputeWorkers::Job {
+			    compute_program.id, compute_program.module, pipeline.pipeline_layout,
+			    input_info.stage.program->info.uses_gds, input_info.stage.program->wave_size,
+			    input_info.stage.program->shader_hash, pipeline.pipeline});
+		}
+	}
 	m_recreated++;
 }
 
@@ -3395,11 +3624,11 @@ void PipelineCache::EvictIdlePipelines(CommandScheduler& scheduler) {
 	};
 	std::vector<Retired> retired;
 	size_t               live  = 0;
-	const auto           sweep = [&](auto& map) {
+	const auto           sweep = [&](auto& map, auto&& is_pinned) {
         for (auto& [key, pointer]: map) {
             auto& p = *pointer;
             if (p.pipeline == nullptr) continue;
-            if (now - p.last_used < PipelineIdleFrames()) {
+            if (now - p.last_used < PipelineIdleFrames() || is_pinned(key)) {
                 live++;
                 continue;
             }
@@ -3409,8 +3638,9 @@ void PipelineCache::EvictIdlePipelines(CommandScheduler& scheduler) {
             p.last_used          = last_used;
         }
 	};
-	sweep(m_graphics_pipelines);
-	sweep(m_compute_pipelines);
+	sweep(m_graphics_pipelines, [](const auto&) { return false; });
+	sweep(m_compute_pipelines,
+	      [this](uint64_t key) { return m_fast_first_compute != nullptr && m_fast_first_compute->IsPending(key); });
 	if (retired.empty()) return;
 	m_evicted += retired.size();
 	if (PerfEnabled()) {

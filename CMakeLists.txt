@@ -438,7 +438,7 @@ list(APPEND check_headers
 function(add_kyty_full_emulator_test target source)
 	add_executable(${target} EXCLUDE_FROM_ALL ${source} ${kyty_emulator_src})
 	target_link_libraries(${target} ${kyty_emulator_link_libraries})
-	target_include_directories(${target} PRIVATE ${inc_headers})
+	target_include_directories(${target} PRIVATE ${inc_headers} ${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/tracy/server)
 	if (WIN32)
 		target_link_libraries(${target} iphlpapi)
 	endif()
@@ -554,6 +554,11 @@ add_executable(gpu_pipeline_tests EXCLUDE_FROM_ALL
 )
 target_link_libraries(gpu_pipeline_tests fmt::fmt common)
 target_include_directories(gpu_pipeline_tests PRIVATE ${inc_headers})
+
+add_executable(pipeline_fast_first_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/PipelineFastFirstTests.cpp"
+)
+target_include_directories(pipeline_fast_first_tests PRIVATE ${inc_headers})
 
 add_executable(shader_vertex_metadata_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ShaderVertexMetadataTests.cpp"
@@ -797,6 +802,7 @@ if(BUILD_TESTING)
 	add_test(NAME ces COMMAND $<TARGET_FILE:ces_tests>)
 	add_test(NAME save_data_dialog COMMAND $<TARGET_FILE:save_data_dialog_tests>)
 	add_test(NAME http_uri_parse COMMAND $<TARGET_FILE:http_uri_parse_tests>)
+	add_test(NAME pipeline_fast_first COMMAND $<TARGET_FILE:pipeline_fast_first_tests>)
 	add_test(NAME shader_recompiler_compute COMMAND $<TARGET_FILE:shader_recompiler_compute_tests>)
 	add_test(NAME shader_recompiler_tessellation
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --tessellation-only)
@@ -871,6 +877,7 @@ if(BUILD_TESTING)
 		event_queue_lifetime_tests
 		kernel_file_system_tests
 		sync_on_address_tests
+		pipeline_fast_first_tests
 		shader_recompiler_compute_tests
 		virtual_memory_allocation_tests
 		audio_out2_port_tests
