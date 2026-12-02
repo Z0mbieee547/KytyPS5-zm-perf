@@ -280,6 +280,7 @@ private:
 	struct ProgramCache;
 	struct TableCompileJob;
 	class TableCompileWorkers;
+	class FastFirstComputeWorkers;
 
 public:
 	struct GraphicsPipelineKey {
@@ -377,6 +378,7 @@ private:
 	std::unique_ptr<TableCompileWorkers> m_table_workers;
 	std::unordered_map<GraphicsPipelineKey, std::shared_ptr<TableCompileJob>, GraphicsPipelineKeyHash> m_table_pending;
 	bool                                 m_table_workers_stopped = false;
+	std::unique_ptr<FastFirstComputeWorkers> m_fast_first_compute;
 	// KYTY_TRACE_MEM_CENSUS: driver-cache bytes loaded at start, and written by the last save (its thread stores it).
 	uint64_t                               m_cache_loaded_bytes = 0;
 	std::shared_ptr<std::atomic<uint64_t>> m_cache_saved_bytes  = std::make_shared<std::atomic<uint64_t>>(0);
@@ -385,6 +387,7 @@ private:
 	void StartBackgroundCompiles();
 	// What every request of a pipeline does first: StartBackgroundCompiles and SaveIfDue.
 	void PipelineHousekeeping();
+	void DrainFastFirstCompute();
 
 public:
 	// KYTY_SHADER_PRECOMPILE: joins the background compiles; RenderContext calls it before it destroys the
@@ -430,9 +433,21 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
                             const PipelineCache::GraphicsPrograms& programs,
                             const PipelineStaticParameters&        static_params,
                             vk::PipelineCache                      driver_cache);
+struct ComputeFastFirstResult {
+	bool allow_fast_first = false;
+	bool used_fast_first  = false;
+	bool cache_hit        = false;
+};
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const ShaderComputeInputInfo& input_info,
-                            vk::ShaderModule compute_module, vk::PipelineCache driver_cache);
+                            vk::ShaderModule compute_module, vk::PipelineCache driver_cache,
+                            ComputeFastFirstResult* fast_first = nullptr);
+vk::Pipeline CreateComputeOptimizedPipelineBackground(GraphicContext& graphics,
+                                                      vk::ShaderModule compute_module,
+                                                      vk::PipelineLayout pipeline_layout,
+                                                      bool uses_gds, uint32_t wave_size,
+                                                      uint64_t shader_hash,
+                                                      vk::PipelineCache driver_cache);
 void DestroyGraphicsPipelineLibraryCache(GraphicContext& graphics);
 // Why the graphics CreatePipelineInternal would exit on this pipeline on this device, or null: a device feature it
 // needs or a value its state helpers reject. The stages' programs must be set. The background compiles

@@ -1389,7 +1389,8 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const ShaderComputeInputInfo& input_info,
-                            vk::ShaderModule compute_module, vk::PipelineCache driver_cache) {
+                            vk::ShaderModule compute_module, vk::PipelineCache driver_cache,
+                            ComputeFastFirstResult* fast_first) {
 	EXIT_IF(compute_module == nullptr);
 
 	vk::PipelineShaderStageCreateInfo                     comp_shader_stage_info {};
@@ -1464,6 +1465,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		info.flags |= vk::PipelineCreateFlagBits::eCaptureStatisticsKHR;
 	}
 	const auto create_begin = std::chrono::steady_clock::now();
+	const bool want_fast_first = (fast_first != nullptr && fast_first->allow_fast_first && !background);
 	bool pb_loaded = false, pb_key_ok = false;
 	vk::PipelineBinaryKeyKHR pb_key {};
 	if (graphics.pipeline_binary_enabled) {
@@ -1472,17 +1474,30 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		if (pb_key_ok && PipelineBinaryCache::TryLoadCompute(graphics, info, pb_key, pipeline.pipeline)) {
 			pb_loaded = true;
 			result = vk::Result::eSuccess;
+			if (fast_first != nullptr) fast_first->cache_hit = true;
 		}
 	}
 	if (!pb_loaded) {
 		bool warm_hit = false;
-		if (graphics.pipeline_binary_enabled && pb_key_ok && driver_cache != nullptr) {
+		if (driver_cache != nullptr && (want_fast_first || (graphics.pipeline_binary_enabled && pb_key_ok))) {
 			vk::ComputePipelineCreateInfo probe = info;
 			probe.flags |= vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired;
 			const auto pr = graphics.device.createComputePipelines(driver_cache, 1, &probe, nullptr, &pipeline.pipeline);
 			if (pr == vk::Result::eSuccess && pipeline.pipeline != nullptr) {
 				result = vk::Result::eSuccess;
 				warm_hit = true;
+				if (fast_first != nullptr) fast_first->cache_hit = true;
+			}
+		}
+		if (!warm_hit && want_fast_first) {
+			vk::ComputePipelineCreateInfo fast_info = info;
+			fast_info.flags |= vk::PipelineCreateFlagBits::eDisableOptimization;
+			result = graphics.device.createComputePipelines(vk::PipelineCache {}, 1, &fast_info, nullptr, &pipeline.pipeline);
+			if (result == vk::Result::eSuccess && pipeline.pipeline != nullptr) {
+				fast_first->used_fast_first = true;
+				warm_hit = true;
+			} else {
+				pipeline.pipeline = nullptr;
 			}
 		}
 		if (!warm_hit) {
@@ -1537,6 +1552,74 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	EXIT_NOT_IMPLEMENTED(pipeline.pipeline == nullptr);
 }
 
+
+vk::Pipeline CreateComputeOptimizedPipelineBackground(GraphicContext& graphics,
+                                                      vk::ShaderModule compute_module,
+                                                      vk::PipelineLayout pipeline_layout,
+                                                      bool uses_gds, uint32_t wave_size,
+                                                      uint64_t shader_hash,
+                                                      vk::PipelineCache driver_cache) {
+	if (compute_module == nullptr || pipeline_layout == nullptr) return nullptr;
+	vk::PipelineShaderStageCreateInfo                     stage_info {};
+	vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_size {};
+	stage_info.stage  = vk::ShaderStageFlagBits::eCompute;
+	stage_info.module = compute_module;
+	stage_info.pName  = "main";
+	if (graphics.compute_subgroup_size_control_enabled &&
+	    wave_size >= graphics.min_subgroup_size && wave_size <= graphics.max_subgroup_size) {
+		subgroup_size.requiredSubgroupSize = wave_size;
+		stage_info.pNext                   = &subgroup_size;
+	}
+
+	vk::ComputePipelineCreateInfo info {};
+	if (uses_gds) {
+		info.flags = vk::PipelineCreateFlagBits::eDispatchBase;
+	}
+	info.stage             = stage_info;
+	info.layout            = pipeline_layout;
+	info.basePipelineIndex = -1;
+
+	vk::Pipeline out = nullptr;
+	const auto   create_begin = std::chrono::steady_clock::now();
+	bool         pb_key_ok = false;
+	vk::PipelineBinaryKeyKHR pb_key {};
+	if (graphics.pipeline_binary_enabled) {
+		vk::PipelineCreateInfoKHR kci {}; kci.pNext = &info;
+		pb_key_ok = graphics.device.getPipelineKeyKHR(&kci, &pb_key) == vk::Result::eSuccess && pb_key.keySize > 0;
+		if (pb_key_ok && PipelineBinaryCache::TryLoadCompute(graphics, info, pb_key, out) && out != nullptr) {
+			return out;
+		}
+	}
+	vk::PipelineCreateFlags2CreateInfoKHR flags2 {};
+	vk::ComputePipelineCreateInfo         cinfo = info;
+	const bool capture_binary = graphics.pipeline_binary_enabled && pb_key_ok;
+	if (capture_binary) {
+		flags2.flags = static_cast<vk::PipelineCreateFlags2KHR>(static_cast<VkPipelineCreateFlags>(info.flags)) |
+		               vk::PipelineCreateFlagBits2KHR::eCaptureDataKHR;
+		flags2.pNext = const_cast<void*>(cinfo.pNext);
+		cinfo.pNext  = &flags2;
+	}
+	const auto res = graphics.device.createComputePipelines(
+	    capture_binary ? vk::PipelineCache {} : driver_cache, 1, &cinfo, nullptr, &out);
+	if (res != vk::Result::eSuccess || out == nullptr) {
+		return nullptr;
+	}
+	const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - create_begin).count();
+	if (capture_binary) {
+		if (ms >= 200.0) {
+			PipelineBinaryCache::SaveCompute(graphics, out, pb_key, shader_hash, ms);
+		} else {
+			vk::ReleaseCapturedPipelineDataInfoKHR rel {}; rel.pipeline = out;
+			(void)graphics.device.releaseCapturedPipelineDataKHR(&rel, nullptr);
+		}
+	}
+	if (ms >= 200.0) {
+		std::fprintf(stderr, "PIPELINE_TIME compute-fast-first-bg cs=0x%016llx %.0fms\n",
+		             static_cast<unsigned long long>(shader_hash), ms);
+		std::fflush(stderr);
+	}
+	return out;
+}
 
 void DestroyGraphicsPipelineLibraryCache(GraphicContext& graphics) {
 	auto&           gpl = GetGplCache();

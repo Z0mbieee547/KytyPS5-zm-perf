@@ -75,7 +75,7 @@ uint64_t EnvironmentFingerprint() {
 // The warm list (PrecompileWarmList): magic, version, driver-cache signature (size, bytes), the driver cache's
 // payload bytes at the save, entry count, entries; then XXH3 of everything before it.
 constexpr char     WarmListMagic[8] = {'K', 'Y', 'W', 'A', 'R', 'M', 'L', 'S'};
-constexpr uint32_t WarmListVersion  = 1;
+constexpr uint32_t WarmListVersion  = 2; // bumped for f5bad747 entry-block static sampler caching
 // KYTY_SHADER_PRECOMPILE_WARM_PRUNE (<title>.warm2): as version 1 up to the payload bytes, then the section count and
 // per section the emulator build (ShaderPrecompiler::Revision), its entry count and entries (the writing build's first);
 // then XXH3 of everything before it.
