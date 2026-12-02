@@ -116,11 +116,11 @@ namespace Common::EnvRead {
 	return value != nullptr && value[0] == '1';
 }
 
-// KYTY_PERF_DIRECT_RANGES, on unless "0" or empty (a range list starts with "0x"). `value`: the setting (null: not set).
+// KYTY_PERF_DIRECT_RANGES, off by default (set "1" or a "0x..." range list to enable). `value`: the setting (null: not set).
 [[nodiscard]] inline bool DirectRanges(const char** value = nullptr) {
 	const char* text = std::getenv("KYTY_PERF_DIRECT_RANGES");
 	if (value != nullptr) *value = text;
-	return text == nullptr || (text[0] != '\0' && !(text[0] == '0' && text[1] == '\0'));
+	return text != nullptr && text[0] != '\0' && !(text[0] == '0' && text[1] == '\0');
 }
 
 // KYTY_FIX_DCC_GPU_CLEAR_CHECK: the level; 3 when not set, 0 off.
