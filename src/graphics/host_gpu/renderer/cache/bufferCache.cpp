@@ -113,6 +113,32 @@ uint64_t RingSize(const char* name, uint64_t fallback) {
 	return mib != 0 ? mib : fallback;
 }
 
+bool NarrowBarriersEnabled() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_PERF_NARROW_BARRIERS");
+		return value == nullptr || value[0] != '0';
+	}();
+	return on;
+}
+vk::PipelineStageFlags BufferShaderTransferStages() {
+	return NarrowBarriersEnabled()
+	           ? (vk::PipelineStageFlagBits::eDrawIndirect | vk::PipelineStageFlagBits::eVertexInput |
+	              vk::PipelineStageFlagBits::eAllGraphics | vk::PipelineStageFlagBits::eComputeShader |
+	              vk::PipelineStageFlagBits::eTransfer)
+	           : vk::PipelineStageFlags(vk::PipelineStageFlagBits::eAllCommands);
+}
+vk::PipelineStageFlags BufferWriteProducerStages() {
+	return NarrowBarriersEnabled()
+	           ? (vk::PipelineStageFlagBits::eAllGraphics | vk::PipelineStageFlagBits::eComputeShader |
+	              vk::PipelineStageFlagBits::eTransfer)
+	           : vk::PipelineStageFlags(vk::PipelineStageFlagBits::eAllCommands);
+}
+vk::PipelineStageFlags HostDownloadDstStages() {
+	return NarrowBarriersEnabled()
+	           ? vk::PipelineStageFlags(vk::PipelineStageFlagBits::eHost)
+	           : (vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost);
+}
+
 } // namespace
 
 void BufferCache::WriteDataBuffer(Buffer& buffer, uint64_t address, const void* source,
@@ -935,14 +961,16 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	const bool              label  = GpuTimer::LabelsEnabled(); // KYTY_TRACE_VK_LABELS
 	if (label) GpuTimer::LabelEmu(native, "buffer download");
 	vk::BufferMemoryBarrier before {};
-	before.srcAccessMask       = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+	before.srcAccessMask       = NarrowBarriersEnabled()
+	                                 ? (vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite)
+	                                 : (vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite);
 	before.dstAccessMask       = vk::AccessFlagBits::eTransferRead;
 	before.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	before.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	before.buffer              = buffer.Handle();
 	before.offset              = 0;
 	before.size                = buffer.Size();
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+	native.pipelineBarrier(BufferWriteProducerStages(),
 	                       vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr, 1, &before, 0,
 	                       nullptr);
 	GpuCheckpoints::Mark(native, 0xFEED000000000000ull | (1ull << 16u) | 161u);
@@ -956,8 +984,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		after.offset = offset;
 		after.size   = total_size;
 		native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-		                       vk::PipelineStageFlagBits::eAllCommands |
-		                           vk::PipelineStageFlagBits::eHost,
+		                       HostDownloadDstStages(),
 		                       {}, 0, nullptr, 1, &after, 0, nullptr);
 	}
 	// The intervals into the imported backing chunks, made visible to the host the same way.
@@ -977,7 +1004,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		}
 		if (!direct_barriers.empty()) {
 			native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-			                       vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost, {}, 0,
+			                       HostDownloadDstStages(), {}, 0,
 			                       nullptr, static_cast<uint32_t>(direct_barriers.size()), direct_barriers.data(), 0, nullptr);
 		}
 		if (Common::EnvRead::PerfLines()) {
@@ -1751,13 +1778,13 @@ bool BufferCache::TryCpWriteThrough(uint64_t address, const void* data, uint64_t
 			before.buffer              = buffer.Handle();
 			before.offset              = buffer.Offset(address);
 			before.size                = size;
-			native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer, {}, 0,
+			native.pipelineBarrier(BufferShaderTransferStages(), vk::PipelineStageFlagBits::eTransfer, {}, 0,
 			                       nullptr, 1, &before, 0, nullptr);
 			native.updateBuffer(buffer.Handle(), buffer.Offset(address), size, data);
 			auto after          = before;
 			after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
 			after.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
-			native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eAllCommands, {}, 0,
+			native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, BufferShaderTransferStages(), {}, 0,
 			                       nullptr, 1, &after, 0, nullptr);
 			NoteDirectGpuWrite(address, size, data);
 			if (g_direct_stats.cp_writes.fetch_add(1, std::memory_order_relaxed) < 32u) {
@@ -1839,13 +1866,13 @@ BufferCache::CpWriteDecline BufferCache::CpWriteThroughOwnedPage(uint64_t addres
 	before.buffer              = buffer.Handle();
 	before.offset              = offset;
 	before.size                = size;
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr, 1,
+	native.pipelineBarrier(BufferShaderTransferStages(), vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr, 1,
 	                       &before, 0, nullptr);
 	native.updateBuffer(buffer.Handle(), offset, size, data);
 	auto after          = before;
 	after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
 	after.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eAllCommands, {}, 0, nullptr, 1,
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, BufferShaderTransferStages(), {}, 0, nullptr, 1,
 	                       &after, 0, nullptr);
 	// What the write fault does for images and checked DCC keys (no registered image covers the bytes).
 	m_texture_cache.InvalidateMemory(address, size);
@@ -2823,7 +2850,7 @@ void BufferCache::RecordBufferUploadCommands(vk::Buffer target, uint64_t target_
 	before.buffer              = target;
 	before.offset              = 0;
 	before.size                = target_size;
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer,
+	native.pipelineBarrier(BufferShaderTransferStages(), vk::PipelineStageFlagBits::eTransfer,
 	                       vk::DependencyFlagBits::eByRegion, 0, nullptr, 1, &before, 0, nullptr);
 	GpuCheckpoints::Mark(native, 0xFEED000000000000ull | (1ull << 16u) | 402u);
 	native.copyBuffer(source, target, static_cast<uint32_t>(copies.size()), copies.data());
@@ -2831,7 +2858,7 @@ void BufferCache::RecordBufferUploadCommands(vk::Buffer target, uint64_t target_
 	after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
 	after.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
 	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-	                       vk::PipelineStageFlagBits::eAllCommands,
+	                       BufferShaderTransferStages(),
 	                       vk::DependencyFlagBits::eByRegion, 0, nullptr, 1, &after, 0, nullptr);
 	if (label) GpuTimer::LabelEnd(native);
 }
@@ -3001,6 +3028,35 @@ void BufferCache::CommitUploadBatch(BatchCommit reason) {
 	std::vector<std::pair<uint64_t, uint64_t>> ranges;
 	entries.swap(batch.entries);
 	ranges.swap(batch.ranges);
+	struct PendingUpload { vk::Buffer source, target; uint64_t target_size; std::vector<vk::BufferCopy> copies; };
+	std::vector<PendingUpload> pending_uploads;
+	pending_uploads.reserve(entries.size());
+	const auto flush_pending_uploads = [&] {
+		if (pending_uploads.empty()) return;
+		auto& command = m_scheduler.Current(); command.EndRendering();
+		const auto native = command.Handle();
+		const bool label = GpuTimer::LabelsEnabled();
+		if (label) GpuTimer::LabelEmu(native, "buffer upload batch");
+		std::vector<vk::BufferMemoryBarrier> before_b, after_b;
+		before_b.reserve(pending_uploads.size()); after_b.reserve(pending_uploads.size());
+		for (const auto& u: pending_uploads) {
+			vk::BufferMemoryBarrier b {};
+			b.srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite;
+			b.dstAccessMask = vk::AccessFlagBits::eTransferWrite;
+			b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			b.buffer = u.target; b.offset = 0; b.size = u.target_size;
+			before_b.push_back(b);
+			b.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+			b.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+			after_b.push_back(b);
+		}
+		native.pipelineBarrier(BufferShaderTransferStages(), vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion, 0, nullptr, static_cast<uint32_t>(before_b.size()), before_b.data(), 0, nullptr);
+		GpuCheckpoints::Mark(native, 0xFEED000000000000ull | (1ull << 16u) | 402u);
+		for (const auto& u: pending_uploads) native.copyBuffer(u.source, u.target, static_cast<uint32_t>(u.copies.size()), u.copies.data());
+		native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, BufferShaderTransferStages(), vk::DependencyFlagBits::eByRegion, 0, nullptr, static_cast<uint32_t>(after_b.size()), after_b.data(), 0, nullptr);
+		if (label) GpuTimer::LabelEnd(native);
+		pending_uploads.clear();
+	};
 	std::vector<vk::BufferCopy> copies;
 	for (const auto& entry: entries) {
 		auto&    buffer     = *entry.buffer;
@@ -3008,20 +3064,18 @@ void BufferCache::CommitUploadBatch(BatchCommit reason) {
 		copies.clear();
 		for (uint32_t index = 0; index < entry.range_count; ++index) {
 			const auto [address, bytes] = ranges[entry.first_range + index];
-			// SynchronizeBuffer's range function, now that the pages are write-protected.
 			copies.emplace_back(total_size, buffer.Offset(address), bytes);
 			total_size += bytes;
 		}
 		vk::Buffer source;
 		if (!protected_now && !copies.empty()) {
-			// Stage through scratch, hashing exactly the staged bytes.
 			auto [mapped, base_offset] = Staging().Map(total_size, 4);
 			if (mapped == nullptr) {
-				// No staging room: from here on the usual order (protect, then copy) for this commit.
+				flush_pending_uploads();
 				updated += m_memory_tracker.CommitDeferredProtections(batch.regions);
 				protected_now = true;
 			} else {
-				if (UploadClobberCheck()) m_c0_staged.clear(); // KYTY_D6_C0=2/3: the staged bytes are kept
+				if (UploadClobberCheck()) m_c0_staged.clear();
 				for (auto& copy: copies) {
 					const auto address = buffer.CpuAddress() + copy.dstOffset;
 					scratch.resize(copy.size);
@@ -3033,18 +3087,14 @@ void BufferCache::CommitUploadBatch(BatchCommit reason) {
 				}
 				Staging().Commit();
 				source = Staging().Handle();
-				// (UploadCopies counts the uploads it stages itself.)
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferUploadBytes, total_size);
 			}
 		}
-		if (!source) {
-			source = UploadCopies(buffer, copies, total_size);
-		}
-		if (!source) {
-			continue;
-		}
-		RecordBufferUpload(buffer, source, copies);
+		if (!source) { flush_pending_uploads(); source = UploadCopies(buffer, copies, total_size); }
+		if (!source) continue;
+		pending_uploads.push_back({source, buffer.Handle(), buffer.Size(), copies});
 	}
+	flush_pending_uploads();
 	// Protect what is still writable, then re-check this commit's ranges.
 	std::vector<Recheck>                       checks(rechecks.begin() + static_cast<ptrdiff_t>(recheck_base),
 	                                                  rechecks.end());
@@ -5421,14 +5471,16 @@ bool BufferCache::ReadGpuCopy(uint64_t vaddr, uint64_t size, void* out) {
 	command.EndRendering();
 	const auto              native = command.Handle();
 	vk::BufferMemoryBarrier before {};
-	before.srcAccessMask       = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+	before.srcAccessMask       = NarrowBarriersEnabled()
+	                                 ? (vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite)
+	                                 : (vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite);
 	before.dstAccessMask       = vk::AccessFlagBits::eTransferRead;
 	before.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	before.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	before.buffer              = buffer.Handle();
 	before.offset              = 0;
 	before.size                = buffer.Size();
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer, {}, 0,
+	native.pipelineBarrier(BufferWriteProducerStages(), vk::PipelineStageFlagBits::eTransfer, {}, 0,
 	                       nullptr, 1, &before, 0, nullptr);
 	const vk::BufferCopy copy {buffer.Offset(vaddr), offset, size};
 	native.copyBuffer(buffer.Handle(), m_download_buffer.Handle(), 1, &copy);
@@ -5439,7 +5491,7 @@ bool BufferCache::ReadGpuCopy(uint64_t vaddr, uint64_t size, void* out) {
 	after.offset        = offset;
 	after.size          = size;
 	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-	                       vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost, {}, 0,
+	                       HostDownloadDstStages(), {}, 0,
 	                       nullptr, 1, &after, 0, nullptr);
 	const auto tick = m_scheduler.CurrentTick();
 	m_scheduler.Wait(tick);
@@ -5464,14 +5516,16 @@ bool BufferCache::PeekGpuCopyAsync(uint64_t vaddr, uint64_t size, std::function<
 	command.EndRendering();
 	const auto              native = command.Handle();
 	vk::BufferMemoryBarrier before {};
-	before.srcAccessMask       = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+	before.srcAccessMask       = NarrowBarriersEnabled()
+	                                 ? (vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite)
+	                                 : (vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite);
 	before.dstAccessMask       = vk::AccessFlagBits::eTransferRead;
 	before.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	before.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	before.buffer              = buffer.Handle();
 	before.offset              = 0;
 	before.size                = buffer.Size();
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer, {}, 0,
+	native.pipelineBarrier(BufferWriteProducerStages(), vk::PipelineStageFlagBits::eTransfer, {}, 0,
 	                       nullptr, 1, &before, 0, nullptr);
 	const vk::BufferCopy copy {buffer.Offset(vaddr), offset, size};
 	native.copyBuffer(buffer.Handle(), m_download_buffer.Handle(), 1, &copy);
@@ -5482,7 +5536,7 @@ bool BufferCache::PeekGpuCopyAsync(uint64_t vaddr, uint64_t size, std::function<
 	after.offset        = offset;
 	after.size          = size;
 	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-	                       vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost, {}, 0,
+	                       HostDownloadDstStages(), {}, 0,
 	                       nullptr, 1, &after, 0, nullptr);
 	// As the asynchronous publish of DownloadBufferMemory: the ring slot is read once its tick finished.
 	m_scheduler.DeferPriorityOperation([this, mapped, offset, size, done = std::move(done)] {
