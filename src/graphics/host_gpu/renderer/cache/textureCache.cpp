@@ -2528,18 +2528,31 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 				auto& command = m_scheduler.Current();
 				command.EndRendering();
 				const auto native = command.Handle();
-				vk::MemoryBarrier before {};
-				before.srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
-				before.dstAccessMask = vk::AccessFlagBits::eTransferWrite;
-				native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer, {}, 1,
-				                       &before, 0, nullptr, 0, nullptr);
+				static const bool narrow_dcc = [] {
+					const char* v = std::getenv("KYTY_PERF_NARROW_BARRIERS");
+					return v == nullptr || v[0] != '0';
+				}();
+				const vk::PipelineStageFlags dcc_stages = narrow_dcc
+				    ? (vk::PipelineStageFlagBits::eAllGraphics | vk::PipelineStageFlagBits::eComputeShader |
+				       vk::PipelineStageFlagBits::eTransfer)
+				    : vk::PipelineStageFlags(vk::PipelineStageFlagBits::eAllCommands);
+				vk::BufferMemoryBarrier before {};
+				before.srcAccessMask       = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+				before.dstAccessMask       = vk::AccessFlagBits::eTransferWrite;
+				before.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				before.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				before.buffer              = buffer->Handle();
+				before.offset              = offset;
+				before.size                = range.size;
+				native.pipelineBarrier(dcc_stages, vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr, 1, &before, 0,
+				                       nullptr);
 				GpuCheckpoints::Mark(native, 0xFEED000000000000ull | (8ull << 16u) | 1882u);
 				native.fillBuffer(buffer->Handle(), offset, range.size, 0xffffffffu);
-				vk::MemoryBarrier after {};
+				auto after          = before;
 				after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
 				after.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
-				native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eAllCommands, {}, 1,
-				                       &after, 0, nullptr, 0, nullptr);
+				native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, dcc_stages, {}, 0, nullptr, 1, &after, 0,
+				                       nullptr);
 			}
 			{
 				std::scoped_lock lock {m_lock};
@@ -4177,8 +4190,14 @@ bool TextureCache::RecordImageDownload(ImageId id, Buffer& destination, uint64_t
 	if (ImageMemoryOwnerMode() != 0u) OwnerFixReadback(id, destination, offset); // bytes other holders hold
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureDownloadBytes, range.size);
 	vk::BufferMemoryBarrier barrier {};
-	barrier.srcAccessMask = vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eTransferWrite |
-	                        vk::AccessFlagBits::eShaderWrite;
+	static const bool narrow_tex_dl = [] {
+		const char* v = std::getenv("KYTY_PERF_NARROW_BARRIERS");
+		return v == nullptr || v[0] != '0';
+	}();
+	barrier.srcAccessMask = narrow_tex_dl
+	                            ? (vk::AccessFlagBits::eTransferWrite | vk::AccessFlagBits::eShaderWrite)
+	                            : (vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eTransferWrite |
+	                               vk::AccessFlagBits::eShaderWrite);
 	barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
 	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -4186,9 +4205,10 @@ bool TextureCache::RecordImageDownload(ImageId id, Buffer& destination, uint64_t
 	barrier.offset              = offset;
 	barrier.size                = range.size;
 	m_scheduler.EndRendering();
-	m_scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
-	                                               vk::PipelineStageFlagBits::eHost, {}, 0, nullptr,
-	                                               1, &barrier, 0, nullptr);
+	m_scheduler.Current().Handle().pipelineBarrier(
+	    narrow_tex_dl ? (vk::PipelineStageFlagBits::eTransfer | vk::PipelineStageFlagBits::eComputeShader)
+	                  : vk::PipelineStageFlags(vk::PipelineStageFlagBits::eAllCommands),
+	    vk::PipelineStageFlagBits::eHost, {}, 0, nullptr, 1, &barrier, 0, nullptr);
 	return true;
 }
 
