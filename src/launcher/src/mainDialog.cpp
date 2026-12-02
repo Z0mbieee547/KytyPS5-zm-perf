@@ -1140,6 +1140,7 @@ void MainDialogPrivate::LoadSettingsPages() {
 	const QSignalBlocker block_wave32(m_ui->graphics_wave32);
 	const QSignalBlocker block_gpl(m_ui->graphics_gpl);
 	const QSignalBlocker block_fast_first_compute(m_ui->graphics_fast_first_compute);
+	const QSignalBlocker block_ir_dom_loads(m_ui->graphics_ir_dom_loads);
 	const QSignalBlocker block_vram_budget(m_ui->graphics_vram_budget_mb);
 	const QSignalBlocker block_vram_headroom(m_ui->graphics_vram_headroom_pct);
 	const QSignalBlocker block_ram_cache(m_ui->graphics_ram_cache_mb);
@@ -1169,6 +1170,7 @@ void MainDialogPrivate::LoadSettingsPages() {
 	m_ui->graphics_wave32->setChecked(info->wave32_compute_enabled);
 	m_ui->graphics_gpl->setChecked(info->gpl_enabled);
 	m_ui->graphics_fast_first_compute->setChecked(info->compute_fast_first_enabled);
+	m_ui->graphics_ir_dom_loads->setChecked(info->ir_dom_loads_enabled);
 	m_ui->graphics_vram_budget_mb->setValue(std::clamp(info->vram_budget_mb, 0, 32768));
 	m_ui->graphics_vram_headroom_pct->setValue(std::clamp(info->vram_headroom_pct, 5, 40));
 	m_ui->graphics_ram_cache_mb->setValue(std::clamp(info->ram_shader_cache_mb, 512, 16384));
@@ -1192,6 +1194,10 @@ void MainDialogPrivate::LoadSettingsPages() {
 	    "On cold compute shader misses, builds a quick unoptimized pipeline immediately so gameplay does not freeze,\n"
 	    "then compiles the full-speed optimized pipeline on background threads and swaps it in automatically.\n"
 	    "Recommended ON for NVIDIA GPUs (KYTY_PIPELINE_FAST_FIRST_COMPUTE=1)."));
+	m_ui->graphics_ir_dom_loads->setToolTip(tr(
+	    "Reuses identical read-only buffer loads across dominated IR blocks (KYTY_PERF_IR_DOM_LOADS=1).\n"
+	    "Never reuses writable/atomic/coherent buffers and invalidates on barriers, stores, or loop headers.\n"
+	    "Default OFF (opt-in); helps reduce GPU memory pressure in foliage-heavy camera pans."));
 	m_ui->graphics_vram_budget_mb->setToolTip(tr(
 	    "Hard VRAM threshold cap in MiB (KYTY_VRAM_BUDGET_MB). Set to 0 (Auto) to follow live GPU budget minus headroom.\n"
 	    "Effective GC target = min(VRAM cap, live driver budget * (100 - headroom)%)."));
@@ -1254,6 +1260,8 @@ void MainDialogPrivate::ConnectSettingsPages() {
 	        [apply](bool checked) { apply([checked](Configuration& info) { info.gpl_enabled = checked; }); });
 	connect(m_ui->graphics_fast_first_compute, &QCheckBox::toggled, this,
 	        [apply](bool checked) { apply([checked](Configuration& info) { info.compute_fast_first_enabled = checked; }); });
+	connect(m_ui->graphics_ir_dom_loads, &QCheckBox::toggled, this,
+	        [apply](bool checked) { apply([checked](Configuration& info) { info.ir_dom_loads_enabled = checked; }); });
 	connect(m_ui->graphics_vram_budget_mb, qOverload<int>(&QSpinBox::valueChanged), this,
 	        [apply](int value) { apply([value](Configuration& info) { info.vram_budget_mb = value; }); });
 	connect(m_ui->graphics_vram_headroom_pct, qOverload<int>(&QSpinBox::valueChanged), this,
@@ -1823,6 +1831,9 @@ QProcessEnvironment MainDialogPrivate::GameEnvironment(const Configuration& info
 	}
 	env.insert(QStringLiteral("KYTY_PIPELINE_FAST_FIRST_COMPUTE"),
 	           info.compute_fast_first_enabled ? QStringLiteral("1") : QStringLiteral("0"));
+	if (info.ir_dom_loads_enabled) {
+		env.insert(QStringLiteral("KYTY_PERF_IR_DOM_LOADS"), QStringLiteral("1"));
+	}
 	env.insert(QStringLiteral("KYTY_VRAM_BUDGET_MB"), QString::number(std::clamp(info.vram_budget_mb, 0, 32768)));
 	env.insert(QStringLiteral("KYTY_VRAM_HEADROOM_PCT"), QString::number(std::clamp(info.vram_headroom_pct, 5, 40)));
 	env.insert(QStringLiteral("KYTY_PERF_SHADER_REUSE_MB"), QString::number(std::clamp(info.ram_shader_cache_mb, 512, 16384)));
