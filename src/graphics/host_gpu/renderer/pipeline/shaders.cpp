@@ -1592,7 +1592,10 @@ vk::Pipeline CreateComputeOptimizedPipelineBackground(GraphicContext& graphics,
 	}
 	vk::PipelineCreateFlags2CreateInfoKHR flags2 {};
 	vk::ComputePipelineCreateInfo         cinfo = info;
-	const bool capture_binary = graphics.pipeline_binary_enabled && pb_key_ok;
+	// Prefer driver_cache when available so ALL fast-first background builds (<200ms and >=200ms)
+	// persist into PPSA26344.bin for instant eFailOnPipelineCompileRequired hits on next launch;
+	// fall back to eCaptureDataKHR + .vkbin only when driver_cache is null.
+	const bool capture_binary = (driver_cache == nullptr) && graphics.pipeline_binary_enabled && pb_key_ok;
 	if (capture_binary) {
 		flags2.flags = static_cast<vk::PipelineCreateFlags2KHR>(static_cast<VkPipelineCreateFlags>(info.flags)) |
 		               vk::PipelineCreateFlagBits2KHR::eCaptureDataKHR;
