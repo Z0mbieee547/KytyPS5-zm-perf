@@ -326,6 +326,9 @@ void ConfigurationEditDialog::Init(const Configuration& info) {
 	if (m_gpl_check != nullptr) {
 		m_gpl_check->setChecked(info.gpl_enabled);
 	}
+	if (m_fast_first_compute_check != nullptr) {
+		m_fast_first_compute_check->setChecked(info.compute_fast_first_enabled);
+	}
 }
 
 void ConfigurationEditDialog::InitGameDirectories() {
@@ -425,6 +428,15 @@ void ConfigurationEditDialog::InitDlssGroup() {
 	perf_row->addWidget(m_gpl_check);
 	perf_row->addStretch(1);
 	vbox->addLayout(perf_row);
+	auto* perf_row2 = new QHBoxLayout;
+	m_fast_first_compute_check = new QCheckBox(tr("Fast-First Compute Shaders (NVIDIA)"), m_dlss_group);
+	m_fast_first_compute_check->setToolTip(tr(
+	    "On cold compute shader misses, builds a quick unoptimized pipeline immediately so gameplay does not freeze,\n"
+	    "then compiles the full-speed optimized pipeline on background threads and swaps it in automatically.\n"
+	    "Recommended ON for NVIDIA GPUs (KYTY_PIPELINE_FAST_FIRST_COMPUTE=1)."));
+	perf_row2->addWidget(m_fast_first_compute_check);
+	perf_row2->addStretch(1);
+	vbox->addLayout(perf_row2);
 
 	m_ui->gridLayout->addWidget(m_dlss_group, 2, 0, 1, 2);
 
@@ -614,6 +626,9 @@ void ConfigurationEditDialog::save() {
 	}
 	if (m_gpl_check != nullptr) {
 		m_info.gpl_enabled = m_gpl_check->isChecked();
+	}
+	if (m_fast_first_compute_check != nullptr) {
+		m_info.compute_fast_first_enabled = m_fast_first_compute_check->isChecked();
 	}
 
 	emit accept();

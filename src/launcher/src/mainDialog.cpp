@@ -1139,6 +1139,7 @@ void MainDialogPrivate::LoadSettingsPages() {
 	const QSignalBlocker block_dlss_mult(m_ui->graphics_dlss_mult);
 	const QSignalBlocker block_wave32(m_ui->graphics_wave32);
 	const QSignalBlocker block_gpl(m_ui->graphics_gpl);
+	const QSignalBlocker block_fast_first_compute(m_ui->graphics_fast_first_compute);
 
 	m_ui->display_resolution->clear();
 	for (const auto& resolution: EnumToList<Configuration::Resolution>()) {
@@ -1164,6 +1165,7 @@ void MainDialogPrivate::LoadSettingsPages() {
 	m_ui->graphics_dlss_mult->setEnabled(info->dlss_fg_enabled);
 	m_ui->graphics_wave32->setChecked(info->wave32_compute_enabled);
 	m_ui->graphics_gpl->setChecked(info->gpl_enabled);
+	m_ui->graphics_fast_first_compute->setChecked(info->compute_fast_first_enabled);
 
 	m_ui->graphics_dlss_fg->setToolTip(tr(
 	    "Uses NVIDIA AI to generate extra frames between rendered frames (RTX 40/50 GPUs).\n"
@@ -1180,6 +1182,10 @@ void MainDialogPrivate::LoadSettingsPages() {
 	    "Splits graphics pipelines into 4 reusable parts so new shader/blend combos link in <0.5 ms.\n"
 	    "Performance: Cuts stutter when entering new areas for the first time,\n"
 	    "but lowers steady-state FPS compared to a warm monolithic cache. Keep OFF if cache is warm."));
+	m_ui->graphics_fast_first_compute->setToolTip(tr(
+	    "On cold compute shader misses, builds a quick unoptimized pipeline immediately so gameplay does not freeze,\n"
+	    "then compiles the full-speed optimized pipeline on background threads and swaps it in automatically.\n"
+	    "Recommended ON for NVIDIA GPUs (KYTY_PIPELINE_FAST_FIRST_COMPUTE=1)."));
 	const auto& gpus = HostInfo::Gpus();
 	m_ui->graphics_gpu->clear();
 	const int automatic = HostInfo::ResolveGpuIndex(-1);
@@ -1231,6 +1237,8 @@ void MainDialogPrivate::ConnectSettingsPages() {
 	        [apply](bool checked) { apply([checked](Configuration& info) { info.wave32_compute_enabled = checked; }); });
 	connect(m_ui->graphics_gpl, &QCheckBox::toggled, this,
 	        [apply](bool checked) { apply([checked](Configuration& info) { info.gpl_enabled = checked; }); });
+	connect(m_ui->graphics_fast_first_compute, &QCheckBox::toggled, this,
+	        [apply](bool checked) { apply([checked](Configuration& info) { info.compute_fast_first_enabled = checked; }); });
 }
 
 // First start "Choose game folder" and Advanced "Game folder: Change...".
@@ -1792,6 +1800,8 @@ QProcessEnvironment MainDialogPrivate::GameEnvironment(const Configuration& info
 	if (info.gpl_enabled) {
 		env.insert(QStringLiteral("KYTY_GPL"), QStringLiteral("1"));
 	}
+	env.insert(QStringLiteral("KYTY_PIPELINE_FAST_FIRST_COMPUTE"),
+	           info.compute_fast_first_enabled ? QStringLiteral("1") : QStringLiteral("0"));
 	// The Mods page's emulator-setting mods: an enabled plan entry with an "env" object (no memory writes).
 	if (QFile plan(Cheats::PlanPath(info.title_id)); plan.open(QIODevice::ReadOnly)) {
 		for (const auto& value: QJsonDocument::fromJson(plan.readAll()).object().value(QStringLiteral("mods")).toArray()) {
