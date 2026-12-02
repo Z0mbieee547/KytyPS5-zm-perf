@@ -88,7 +88,7 @@ lg 10 (cards, status icons).
 
 Padding 32 top and bottom. Brand block: padding 0 24 32, gap 4: "KytyPS5" (Brand/Wordmark, text/on-dark) and
 "YŌTEI FORK" (Label/Eyebrow, text/on-dark-muted). Nav items, then a spacer, then the footer (padding 0 24, gap 4,
-Label/Caption): "by Erlou" (on-dark), the fork version "v0.1" (`FORK_VERSION`, on-dark-muted), "F2 overlay ·
+Label/Caption): "by zm-perf" (on-dark), the fork version "v0.1" (`FORK_VERSION`, on-dark-muted), "F2 overlay ·
 Shift+F2 details" (on-dark-muted). Nav items: Play, Display, Graphics, Shaders, Advanced.
 
 **NavItem** — 248 × 46, padding left 24, dot 6 × 6, gap 12, Label/Nav.
@@ -221,7 +221,7 @@ Sections "Folders" (Game folder with "Change...", Log folder with "Open" — one
 emulator: a header with the command line, then the emulator's stderr; the newest 10 are kept — Emulator, Settings
 file: on Windows `Kyty.ini` next to `launcher.exe`), "Support" (Bug report: "Export bug report"), "Updates" (shown only where the update check is supported — off in
 the fork until it has its own release feed, `forkInfo.h`), "About": Version ("KytyPS5 · Yōtei fork · v0.1",
-description "by Erlou · emulator build <build>"), Licence ("GPL-2.0 (source code on GitHub)" and a "Source code"
+description "by zm-perf · emulator build <build>"), Licence ("GPL-2.0 (source code on GitHub)" and a "Source code"
 button once `FORK_REPOSITORY_URL` is set), Credits.
 
 **Export bug report** (`bugReport.cpp`): a dialog lists every file of the zip — `report/system.txt` (versions, OS,

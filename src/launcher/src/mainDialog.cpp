@@ -351,9 +351,10 @@ void MainDialogPrivate::Setup(MainDialog* main_dialog) {
 
 	SetCheck(m_ui->first_folder_check_status, m_ui->first_folder_check, m_ui->first_folder_check_description,
 	         {StatusIcon::Status::Error, tr("No game found"), tr("Pick the folder that contains eboot.bin and sce_sys.")});
-	m_ui->footer_version->setText(QString::fromLatin1(FORK_VERSION));
-	m_ui->label_Version->setText(QStringLiteral("KytyPS5 · Yōtei fork · ") + QString::fromLatin1(FORK_VERSION));
-	m_ui->row_version_description->setText(tr("by Erlou"));
+	m_ui->footer_version->setText(QString());
+	m_ui->footer_version->setVisible(false);
+	m_ui->label_Version->setText(QStringLiteral("KytyPS5 · zm-perf"));
+	m_ui->row_version_description->setText(tr("by zm-perf"));
 	m_ui->source_code_button->setVisible(FORK_REPOSITORY_URL[0] != '\0');
 	connect(m_ui->source_code_button, &QPushButton::clicked, this,
 	        []() { QDesktopServices::openUrl(QUrl(QString::fromLatin1(FORK_REPOSITORY_URL))); });
@@ -1304,7 +1305,7 @@ void MainDialogPrivate::ChooseGameFolder() {
 QList<BugReport::File> MainDialogPrivate::BugReportFiles() const {
 	QString     system;
 	QTextStream s(&system);
-	s << "KytyPS5 Yōtei fork " << FORK_VERSION << " - bug report, "
+	s << "KytyPS5 zm-perf - bug report, "
 	  << QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH:mm")) << "\n";
 	s << "Emulator build: " << (m_emulator_version.isEmpty() ? tr("(emulator not found)") : m_emulator_version) << "\n";
 	s << "OS: " << QSysInfo::prettyProductName() << " (kernel " << QSysInfo::kernelVersion() << ", "
@@ -1420,20 +1421,20 @@ void MainDialogPrivate::SaveScreenshots(const QString& dir) {
 	const auto sample_log = sample.filePath(QStringLiteral("kyty-20261023-170000.log"));
 	if (QFile file(sample_log); file.open(QIODevice::WriteOnly | QIODevice::Text)) {
 		const auto home = QDir::toNativeSeparators(QDir::homePath());
-		QTextStream(&file) << "KytyPS5 Yōtei fork " << FORK_VERSION << " launcher, 2026-10-23T17:00:00\n"
+		QTextStream(&file) << "KytyPS5 zm-perf launcher, 2026-10-23T17:00:00\n"
 		                   << "Emulator build: sample\n"
 		                   << "Command: \"" << home << "\\Games\\KytyPS5\\kyty_emulator.exe\" \"--screen-width\" "
-		                   << "\"3840\" \"--screen-height\" \"2160\" \"--user-name\" \"Erlou\" \"--user-id\" \"1000\" "
+		                   << "\"3840\" \"--screen-height\" \"2160\" \"--user-name\" \"zm-perf\" \"--user-id\" \"1000\" "
 		                   << "\"--game\" \"D:\\Games\\PPSA26344\\eboot.bin\"\n\n"
 		                   << "ENV_DEFAULT KYTY_SHADER_PRECOMPILE=1 source=code kind=config\n"
 		                   << "Vulkan device: NVIDIA GeForce RTX 5070 Ti\n"
 		                   << "pipeline cache: " << home << "\\Games\\KytyPS5\\_PipelineCache\\PPSA26344.bin\n"
 		                   << "temp: " << QDir::toNativeSeparators(QDir::tempPath()) << "\\kyty_spirv.tmp\n"
 		                   << "TEMP variable: " << qEnvironmentVariable("TEMP") << "\n"
-		                   << "host: " << QSysInfo::machineHostName() << ", user Erlou signed in\n";
+		                   << "host: " << QSysInfo::machineHostName() << ", user zm-perf signed in\n";
 	}
 	BugReport::Scrubber scrubber;
-	scrubber.AddUserName(QStringLiteral("Erlou"));
+	scrubber.AddUserName(QStringLiteral("zm-perf"));
 	for (const auto& name: m_ui->widget->UserNames()) {
 		scrubber.AddUserName(name);
 	}
@@ -1495,7 +1496,7 @@ void MainDialogPrivate::FindInterpreter() {
 
 		if (lines.count() >= 2) {
 			m_emulator_version = lines.at(0).startsWith("exe_name") ? lines.at(1) : lines.at(0);
-			m_ui->row_version_description->setText(tr("by Erlou · emulator build %1").arg(m_emulator_version));
+			m_ui->row_version_description->setText(tr("by zm-perf"));
 		} else {
 			m_emulator = Emulator::NoAnswer;
 		}
@@ -1867,7 +1868,7 @@ QString MainDialogPrivate::StartRunLog(const QString& command) const {
 	if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
 		return {};
 	}
-	QTextStream(&file) << "KytyPS5 Yōtei fork " << FORK_VERSION << " launcher, " << now.toString(Qt::ISODate) << "\n"
+	QTextStream(&file) << "KytyPS5 zm-perf launcher, " << now.toString(Qt::ISODate) << "\n"
 	                   << "Emulator build: " << m_emulator_version << "\n"
 	                   << "Command: " << command << "\n\n";
 	return path;

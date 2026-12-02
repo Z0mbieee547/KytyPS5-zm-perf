@@ -21,7 +21,7 @@
    </size>
   </property>
   <property name="windowTitle">
-   <string>KytyPS5 · Yōtei fork</string>
+   <string>KytyPS5 · zm-perf</string>
   </property>
   <property name="locale">
    <locale language="English" country="UnitedStates"/>
@@ -202,7 +202,7 @@
         <item>
          <widget class="QLabel" name="footer_author">
           <property name="text">
-           <string notr="true">by Erlou</string>
+           <string notr="true">by zm-perf</string>
           </property>
           <property name="textStyle" stdset="0">
            <string notr="true">Label/Caption</string>
@@ -1890,7 +1890,7 @@
                <item>
                 <widget class="QLabel" name="label_Version">
                  <property name="text">
-                  <string notr="true">KytyPS5 · Yōtei fork</string>
+                  <string notr="true">KytyPS5 · zm-perf</string>
                  </property>
                  <property name="textInteractionFlags">
                   <set>Qt::TextSelectableByMouse</set>
@@ -1903,7 +1903,7 @@
                <item>
                 <widget class="QLabel" name="row_version_description">
                  <property name="text">
-                  <string notr="true">by Erlou</string>
+                  <string notr="true">by zm-perf</string>
                  </property>
                  <property name="textStyle" stdset="0">
                   <string notr="true">Body/Description</string>
