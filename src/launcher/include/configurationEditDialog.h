@@ -54,6 +54,7 @@ private:
 	QCheckBox*                   m_gpl_check              = nullptr;
 	QCheckBox*                   m_fast_first_compute_check = nullptr;
 	QCheckBox*                   m_ir_dom_loads_check       = nullptr;
+	QCheckBox*                   m_zero_debug_check         = nullptr;
 	QSpinBox*                    m_vram_budget_spin         = nullptr;
 	QSpinBox*                    m_vram_headroom_spin       = nullptr;
 	QSpinBox*                    m_ram_cache_spin           = nullptr;
