@@ -1,4 +1,4 @@
-﻿# Agent Instructions (`KytyPS5-Erlou`)
+# Agent Instructions (`KytyPS5-zm-perf`)
 
 ## Session Handoff (Read First)
 - **Always read `SESSION_HANDOFF.md` on Turn 1** for current HEAD, build/PGO commands, verified PresentMon v2 baselines, reverted/incompatible changes (DO NOT RE-TRY), and the prioritized next-session queue.

@@ -1,19 +1,19 @@
-﻿# Session Handoff — `KytyPS5-Erlou` (Ghost of Yōtei `PPSA26344`)
+# Session Handoff — `KytyPS5-zm-perf` (Ghost of Yōtei `PPSA26344`)
 
 > **Read this file on Turn 1 of every new session** alongside `TOOLS.local.md` and `AGENTS.md`.
 > Last updated: 2026-11-30 (code HEAD `93f289ee` on `main`).
 
 ## 1. Current HEAD, Environment & Build Recipe
 
-- **Repo & Branch**: `E:\Emulator\KytyPS5-Erlou` (`Erlou93/KytyPS5-Erlou`), branch `main`
-- **Code HEAD**: `93f289ee` (*`01902cf7` + opt-in 4-part `VK_EXT_graphics_pipeline_library` fast-linking behind `KYTY_GPL=1` (default OFF), built with `yotei-erlou-v2.profdata`*)
-- **Deployed Executable**: `E:\Emulator\KytyPS5-Erlou\_Build\windows\install\kyty_emulator.exe`
+- **Repo & Branch**: `E:\Emulator\KytyPS5-zm-perf` (`zm-perf/KytyPS5-zm-perf`), branch `main`
+- **Code HEAD**: `93f289ee` (*`01902cf7` + opt-in 4-part `VK_EXT_graphics_pipeline_library` fast-linking behind `KYTY_GPL=1` (default OFF), built with `yotei-zm-perf-v2.profdata`*)
+- **Deployed Executable**: `E:\Emulator\KytyPS5-zm-perf\_Build\windows\install\kyty_emulator.exe`
 - **Target Game**: *Ghost of Yōtei* (`PPSA26344`, `v02.002.000`, `C:/Ghost of Yotei/PPSA26344-app/eboot.bin`)
 - **Host Hardware**: NVIDIA GeForce RTX 5070 (12 GB) + Intel Core Ultra 7 270K Plus (24 logical CPUs) on Windows 11
 - **Active Game Patch (`_Build\windows\launcher\_Patches\PPSA26344.json`)**: `Render 1080p` ON, `Disable RTGI` ON, `Disable Cascaded Shadow Map Draws` OFF.
 
 ### Build & Deploy Commands (Ninja + `clang-cl` + `sccache` + LLVM IR PGO v2)
-- **Compiler**: `E:/Emulator/KytyPS5-GTA/_Build/toolchain/LLVM/bin/clang-cl.exe` (`CMAKE_BUILD_TYPE=Release`, `KYTY_PGO_MODE=USE`, `KYTY_PGO_PROFILE=E:/Emulator/KytyPS5-Erlou/_Build/windows/pgo/yotei-erlou-v2.profdata`).
+- **Compiler**: `E:/Emulator/KytyPS5-GTA/_Build/toolchain/LLVM/bin/clang-cl.exe` (`CMAKE_BUILD_TYPE=Release`, `KYTY_PGO_MODE=USE`, `KYTY_PGO_PROFILE=E:/Emulator/KytyPS5-zm-perf/_Build/windows/pgo/yotei-zm-perf-v2.profdata`).
 - **ALWAYS `git commit` BEFORE building** so `kytyGitVersion.h` is not `-dirty` (which disables `_PipelineCache\PPSA26344.bin` at `pipelineCache.cpp:1996`):
   ```powershell
   cmake --build _Build/windows --target kyty_emulator -j 24
@@ -28,14 +28,14 @@
   ```powershell
   cmake -B _Build/windows -DKYTY_PGO_MODE=GEN
   cmake --build _Build/windows --target kyty_emulator -j 24
-  # Run 1080p village pan with LLVM_PROFILE_FILE=E:/Emulator/KytyPS5-Erlou/_Build/windows/pgo/%p.profraw
-  & 'E:\Emulator\KytyPS5-GTA\_Build\toolchain\LLVM\bin\llvm-profdata.exe' merge -output=_Build/windows/pgo/yotei-erlou-v2.profdata _Build/windows/pgo/*.profraw
-  cmake -B _Build/windows -DKYTY_PGO_MODE=USE -DKYTY_PGO_PROFILE=E:/Emulator/KytyPS5-Erlou/_Build/windows/pgo/yotei-erlou-v2.profdata
+  # Run 1080p village pan with LLVM_PROFILE_FILE=E:/Emulator/KytyPS5-zm-perf/_Build/windows/pgo/%p.profraw
+  & 'E:\Emulator\KytyPS5-GTA\_Build\toolchain\LLVM\bin\llvm-profdata.exe' merge -output=_Build/windows/pgo/yotei-zm-perf-v2.profdata _Build/windows/pgo/*.profraw
+  cmake -B _Build/windows -DKYTY_PGO_MODE=USE -DKYTY_PGO_PROFILE=E:/Emulator/KytyPS5-zm-perf/_Build/windows/pgo/yotei-zm-perf-v2.profdata
   cmake --build _Build/windows --target kyty_emulator -j 24
   ```
 
 ### Key Runtime Environment Variables
-- `KYTY_DLSS_FG=1` / `KYTY_DLSS_FG_MULT=2|3|4` / `KYTY_STREAMLINE_DIR=E:\Emulator\KytyPS5-Erlou\_Build\windows\install\streamline\bin\x64` (Streamline v2.14.16 downloaded via `Get-NVIDIA-DLSS.cmd`, never committed).
+- `KYTY_DLSS_FG=1` / `KYTY_DLSS_FG_MULT=2|3|4` / `KYTY_STREAMLINE_DIR=E:\Emulator\KytyPS5-zm-perf\_Build\windows\install\streamline\bin\x64` (Streamline v2.14.16 downloaded via `Get-NVIDIA-DLSS.cmd`, never committed).
 - `KYTY_WAVE32_COMPUTE=1` (**default on Wave32 GPUs as of `5e5aaf6f`**) | `0` (override to disable selective 1× Wave32 compute lowering).
 - `KYTY_PIPELINE_BINARY_CACHE=1`, `KYTY_SHADER_REVISION` pinned to `"bc38662a0c402095b36dc8ff405e733d15579ae2"`, `KYTY_TRACE_PERF=0` (unset for PresentMon runs).
 - Launch via detached hidden PowerShell calling `_Build\windows\run-presentmon-bench.ps1 -Label '<name>'`, and verify boot with `DCC_GPU_CHECK` in stderr + Computer Use MCP `screenshot(target_app="kyty_emulator.exe")`.
@@ -66,7 +66,7 @@
 
 ## 4. Verified Baselines (`KYTY_TRACE_PERF=0`, 1080p Village Pan, 2× DLSS FG)
 
-All logs & PresentMon v2 CSVs live in `E:\Emulator\KytyPS5-Erlou\_Build\windows\_Logs\`:
+All logs & PresentMon v2 CSVs live in `E:\Emulator\KytyPS5-zm-perf\_Build\windows\_Logs\`:
 
 | Build & Mode | CSV File | Window | Avg (FPS) | p95 | 1% Low | Max | `>100 ms` | CPUBusy | GPUBusy | Live HUD (Orig / 2× FG) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -86,7 +86,7 @@ All three runs: `BINDLESS_HEAP_FAIL = 0`, `STREAMLINE_ERR = 0`, `RESOLVE_HELPER_
    - P-core `EfficiencyClass` pinning (`cores.rs`) for `Thread_GpuExecute`, `Thread_GpuResolve`, `Thread_VkRecord`, and `CommandProcessor` on the 270K Plus hybrid CPU.
    - Pre-allocated 64 KiB VMA buffer pool (`ahead.rs`) to cut per-draw staging/allocation overhead.
    - Async `BindlessTable` / `ImageHeap` sync at submit (`heap_marks.rs`).
-4. **Finish `KytyPS5-upstream` `6c8f648` (`ImageHeap` physical-view slot sharing) & `832d6da` (init order)** when/if `m_image_heap` is enabled in `RenderContext` (currently `m_pipeline_cache(graphics, nullptr)` because Erlou uses `BindlessTable`).
+4. **Finish `KytyPS5-upstream` `6c8f648` (`ImageHeap` physical-view slot sharing) & `832d6da` (init order)** when/if `m_image_heap` is enabled in `RenderContext` (currently `m_pipeline_cache(graphics, nullptr)` because zm-perf uses `BindlessTable`).
 
 ## 6. Session Update (2026-11-30, HEAD `8aea819e`)
 
@@ -108,15 +108,15 @@ All three runs: `BINDLESS_HEAP_FAIL = 0`, `STREAMLINE_ERR = 0`, `RESOLVE_HELPER_
 
 ### Additional DO NOT RE-TRY / Lessons Learned
 - **Hybrid P-core/E-core `ResolveHelper`/`ResolveDispatcher` re-pinning (`2947636f`..`ea232bfa`)**: Reverted — regressed 1% lows (`33.4 -> 24.5 FPS` or starvation).
-- **Hot-page `VirtualProtect` skipping (`KytyPS5-GTA@c63adc3`, `ed438776`)**: Reverted — same-binary A/B regressed `-0.6 FPS` (Erlou already batches protections via `UploadBatchScope` + `g_cpu_deferred_regions`).
+- **Hot-page `VirtualProtect` skipping (`KytyPS5-GTA@c63adc3`, `ed438776`)**: Reverted — same-binary A/B regressed `-0.6 FPS` (zm-perf already batches protections via `UploadBatchScope` + `g_cpu_deferred_regions`).
 - **Pre-allocated 64 KiB VMA pool (`ahead.rs`) & `ImageHeap` (`6c8f648`/`832d6da`)**: Not applicable (`vmaCreateBuffer` is `0.000 s` in village VTune; `m_image_heap` is `nullptr`).
 - **LLVM IR PGO v2 CFG-hash sensitivity (`c323dd48`, reverted)**: Editing control flow directly inside hot functions (`RebindBuffers`, `CommitBindings`, `PrepareBindingsToday`) discarded `2.18B` PGO counts and regressed `CPUBusy` (`31.09 -> 38.40 ms`). Keep hot-path edits in separate helpers or re-collect LLVM IR PGO v2 afterward.
 
 ### Locked-In Commits (`5e5aaf6f` + `0aea0e5e`) & Reverted PGO v3 Experiment
 - **`5e5aaf6f` (`src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.cpp`)**: Enabled `KYTY_WAVE32_COMPUTE` by default on Wave32 GPUs (`host_subgroup_size == 32u`; `KYTY_WAVE32_COMPUTE=0` overrides). Delivers **~2.1×** fullscreen village performance (`28.58 ms` -> `13.02-13.55 ms` avg, `p95` `70.82` -> `29.01 ms`, `GPUBusy` `19.87` -> `10.02-10.61 ms`).
 - **`0aea0e5e` (`src/graphics/host_gpu/renderer/cache/bufferCache.cpp`)**: PGO-safe `O(1)` fast-path + ascending-resource early-out in `PlanStageEntry` and zero-division cursor wrap in `PlanBufferFind` (zero PGO warnings, neutral within camera-pan variance, `>100 ms` hitches `2 -> 1`).
-- **Reverted — `25c56435` + `yotei-erlou-v3.profdata`**: Lazy `null_share_kinds` + inline `FastBytesEqual`/`512`-slot `t_fv_cache` discarded `2.58B` counts against `yotei-erlou-v2.profdata`. Re-collecting `yotei-erlou-v3.profdata` from a short run produced only `68.7B` total counts (vs `124.7B` in `yotei-erlou-v2.profdata`, skewed toward boot/Main Menu) and regressed settled fullscreen village to `45.52 ms` (`22.0 FPS`, `p95 158.23 ms`, `>100 ms = 88`). Reverted to `0aea0e5e` + `yotei-erlou-v2.profdata` and redeployed.
-- **Next-Session PGO-Safe Candidate**: Leaf-only lock-skip inside `ApplyNullFormattedShare` (`ResourceMaterialization.cpp:2845`) without touching `MaterializeResourcesImpl` (preserves 100% of `yotei-erlou-v2.profdata`), or a long (`>60s` pure village gameplay) PGO collection if modifying hot-path CFGs.
+- **Reverted — `25c56435` + `yotei-zm-perf-v3.profdata`**: Lazy `null_share_kinds` + inline `FastBytesEqual`/`512`-slot `t_fv_cache` discarded `2.58B` counts against `yotei-zm-perf-v2.profdata`. Re-collecting `yotei-zm-perf-v3.profdata` from a short run produced only `68.7B` total counts (vs `124.7B` in `yotei-zm-perf-v2.profdata`, skewed toward boot/Main Menu) and regressed settled fullscreen village to `45.52 ms` (`22.0 FPS`, `p95 158.23 ms`, `>100 ms = 88`). Reverted to `0aea0e5e` + `yotei-zm-perf-v2.profdata` and redeployed.
+- **Next-Session PGO-Safe Candidate**: Leaf-only lock-skip inside `ApplyNullFormattedShare` (`ResourceMaterialization.cpp:2845`) without touching `MaterializeResourcesImpl` (preserves 100% of `yotei-zm-perf-v2.profdata`), or a long (`>60s` pure village gameplay) PGO collection if modifying hot-path CFGs.
 - **`01902cf7` (`src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp`)**: Leaf-only lock-skip in `ApplyNullFormattedShare` (`HasNonZeroKind` + `[[likely]]`) without touching `MaterializeResourcesImpl` (`818M` PGO counts preserved). Live village HUD lifted to **`102.6 FPS`** (`51.3 FPS` native, **`Worst: 21.7 ms`** vs `97.6 FPS` / `Worst 22.9 ms` on `8aea819e` W32), PresentMon v2 pre-screenshot window `ind[140:585]` (`n=445`): `16.00 ms` (`62.5 FPS`, `>100 ms = 1`, `GPUBusy 12.94 ms`).
 - **Reverted — `5bfcabfe` (`BindlessTable::UpdateTableOwners` swap-and-pop)**: Discarded `103.9M` PGO counts on `UpdateTableOwners` with zero HUD gain (`102.3 FPS` / `Worst 21.6 ms`) and higher `p95` (`49.71 ms`, `>100 ms = 3`). Reverted to **`01902cf7`**.
 - **PresentMon + Streamline Rule**: Always slice PresentMon CSVs strictly **before** taking a Desktop Duplication `screenshot` (Desktop Duplication on fullscreen 2x DLSS FG triggers Streamline `Frame rate over 100.00ms` / `FC feedback: 1` pacing drops).

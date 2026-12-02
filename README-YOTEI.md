@@ -6,8 +6,8 @@ tree is made, measured and tested against that game. Other titles are not tested
 KytyPS5; use upstream for them. The upstream README ([KytyPS5](https://github.com/KytyPS5/KytyPS5#readme)) is kept
 unchanged in the source tree as `README.md`.
 
-Downloads and bug reports: [github.com/Erlou93/KytyPS5-Yotei](https://github.com/Erlou93/KytyPS5-Yotei)
-([Releases](https://github.com/Erlou93/KytyPS5-Yotei/releases), [Issues](https://github.com/Erlou93/KytyPS5-Yotei/issues)).
+Downloads and bug reports: [github.com/zm-perf/KytyPS5-zm-perf](https://github.com/zm-perf/KytyPS5-zm-perf)
+([Releases](https://github.com/zm-perf/KytyPS5-zm-perf/releases), [Issues](https://github.com/zm-perf/KytyPS5-zm-perf/issues)).
 
 This repository contains **no game files, no firmware, no system software and no material taken from the game's
 code**. You need your own legally obtained dump of the game. Where the emulator relies on how the game behaves (for
@@ -65,7 +65,7 @@ of system memory in play; with 16 GB Windows runs out of memory and pages to dis
 6. **If the game crashes:** every run writes a log to `_Logs` next to the emulator (the newest 10 are kept). Launcher,
    Advanced page, **Export bug report** packs the newest logs, the settings and the system info into one zip, with your
    user and computer names replaced; attach it to an issue at
-   [github.com/Erlou93/KytyPS5-Yotei/issues](https://github.com/Erlou93/KytyPS5-Yotei/issues).
+   [github.com/zm-perf/KytyPS5-zm-perf/issues](https://github.com/zm-perf/KytyPS5-zm-perf/issues).
 
 The package has the same steps with pictures in `KytyPS5-Yotei-Player-Guide.pdf`.
 

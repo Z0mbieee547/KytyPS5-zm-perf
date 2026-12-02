@@ -1,5 +1,5 @@
 
-- **Report a problem:** [Issues](https://github.com/Erlou93/KytyPS5-Yotei/issues): attach the zip from the launcher's
+- **Report a problem:** [Issues](https://github.com/zm-perf/KytyPS5-zm-perf/issues): attach the zip from the launcher's
   Advanced → Export bug report.
 - **Developers:** [CONTRIBUTING.md](../CONTRIBUTING.md), [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md),
   [docs/FIXES.md](../docs/FIXES.md), [docs/PERFORMANCE.md](../docs/PERFORMANCE.md).
