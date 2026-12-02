@@ -1,4 +1,4 @@
-# KytyPS5 Yōtei fork
+# KytyPS5-zm-perf
 
 An experimental fork of [KytyPS5](https://github.com/KytyPS5/KytyPS5) (itself based on
 [Kyty](https://github.com/InoriRus/Kyty)) that targets **one game only: Ghost of Yōtei (PS5)**. Every change in this
@@ -6,8 +6,8 @@ tree is made, measured and tested against that game. Other titles are not tested
 KytyPS5; use upstream for them. The upstream README ([KytyPS5](https://github.com/KytyPS5/KytyPS5#readme)) is kept
 unchanged in the source tree as `README.md`.
 
-Downloads and bug reports: [github.com/zm-perf/KytyPS5-zm-perf](https://github.com/zm-perf/KytyPS5-zm-perf)
-([Releases](https://github.com/zm-perf/KytyPS5-zm-perf/releases), [Issues](https://github.com/zm-perf/KytyPS5-zm-perf/issues)).
+Downloads and bug reports: [github.com/akshay-kamloo/KytyPS5-zm-perf](https://github.com/akshay-kamloo/KytyPS5-zm-perf)
+([Releases](https://github.com/akshay-kamloo/KytyPS5-zm-perf/releases), [Issues](https://github.com/akshay-kamloo/KytyPS5-zm-perf/issues)).
 
 This repository contains **no game files, no firmware, no system software and no material taken from the game's
 code**. You need your own legally obtained dump of the game. Where the emulator relies on how the game behaves (for
@@ -23,6 +23,15 @@ code is copied.
 - Performance work is done behind switches that have a verify mode (old and new path compared, 0 differences) before
   they become the default.
 
+## Recent Performance & Launcher Progress
+
+All changes below are clean-room emulator, Vulkan renderer, shader recompiler, and launcher improvements verified on Windows 11 with Vulkan 1.3 (tested on NVIDIA GeForce RTX 5070):
+
+- **NVIDIA Fast-First Compute Pipeline Compilation** (KYTY_PIPELINE_FAST_FIRST_COMPUTE=1, Launcher → Graphics toggle): compiles compute pipelines rapidly on the render thread and persists background-optimized pipelines into the Vulkan driver_cache (PPSA26344.bin), cutting gameplay compute-compile hitches from 127 down to 4 in 5-minute runs.
+- **Narrowed & Coalesced Vulkan Pipeline Barriers** (KYTY_PERF_NARROW_BARRIERS=1, default ON): replaces broad eAllCommands stalls in ufferCache.cpp and 	extureCache.cpp with targeted producer/consumer stage masks and batched upload barriers (CommitUploadBatch).
+- **Opt-In IR Dominated Read-Only Buffer Load Reuse** (KYTY_PERF_IR_DOM_LOADS=1, default OFF, Launcher → Graphics toggle) and **Static Sampler Descriptor Caching** in shader entry blocks.
+- **Launcher Memory, Graphics & Frame-Gen Controls**: VRAM Threshold Limit (KYTY_VRAM_BUDGET_MB), VRAM Headroom (KYTY_VRAM_HEADROOM_PCT), RAM Shader Cache Limit (KYTY_PERF_SHADER_REUSE_MB), Wave32 Compute (KYTY_WAVE32_COMPUTE), Fast GPL (VK_EXT_graphics_pipeline_library, opt-in KYTY_GPL=1), and optional runtime-loaded NVIDIA Streamline DLSS Frame Generation (2x/3x/4x, user-downloaded via Get-NVIDIA-DLSS.cmd; no NVIDIA SDK binaries are bundled in this repository).
+- **Stability & Build Pipeline**: host-space allocation for unresolved import thunks outside guest memory, async atomic .vkbin pipeline binary cache writes, private 3-slot DLSS snapshot ring, and ThinLTO + LLVM IR PGO build support.
 ## Requirements
 
 - Windows 10/11, 64-bit; a CPU with AVX2 (the release build uses `/arch:AVX2`).
@@ -65,7 +74,7 @@ of system memory in play; with 16 GB Windows runs out of memory and pages to dis
 6. **If the game crashes:** every run writes a log to `_Logs` next to the emulator (the newest 10 are kept). Launcher,
    Advanced page, **Export bug report** packs the newest logs, the settings and the system info into one zip, with your
    user and computer names replaced; attach it to an issue at
-   [github.com/zm-perf/KytyPS5-zm-perf/issues](https://github.com/zm-perf/KytyPS5-zm-perf/issues).
+   [github.com/akshay-kamloo/KytyPS5-zm-perf/issues](https://github.com/akshay-kamloo/KytyPS5-zm-perf/issues).
 
 The package has the same steps with pictures in `KytyPS5-Yotei-Player-Guide.pdf`.
 

@@ -1,22 +1,25 @@
-# Agent Instructions (`KytyPS5-zm-perf`)
+# Developer & Agent Instructions (KytyPS5-zm-perf)
 
-## Session Handoff (Read First)
-- **Always read `SESSION_HANDOFF.md` on Turn 1** for current HEAD, build/PGO commands, verified PresentMon v2 baselines, reverted/incompatible changes (DO NOT RE-TRY), and the prioritized next-session queue.
+## Session Handoff
+- Read SESSION_HANDOFF.md for current progress, build/PGO workflow, verified regressions (do not re-try), and active optimization priorities.
+
+## Legal & Clean-Room Hygiene
+- Never commit copyrighted game files, firmware, system software, decryption keys, shader dumps, .kyhints files, decompiler output, or addresses/symbols from game executables.
+- Never commit proprietary third-party SDK binaries (such as NVIDIA Streamline DLLs; users fetch them separately via Get-NVIDIA-DLSS.cmd).
+- Keep upstream GPL-2.0-only (LICENSE) and original Kyty MIT (LICENSES/Kyty-MIT.txt) notices intact.
 
 ## Build & Git Hygiene
-- Keep `main` clean (commit changes before benchmarking) so `kytyGitVersion.h` is not marked `-dirty` and `_PipelineCache` stays enabled.
-- Machine-specific tool paths live in the gitignored `TOOLS.local.md` in the repo root — read it before invoking profiling, debugging, or reverse-engineering tools.
+- Keep main clean (commit changes before final builds/benchmarks) so kytyGitVersion.h is not marked -dirty and _PipelineCache stays enabled.
+- Machine-specific local tool paths belong in the gitignored TOOLS.local.md in the repo root.
 
-## Installed Local Toolchain & When to Use It
-Proactively invoke the matching local CLI tool (exact paths in `TOOLS.local.md`) instead of guessing or relying solely on `KYTY_TRACE_*` logs:
+## Recommended Local Profiling & Debugging Toolchain
 
-| Task / Investigation | Required Tool(s) |
+| Task / Investigation | Recommended Tool(s) |
 | :--- | :--- |
-| Clean FPS / CPU vs. GPU Busy A/B benchmarks (no `KYTY_TRACE_*` overhead) | `presentmon-cli` |
-| CPU single-thread / Execution Thread / lock-contention profiling (P-core/E-core aware) | `vtune` + `nsys` (Vulkan + WDDM timeline) |
-| Windows `VirtualProtect` TLB shootdowns & page-fault latency | `wpr` + `wpa` / `wpaexporter` |
-| Megashader SPIR-V bloat & offline frame replay (without PlayGo boot) | `spirv-cross` (to GLSL), `spirv-dis`, `spirv-opt`, `gfxrecon-capture-vulkan.py` + `gfxrecon-replay` |
-| Visual bugs, descriptor/barrier inspection & SASS bottlenecks | `renderdoccmd` / RenderDoc + `ngfx` (NVIDIA Nsight Graphics) |
-| Crashes, access violations & multi-thread deadlocks | `procdump64` (minidumps) + `cdb` (call stacks / `!analyze -v`) |
-| PS5 `eboot.bin` / `.prx` reverse engineering & `PPSA26344.json` patches | `analyzeHeadless.bat` (Ghidra) or `ghidra-mcp` |
-| Fast incremental C++ rebuilds (`clang-cl` / Ninja) | `sccache` (or `ccache`) |
+| Clean FPS / CPU vs. GPU Busy A/B benchmarks | presentmon-cli |
+| CPU single-thread / Execution Thread / lock-contention profiling | vtune + nsys |
+| Windows VirtualProtect TLB shootdowns & page-fault latency | wpr + wpa / wpaexporter |
+| SPIR-V inspection & offline Vulkan frame replay | spirv-cross, spirv-dis, spirv-opt, gfxrecon-replay |
+| Visual bugs, descriptor/barrier inspection & shader bottlenecks | renderdoccmd / RenderDoc + NVIDIA Nsight Graphics |
+| Crashes, access violations & multi-thread deadlocks | procdump64 + cdb |
+| Fast incremental C++ rebuilds (clang-cl / Ninja) | sccache (or ccache) |
