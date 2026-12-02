@@ -85,7 +85,8 @@ QList<Gpu> ListGpus() {
 		VkPhysicalDeviceMemoryProperties memory {};
 		f->vkGetPhysicalDeviceMemoryProperties(device, &memory);
 		Gpu gpu;
-		gpu.name     = QString::fromUtf8(properties.deviceName);
+		gpu.name      = QString::fromUtf8(properties.deviceName);
+		gpu.vendor_id = properties.vendorID;
 		gpu.discrete = properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
 		gpu.driver   = DriverVersion(properties);
 		for (uint32_t heap = 0; heap < memory.memoryHeapCount; heap++) {

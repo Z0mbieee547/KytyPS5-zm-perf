@@ -11,6 +11,7 @@ namespace HostInfo {
 struct Gpu {
 	QString name;
 	quint64 vram_bytes = 0; // the largest device-local memory heap
+	quint32 vendor_id  = 0; // PCI vendor ID (0x10DE NVIDIA, 0x1002 AMD, 0x8086 Intel)
 	bool    discrete   = false;
 	QString driver;         // driver version, written the way the vendor numbers it
 };

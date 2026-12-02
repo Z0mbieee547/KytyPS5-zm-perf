@@ -214,6 +214,7 @@ private:
 	void SetPlayDark(bool dark);
 	void LoadSettingsPages();
 	void ConnectSettingsPages();
+	void ApplyRecommendedSettings();
 	void UpdateCacheInfo();
 	void ChooseGameFolder();
 	void ClearCache();
@@ -1269,6 +1270,153 @@ void MainDialogPrivate::ConnectSettingsPages() {
 	        [apply](int value) { apply([value](Configuration& info) { info.vram_headroom_pct = value; }); });
 	connect(m_ui->graphics_ram_cache_mb, qOverload<int>(&QSpinBox::valueChanged), this,
 	        [apply](int value) { apply([value](Configuration& info) { info.ram_shader_cache_mb = value; }); });
+	connect(m_ui->graphics_recommended_button, &QPushButton::clicked, this, [this]() { ApplyRecommendedSettings(); });
+}
+
+void MainDialogPrivate::ApplyRecommendedSettings() {
+	auto* info = m_ui->widget->EditableConfiguration();
+	if (info == nullptr) {
+		return;
+	}
+
+	const auto& gpus    = HostInfo::Gpus();
+	const int   gpu_idx = HostInfo::ResolveGpuIndex(-1);
+	HostInfo::Gpu gpu {};
+	if (gpu_idx >= 0 && gpu_idx < gpus.size()) {
+		gpu = gpus.at(gpu_idx);
+	}
+
+	constexpr quint32 VENDOR_NVIDIA = 0x10DE;
+	constexpr quint32 VENDOR_AMD    = 0x1002;
+	const bool is_nvidia = gpu.vendor_id == VENDOR_NVIDIA || gpu.name.contains(QStringLiteral("NVIDIA"), Qt::CaseInsensitive);
+	const bool is_amd    = gpu.vendor_id == VENDOR_AMD || gpu.name.contains(QStringLiteral("AMD"), Qt::CaseInsensitive) ||
+	                       gpu.name.contains(QStringLiteral("Radeon"), Qt::CaseInsensitive);
+	const quint64 vram_mib = gpu.vram_bytes / (1024ULL * 1024ULL);
+	const quint64 ram_gib  = HostInfo::TotalRamBytes() / (1024ULL * 1024ULL * 1024ULL);
+	const int     cores    = std::max(1, QThread::idealThreadCount());
+
+	// Check Streamline DLSS FG DLL availability next to emulator or launcher
+	auto has_streamline_in = [](const QString& base_dir) {
+		if (base_dir.isEmpty()) return false;
+		const QDir d(base_dir + QStringLiteral("/streamline/bin/x64"));
+		return d.exists(QStringLiteral("sl.interposer.dll")) && d.exists(QStringLiteral("sl.dlss_g.dll"));
+	};
+	const QString emu_dir = m_emulator_path.isEmpty() ? QString() : QFileInfo(m_emulator_path).absolutePath();
+	const bool has_streamline = has_streamline_in(info->streamline_dir) ||
+	                            (!info->streamline_dir.trimmed().isEmpty() &&
+	                             QFileInfo::exists(info->streamline_dir.trimmed() + QStringLiteral("/sl.dlss_g.dll"))) ||
+	                            has_streamline_in(emu_dir) ||
+	                            has_streamline_in(QApplication::applicationDirPath());
+
+	static const QRegularExpression rtx40_50_re(QStringLiteral("\\bRTX\\s*[45]\\d{3}\\b"),
+	                                            QRegularExpression::CaseInsensitiveOption);
+	const bool supports_dlss_fg = is_nvidia && rtx40_50_re.match(gpu.name).hasMatch() && vram_mib >= 10240ULL && has_streamline;
+
+	// Monitor physical resolution
+	int mon_w = 1920;
+	int mon_h = 1080;
+	if (const QScreen* screen = m_main_dialog != nullptr ? m_main_dialog->screen() : QGuiApplication::primaryScreen();
+	    screen != nullptr) {
+		const QSize  sz  = screen->size();
+		const qreal  dpr = screen->devicePixelRatio();
+		mon_w            = static_cast<int>(std::llround(static_cast<double>(sz.width()) * dpr));
+		mon_h            = static_cast<int>(std::llround(static_cast<double>(sz.height()) * dpr));
+	}
+
+	Configuration::Resolution rec_res = Configuration::Resolution::R1920X1080;
+	if (mon_w >= 3840 && mon_h >= 2160 && vram_mib >= 15360ULL) {
+		rec_res = Configuration::Resolution::R3840X2160;
+	} else if (mon_w >= 2560 && mon_h >= 1440 && vram_mib >= 10240ULL) {
+		rec_res = Configuration::Resolution::R2560X1440;
+	}
+
+	// VRAM budget & headroom tuned to prevent Windows WDDM VRAM paging cliffs
+	int rec_vram_mb       = 0;
+	int rec_headroom_pct  = 15;
+	if (vram_mib >= 20480ULL) {
+		rec_vram_mb      = 0;     // Auto on 24 GB+ GPUs
+		rec_headroom_pct = 10;
+	} else if (vram_mib >= 14336ULL) {
+		rec_vram_mb      = 13312; // 13 GiB cap on 16 GB GPUs
+		rec_headroom_pct = 10;
+	} else if (vram_mib >= 10240ULL) {
+		rec_vram_mb      = 9728;  // 9.5 GiB cap on 12 GB GPUs (safe below ~10.9 GiB Windows budget)
+		rec_headroom_pct = 12;
+	} else if (vram_mib >= 7168ULL) {
+		rec_vram_mb      = 6400;  // 6.25 GiB cap on 8 GB GPUs
+		rec_headroom_pct = 15;
+	}
+
+	// RAM shader cache budget (leave comfortable headroom for OS + game commit)
+	int rec_ram_cache_mb = 2048;
+	if (ram_gib >= 48ULL) {
+		rec_ram_cache_mb = 12288;
+	} else if (ram_gib >= 28ULL) {
+		rec_ram_cache_mb = 8192;
+	} else if (ram_gib >= 20ULL) {
+		rec_ram_cache_mb = 4096;
+	}
+
+	const int rec_threads = std::clamp(cores - std::max(2, cores / 6), 2, 24);
+
+	info->gpu_index                  = -1;
+	info->screen_resolution          = rec_res;
+	info->fullscreen_enabled         = true;
+	info->present_mode               = Configuration::PresentMode::Mailbox;
+	info->tessellation_enabled       = true;
+	info->readback_linear_images     = true;
+	info->dlss_fg_enabled            = supports_dlss_fg;
+	info->dlss_fg_multiplier         = 2;
+	info->wave32_compute_enabled     = is_nvidia || (is_amd && gpu.discrete);
+	info->compute_fast_first_enabled = is_nvidia;
+	info->gpl_enabled                = false;
+	info->ir_dom_loads_enabled       = false;
+	info->vram_budget_mb             = rec_vram_mb;
+	info->vram_headroom_pct          = rec_headroom_pct;
+	info->ram_shader_cache_mb        = rec_ram_cache_mb;
+
+	m_ui->widget->CommitSettings();
+	if (m_ui->precompile_threads != nullptr && m_ui->precompile_threads->isEnabled()) {
+		m_ui->precompile_threads->setValue(rec_threads);
+	}
+	LoadSettingsPages();
+	UpdatePlaySummary(m_ui->widget->GetSelectedItem());
+
+	const QString gpu_desc = gpu.name.isEmpty() ? tr("Unknown GPU") : HostInfo::GpuText(gpu);
+	const QString vram_str = rec_vram_mb == 0 ? tr("Auto") : QStringLiteral("%1 MiB").arg(rec_vram_mb);
+	const QString dlss_str = supports_dlss_fg
+	                             ? tr("ON (2x)")
+	                             : (is_nvidia && rtx40_50_re.match(gpu.name).hasMatch() && !has_streamline
+	                                    ? tr("OFF (Streamline DLLs not found)")
+	                                    : tr("OFF"));
+	const QString summary =
+	    tr("Detected hardware:\n"
+	       "  GPU: %1\n"
+	       "  System RAM: %2\n"
+	       "  CPU Threads: %3\n"
+	       "  Display: %4x%5\n\n"
+	       "Applied recommended settings:\n"
+	       "  Resolution: %6 (Fullscreen, Mailbox)\n"
+	       "  DLSS Frame Generation: %7\n"
+	       "  Wave32 Compute: %8 | Fast-First Compute: %9\n"
+	       "  Fast GPL: OFF | IR Dominated Load Reuse: OFF\n"
+	       "  VRAM Limit: %10 (Headroom: %11%)\n"
+	       "  RAM Shader Cache: %12 MiB\n"
+	       "  Precompile Threads: %13")
+	        .arg(gpu_desc)
+	        .arg(HostInfo::Gigabytes(HostInfo::TotalRamBytes()))
+	        .arg(cores)
+	        .arg(mon_w)
+	        .arg(mon_h)
+	        .arg(EnumToText(rec_res))
+	        .arg(dlss_str)
+	        .arg(info->wave32_compute_enabled ? tr("ON") : tr("OFF"))
+	        .arg(info->compute_fast_first_enabled ? tr("ON") : tr("OFF"))
+	        .arg(vram_str)
+	        .arg(rec_headroom_pct)
+	        .arg(rec_ram_cache_mb)
+	        .arg(rec_threads);
+	QMessageBox::information(m_main_dialog, tr("Recommended Settings Applied"), summary);
 }
 
 // First start "Choose game folder" and Advanced "Game folder: Change...".
