@@ -412,7 +412,6 @@ void MainDialogPrivate::Setup(MainDialog* main_dialog) {
 		m_guide_play_button->setVisible(false);
 		auto* hints_help = add_after(m_ui->hints_import_button, QStringLiteral("?"), GUIDE_PAGE_IMPORT_HINTS);
 		hints_help->setToolTip(tr("How to import the shader hints (player guide)"));
-		add_after(m_ui->bug_report_button, tr("Player guide"), 1);
 	}
 	ConnectSettingsPages();
 
