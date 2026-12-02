@@ -21,6 +21,7 @@
 #include "graphics/shader/recompiler/ir/passes/RayQueryTraversal.h"
 #include "graphics/shader/recompiler/ir/passes/ConstantPropagation.h"
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
+#include "graphics/shader/recompiler/ir/passes/DominatedLoadReuse.h"
 #include "graphics/shader/recompiler/ir/passes/ReadLaneElimination.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceTracking.h"
@@ -870,6 +871,12 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 	const auto simplify = [&ir] {
 		IR::ConstantPropagationPass(ir.blocks, ir.wave_size);
 		IR::RemoveIdentities(ir);
+		if (IR::DominatedLoadReuseEnabled()) {
+			const auto dom_stats = IR::EliminateDominatedLoads(ir);
+			if (dom_stats.reused_loads != 0u) {
+				IR::RemoveIdentities(ir);
+			}
+		}
 		IR::EliminateDeadCode(ir.blocks);
 	};
 	simplify();

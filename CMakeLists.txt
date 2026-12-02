@@ -560,6 +560,19 @@ add_executable(pipeline_fast_first_tests EXCLUDE_FROM_ALL
 )
 target_include_directories(pipeline_fast_first_tests PRIVATE ${inc_headers})
 
+add_executable(dominated_load_reuse_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/DominatedLoadReuseTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/Block.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/Program.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/Type.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/Value.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/opcodes/ValueOpcodes.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/DeadCodeElimination.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/DominatedLoadReuse.cpp"
+)
+target_link_libraries(dominated_load_reuse_tests common)
+target_include_directories(dominated_load_reuse_tests PRIVATE ${inc_headers})
+
 add_executable(shader_vertex_metadata_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ShaderVertexMetadataTests.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/hostMemory.cpp"
@@ -803,6 +816,7 @@ if(BUILD_TESTING)
 	add_test(NAME save_data_dialog COMMAND $<TARGET_FILE:save_data_dialog_tests>)
 	add_test(NAME http_uri_parse COMMAND $<TARGET_FILE:http_uri_parse_tests>)
 	add_test(NAME pipeline_fast_first COMMAND $<TARGET_FILE:pipeline_fast_first_tests>)
+	add_test(NAME dominated_load_reuse COMMAND $<TARGET_FILE:dominated_load_reuse_tests>)
 	add_test(NAME shader_recompiler_compute COMMAND $<TARGET_FILE:shader_recompiler_compute_tests>)
 	add_test(NAME shader_recompiler_tessellation
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --tessellation-only)
@@ -878,6 +892,7 @@ if(BUILD_TESTING)
 		kernel_file_system_tests
 		sync_on_address_tests
 		pipeline_fast_first_tests
+		dominated_load_reuse_tests
 		shader_recompiler_compute_tests
 		virtual_memory_allocation_tests
 		audio_out2_port_tests
