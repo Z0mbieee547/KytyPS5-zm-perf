@@ -666,15 +666,16 @@
 </layout></widget></item>
 <item><widget class="QScrollArea" name="graphics_scroll"><property name="frameShape"><enum>QFrame::NoFrame</enum></property><property name="horizontalScrollBarPolicy"><enum>Qt::ScrollBarAlwaysOff</enum></property><property name="widgetResizable"><bool>true</bool></property>
 <widget class="QWidget" name="graphics_body"><layout class="QVBoxLayout" name="graphicsBodyLayout"><property name="spacing"><number>0</number></property><property name="leftMargin"><number>48</number></property><property name="topMargin"><number>16</number></property><property name="rightMargin"><number>48</number></property><property name="bottomMargin"><number>32</number></property>
-<item><layout class="QHBoxLayout" name="rowRecommended"><property name="spacing"><number>24</number></property><property name="topMargin"><number>12</number></property>
+<item><layout class="QHBoxLayout" name="rowRecommended"><property name="spacing"><number>24</number></property><property name="topMargin"><number>12</number></property><property name="bottomMargin"><number>12</number></property>
 <item alignment="Qt::AlignTop"><widget class="QLabel" name="rowRecommended_label"><property name="minimumSize"><size><width>280</width><height>0</height></size></property>
 <property name="maximumSize"><size><width>280</width><height>16777215</height></size></property><property name="text"><string>Recommended settings</string></property><property name="textStyle" stdset="0"><string notr="true">Body/Strong</string></property></widget></item>
-<item><layout class="QVBoxLayout" name="rowRecommendedControl"><property name="spacing"><number>8</number></property>
-<item><layout class="QHBoxLayout" name="rowRecommendedButtonLine"><property name="spacing"><number>12</number></property>
-<item><widget class="QComboBox" name="graphics_recommended_preset"><property name="minimumSize"><size><width>220</width><height>40</height></size></property><property name="maximumSize"><size><width>220</width><height>40</height></size></property><property name="select" stdset="0"><bool>true</bool></property><property name="textStyle" stdset="0"><string notr="true">Body/Default</string></property></widget></item>
-<item><widget class="QPushButton" name="graphics_recommended_button"><property name="text"><string>Apply Recommended Settings</string></property><property name="kind" stdset="0"><string notr="true">secondary</string></property><property name="textStyle" stdset="0"><string notr="true">Body/Strong</string></property></widget></item>
+<item><layout class="QVBoxLayout" name="rowRecommendedControl"><property name="spacing"><number>10</number></property>
+<item><widget class="QWidget" name="rowRecommendedControlsWidget"><property name="minimumSize"><size><width>0</width><height>42</height></size></property><property name="maximumSize"><size><width>16777215</width><height>42</height></size></property>
+<layout class="QHBoxLayout" name="rowRecommendedButtonLine"><property name="spacing"><number>12</number></property><property name="leftMargin"><number>0</number></property><property name="topMargin"><number>0</number></property><property name="rightMargin"><number>0</number></property><property name="bottomMargin"><number>0</number></property>
+<item><widget class="QComboBox" name="graphics_recommended_preset"><property name="minimumSize"><size><width>210</width><height>40</height></size></property><property name="maximumSize"><size><width>210</width><height>40</height></size></property><property name="select" stdset="0"><bool>true</bool></property><property name="textStyle" stdset="0"><string notr="true">Body/Default</string></property></widget></item>
+<item><widget class="QPushButton" name="graphics_recommended_button"><property name="minimumSize"><size><width>230</width><height>40</height></size></property><property name="maximumSize"><size><width>260</width><height>40</height></size></property><property name="text"><string>Apply Recommended Settings</string></property><property name="kind" stdset="0"><string notr="true">secondary</string></property><property name="textStyle" stdset="0"><string notr="true">Body/Strong</string></property></widget></item>
 <item><spacer name="rowRecommendedSpacer"><property name="orientation"><enum>Qt::Horizontal</enum></property><property name="sizeHint" stdset="0"><size><width>40</width><height>20</height></size></property></spacer></item>
-</layout></item>
+</layout></widget></item>
 <item><widget class="QLabel" name="row_recommended_description"><property name="text"><string>Normal uses safe balanced settings for everyday play. Max uses the highest safe RAM &amp; GPU VRAM budgets — close background GPU/RAM apps or use a game booster before launching.</string></property>
 <property name="wordWrap"><bool>true</bool></property><property name="textStyle" stdset="0"><string notr="true">Body/Description</string></property><property name="tone" stdset="0"><string notr="true">secondary</string></property></widget></item>
 </layout></item></layout></item>
@@ -2020,7 +2021,7 @@
              <item>
               <widget class="QLabel" name="credits_text">
                <property name="text">
-                <string notr="true">Based on Kyty (InoriRus) and KytyPS5; parts based on chenxiao07's fork</string>
+                <string notr="true">Based on Kyty (InoriRus) and KytyPS5; parts based on chenxiao07's fork and Erlou's Yōtei fork</string>
                </property>
                <property name="wordWrap">
                 <bool>true</bool>
