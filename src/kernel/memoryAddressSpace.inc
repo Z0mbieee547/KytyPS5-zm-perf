@@ -1247,17 +1247,34 @@ private:
 
 	bool ProtectMappedUnlocked(uint64_t vaddr, uint64_t size, VirtualMemory::Mode mode) {
 		const auto end = vaddr + size;
-		auto       it  = m_mapped.upper_bound(vaddr);
+		struct LastMappedCache {
+			const GuestAddressSpace* owner      = nullptr;
+			uint64_t                 generation = 0;
+			uint64_t                 start      = 0;
+			uint64_t                 end        = 0;
+			MappingType              type       = MappingType::Private;
+		};
+		static thread_local LastMappedCache tls_cache;
+		if (tls_cache.owner == this && tls_cache.generation == m_mapped_generation && vaddr >= tls_cache.start &&
+		    end <= tls_cache.end) {
+			return VirtualMemory::Protect(vaddr, size, mode);
+		}
+		auto it = m_mapped.upper_bound(vaddr);
 		if (it != m_mapped.begin()) {
 			--it;
 		}
 		for (; it != m_mapped.end() && it->second.vaddr < end; ++it) {
 			const auto& region      = it->second;
+			const auto  region_end  = region.vaddr + region.size;
 			const auto  range_start = std::max(vaddr, region.vaddr);
-			const auto  range_end   = std::min(end, region.vaddr + region.size);
-			if (range_start < range_end &&
-			    !VirtualMemory::Protect(range_start, range_end - range_start, mode)) {
-				return false;
+			const auto  range_end   = std::min(end, region_end);
+			if (range_start < range_end) {
+				if (vaddr >= region.vaddr && end <= region_end) {
+					tls_cache = {this, m_mapped_generation, region.vaddr, region_end, region.type};
+				}
+				if (!VirtualMemory::Protect(range_start, range_end - range_start, mode)) {
+					return false;
+				}
 			}
 		}
 		return true;
@@ -1330,7 +1347,11 @@ private:
 				return false;
 			}
 		}
-		return m_mapped.emplace(vaddr, MappedRegion {vaddr, size, type}).second;
+		if (!m_mapped.emplace(vaddr, MappedRegion {vaddr, size, type}).second) {
+			return false;
+		}
+		++m_mapped_generation;
+		return true;
 	}
 
 	bool RemoveMappedUnlocked(uint64_t vaddr, uint64_t size, MappingType type) {
@@ -1344,6 +1365,7 @@ private:
 			const auto original = it->second;
 			const auto part_end = std::min(end, original.vaddr + original.size);
 			m_mapped.erase(it);
+			++m_mapped_generation;
 			if (original.vaddr < current) {
 				const auto left_size = current - original.vaddr;
 				EXIT_IF(!AddMappedUnlocked(original.vaddr, left_size, original.type));
@@ -1639,6 +1661,7 @@ private:
 	std::shared_mutex                          m_mutex;
 	std::map<uint64_t, uint64_t>               m_free;
 	std::map<uint64_t, MappedRegion>            m_mapped;
+	uint64_t                                   m_mapped_generation = 0;
 	std::vector<std::pair<uint64_t, uint64_t>> m_owned;
 	uint64_t                                   m_granularity = 0x10000;
 	GuestBackingStore*                         m_backing     = nullptr;
