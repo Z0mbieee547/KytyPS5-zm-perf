@@ -28,7 +28,7 @@ struct SwitchInfo {
 };
 
 constexpr SwitchInfo Switches[] = {
-    {Switch::DirectRanges, "KYTY_PERF_DIRECT_RANGES", 0},
+    {Switch::DirectRanges, "KYTY_PERF_DIRECT_RANGES", 1},
     // Measurement only (APPROXIMATION): whether the compute shaders listed in KYTY_DIAG_SKIP_CS_LIVE are dispatched;
     // per dispatch, nothing outlives it (their outputs simply stay as they were).
     {Switch::SkipCsLive, "KYTY_DIAG_SKIP_CS_LIVE", 1},
