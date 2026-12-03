@@ -383,7 +383,7 @@ void CommandScheduler::Wait(uint64_t tick) {
 static bool SchedulerPopNoWaitEnabled() noexcept {
 	static const bool enabled = []() noexcept {
 		const char* v = std::getenv("KYTY_SCHEDULER_POP_NO_WAIT");
-		return v == nullptr || !(v[0] == '0' && v[1] == '\0');
+		return v != nullptr && v[0] == '1' && v[1] == '\0';
 	}();
 	return enabled;
 }
