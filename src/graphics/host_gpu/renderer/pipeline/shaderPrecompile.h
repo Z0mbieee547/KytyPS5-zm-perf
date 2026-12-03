@@ -442,6 +442,18 @@ private:
 	std::unordered_set<uint64_t>                m_reuse_taken;          // record keys the GPU thread compiled
 	std::unordered_set<uint64_t>                m_reuse_programs_taken; // programs the GPU thread has (no plan needed)
 	size_t                                      m_reuse_bytes = 0;
+	struct ReuseSpillEntry {
+		const PrecompileStageRecord* record       = nullptr;
+		uint64_t                     offset       = 0;
+		uint32_t                     spirv_words  = 0;
+		uint32_t                     info_words   = 0;
+		double                       translate_ms = 0.0;
+		double                       compile_ms   = 0.0;
+	};
+	std::unordered_map<uint64_t, ReuseSpillEntry> m_reuse_spill;
+	std::filesystem::path                         m_spill_path;
+	std::FILE*                                    m_spill_file         = nullptr;
+	uint64_t                                      m_spill_write_offset = 0;
 	// On-demand disk-backed reuse index (KYTY_SHADER_REUSE_ON_DEMAND=1, default): avoids holding ~2.5 GB of
 	// decompressed SPIR-V and ResourcePlans in host RAM once persisted in _PipelineCache/<title>.reuse.
 	std::unordered_map<uint64_t, const PrecompileStageRecord*> m_disk_records;

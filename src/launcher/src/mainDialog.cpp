@@ -1146,6 +1146,8 @@ void MainDialogPrivate::LoadSettingsPages() {
 	const QSignalBlocker block_vram_budget(m_ui->graphics_vram_budget_mb);
 	const QSignalBlocker block_vram_headroom(m_ui->graphics_vram_headroom_pct);
 	const QSignalBlocker block_ram_cache(m_ui->graphics_ram_cache_mb);
+	const QSignalBlocker block_ssd_temp(m_ui->graphics_ssd_temp_cache_mb);
+	const QSignalBlocker block_ssd_dir(m_ui->advanced_ssd_temp_cache_dir);
 
 	m_ui->display_resolution->clear();
 	for (const auto& resolution: EnumToList<Configuration::Resolution>()) {
@@ -1184,6 +1186,8 @@ void MainDialogPrivate::LoadSettingsPages() {
 	m_ui->graphics_vram_budget_mb->setValue(std::clamp(info->vram_budget_mb, 0, 32768));
 	m_ui->graphics_vram_headroom_pct->setValue(std::clamp(info->vram_headroom_pct, 5, 40));
 	m_ui->graphics_ram_cache_mb->setValue(std::clamp(info->ram_shader_cache_mb, 512, 16384));
+	m_ui->graphics_ssd_temp_cache_mb->setValue(std::clamp(info->ssd_temp_cache_mb, 0, 32768));
+	m_ui->advanced_ssd_temp_cache_dir->setText(info->ssd_temp_cache_dir);
 
 	m_ui->graphics_dlss_fg->setToolTip(tr(
 	    "Uses NVIDIA AI to generate extra frames between rendered frames (RTX 40/50 GPUs).\n"
@@ -1217,7 +1221,13 @@ void MainDialogPrivate::LoadSettingsPages() {
 	    "Default 15%. Lowering to 5-8% lets the emulator keep more textures resident in spare VRAM."));
 	m_ui->graphics_ram_cache_mb->setToolTip(tr(
 	    "System RAM limit in MiB for the in-memory translated shader reuse store (KYTY_PERF_SHADER_REUSE_MB, 512-16384).\n"
-	    "Default 4096 MiB. Raising to 8192-12288 MiB on 32 GB+ RAM avoids evicting translated shaders."));
+	    "Default 4096 MiB. Recommended: 2048-3072 MiB on 32 GB RAM so Windows keeps headroom."));
+	m_ui->graphics_ssd_temp_cache_mb->setToolTip(tr(
+	    "Strict per-session temporary SSD cache cap in MiB (KYTY_SSD_TEMP_CACHE_MB, 0-32768, 0 = Off).\n"
+	    "Temporary per-session only: used for low-RAM pipeline cache saves and shader reuse overflow, and automatically deleted on exit."));
+	m_ui->advanced_ssd_temp_cache_dir->setToolTip(tr(
+	    "Optional custom folder for temporary per-session SSD cache files (KYTY_SSD_TEMP_CACHE_DIR).\n"
+	    "Leave blank to use _TempCache next to the emulator. Session folders are automatically deleted on exit."));
 	const auto& gpus = HostInfo::Gpus();
 	m_ui->graphics_gpu->clear();
 	const int automatic = HostInfo::ResolveGpuIndex(-1);
@@ -1281,6 +1291,24 @@ void MainDialogPrivate::ConnectSettingsPages() {
 	        [apply](int value) { apply([value](Configuration& info) { info.vram_headroom_pct = value; }); });
 	connect(m_ui->graphics_ram_cache_mb, qOverload<int>(&QSpinBox::valueChanged), this,
 	        [apply](int value) { apply([value](Configuration& info) { info.ram_shader_cache_mb = value; }); });
+	connect(m_ui->graphics_ssd_temp_cache_mb, qOverload<int>(&QSpinBox::valueChanged), this,
+	        [apply](int value) { apply([value](Configuration& info) { info.ssd_temp_cache_mb = value; }); });
+	connect(m_ui->advanced_ssd_temp_cache_dir, &QLineEdit::editingFinished, this, [this, apply]() {
+		const QString dir = m_ui->advanced_ssd_temp_cache_dir->text().trimmed();
+		apply([dir](Configuration& info) { info.ssd_temp_cache_dir = dir; });
+	});
+	connect(m_ui->advanced_ssd_temp_browse, &QPushButton::clicked, this, [this, apply]() {
+		const QString start_dir = m_ui->advanced_ssd_temp_cache_dir->text().trimmed();
+		const QString picked    = QFileDialog::getExistingDirectory(m_main_dialog, tr("Select Temp SSD Cache Folder"), start_dir);
+		if (!picked.isEmpty()) {
+			m_ui->advanced_ssd_temp_cache_dir->setText(picked);
+			apply([picked](Configuration& info) { info.ssd_temp_cache_dir = picked; });
+		}
+	});
+	connect(m_ui->advanced_ssd_temp_reset, &QPushButton::clicked, this, [this, apply]() {
+		m_ui->advanced_ssd_temp_cache_dir->clear();
+		apply([](Configuration& info) { info.ssd_temp_cache_dir.clear(); });
+	});
 	connect(m_ui->graphics_recommended_button, &QPushButton::clicked, this, [this]() { ApplyRecommendedSettings(); });
 }
 
@@ -1366,9 +1394,9 @@ void MainDialogPrivate::ApplyRecommendedSettings() {
 	if (ram_gib >= 48ULL) {
 		rec_ram_cache_mb = max_mode ? 16384 : 12288;
 	} else if (ram_gib >= 28ULL) {
-		rec_ram_cache_mb = max_mode ? 12288 : 8192;
+		rec_ram_cache_mb = max_mode ? 4096 : 3072;
 	} else if (ram_gib >= 20ULL) {
-		rec_ram_cache_mb = max_mode ? 8192 : 4096;
+		rec_ram_cache_mb = max_mode ? 3072 : 2048;
 	}
 
 	const int rec_threads = max_mode ? std::clamp(cores - 2, 2, 24)
@@ -1389,6 +1417,7 @@ void MainDialogPrivate::ApplyRecommendedSettings() {
 	info->vram_budget_mb             = rec_vram_mb;
 	info->vram_headroom_pct          = rec_headroom_pct;
 	info->ram_shader_cache_mb        = rec_ram_cache_mb;
+	info->ssd_temp_cache_mb          = 4096;
 
 	m_ui->widget->CommitSettings();
 	if (m_ui->precompile_threads != nullptr && m_ui->precompile_threads->isEnabled()) {
@@ -2017,6 +2046,12 @@ QProcessEnvironment MainDialogPrivate::GameEnvironment(const Configuration& info
 	env.insert(QStringLiteral("KYTY_VRAM_BUDGET_MB"), QString::number(std::clamp(info.vram_budget_mb, 0, 32768)));
 	env.insert(QStringLiteral("KYTY_VRAM_HEADROOM_PCT"), QString::number(std::clamp(info.vram_headroom_pct, 5, 40)));
 	env.insert(QStringLiteral("KYTY_PERF_SHADER_REUSE_MB"), QString::number(std::clamp(info.ram_shader_cache_mb, 512, 16384)));
+	env.insert(QStringLiteral("KYTY_SSD_TEMP_CACHE_MB"), QString::number(std::clamp(info.ssd_temp_cache_mb, 0, 32768)));
+	if (const QString temp_dir = info.ssd_temp_cache_dir.trimmed(); !temp_dir.isEmpty()) {
+		env.insert(QStringLiteral("KYTY_SSD_TEMP_CACHE_DIR"), temp_dir);
+	} else {
+		env.remove(QStringLiteral("KYTY_SSD_TEMP_CACHE_DIR"));
+	}
 	// The Mods page's emulator-setting mods: an enabled plan entry with an "env" object (no memory writes).
 	if (QFile plan(Cheats::PlanPath(info.title_id)); plan.open(QIODevice::ReadOnly)) {
 		for (const auto& value: QJsonDocument::fromJson(plan.readAll()).object().value(QStringLiteral("mods")).toArray()) {

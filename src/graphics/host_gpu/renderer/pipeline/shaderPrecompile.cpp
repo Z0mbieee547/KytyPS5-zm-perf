@@ -10,6 +10,7 @@
 #include "common/shaderEnv.h"
 #include "common/startupTrace.h"
 #include "common/stringUtils.h"
+#include "common/tempSsdCache.h"
 #include "common/threads.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -1973,6 +1974,14 @@ ShaderPrecompiler::~ShaderPrecompiler() {
 	// The workers are gone: stage modules the last of them did not destroy.
 	CollectModulesLocked(modules);
 	DestroyModules(modules);
+	{
+		std::lock_guard rlock(m_reuse_mutex);
+		if (m_spill_file != nullptr) {
+			std::fclose(m_spill_file);
+			m_spill_file = nullptr;
+		}
+		m_reuse_spill.clear();
+	}
 }
 
 std::unordered_set<uint64_t> ShaderPrecompiler::LoadSuspects() {
@@ -2982,7 +2991,7 @@ void ShaderPrecompiler::StoreReuse(const PrecompileStageRecord& record, uint64_t
 	size_t                                            plan_bytes = plan.has_value() ? PlanBytes(*plan) : 0u;
 	std::optional<ShaderRecompiler::IR::ResourcePlan> unused_plan; // destroyed after the lock is released
 	std::lock_guard                                   lock(m_reuse_mutex);
-	if (m_reuse_taken.contains(key) || m_reuse.contains(key)) {
+	if (m_reuse_taken.contains(key) || m_reuse.contains(key) || m_reuse_spill.contains(key)) {
 		// The GPU thread needed it before this compile finished (and compiled it itself).
 		g_reuse.late.fetch_add(1, std::memory_order_relaxed);
 		return;
@@ -3005,6 +3014,54 @@ void ShaderPrecompiler::StoreReuse(const PrecompileStageRecord& record, uint64_t
 	const size_t need  = bytes + plan_bytes;
 	const double cost  = translate_ms + compile_ms;
 	if (m_reuse_bytes + need > ReuseBudgetBytes()) {
+		if (Common::TempSsdCache::Enabled() && !spirv.empty()) {
+			std::vector<uint32_t> info_words;
+			SerializeCompiledInfo(info, info_words);
+			const uint64_t spill_bytes =
+			    static_cast<uint64_t>(spirv.size() + info_words.size()) * sizeof(uint32_t);
+			if (spill_bytes > 0 && Common::TempSsdCache::TryReserve(spill_bytes)) {
+				if (m_spill_file == nullptr) {
+					const auto dir = Common::TempSsdCache::SessionDir();
+					if (!dir.empty()) {
+						m_spill_path = dir / "shader_spill.bin";
+#ifdef _WIN32
+						m_spill_file = _wfopen(m_spill_path.c_str(), L"w+b");
+#else
+						m_spill_file = std::fopen(m_spill_path.string().c_str(), "w+b");
+#endif
+					}
+				}
+				bool spilled = false;
+				if (m_spill_file != nullptr) {
+#ifdef _WIN32
+					const bool sought = (_fseeki64(m_spill_file, static_cast<long long>(m_spill_write_offset), SEEK_SET) == 0);
+#else
+					const bool sought = (fseeko(m_spill_file, static_cast<off_t>(m_spill_write_offset), SEEK_SET) == 0);
+#endif
+					if (sought &&
+					    std::fwrite(spirv.data(), sizeof(uint32_t), spirv.size(), m_spill_file) == spirv.size() &&
+					    (info_words.empty() ||
+					     std::fwrite(info_words.data(), sizeof(uint32_t), info_words.size(), m_spill_file) == info_words.size())) {
+						ReuseSpillEntry se;
+						se.record       = &record;
+						se.offset       = m_spill_write_offset;
+						se.spirv_words  = static_cast<uint32_t>(spirv.size());
+						se.info_words   = static_cast<uint32_t>(info_words.size());
+						se.translate_ms = translate_ms;
+						se.compile_ms   = compile_ms;
+						m_reuse_spill.emplace(key, se);
+						m_spill_write_offset += spill_bytes;
+						g_reuse.stored.fetch_add(1, std::memory_order_relaxed);
+						spilled = true;
+					}
+				}
+				if (spilled) {
+					unused_plan = std::move(plan);
+					return;
+				}
+				Common::TempSsdCache::Release(spill_bytes);
+			}
+		}
 		ReuseNoteFull(cost, true);
 		return;
 	}
@@ -3108,6 +3165,11 @@ bool ShaderPrecompiler::TakeReusedCompile(uint64_t key, const PrecompileReuseIde
                                           bool queued_dropped, PrecompileReused& out) {
 	std::optional<ReuseEntry> taken; // destroyed after the lock is released
 	bool                      same = false;
+	bool                      from_spill = false;
+	std::vector<uint32_t>     spill_spirv;
+	std::vector<uint32_t>     spill_info_words;
+	double                    spill_translate_ms = 0.0;
+	double                    spill_compile_ms   = 0.0;
 	{
 		std::lock_guard lock(m_reuse_mutex);
 		// A worker that finishes this permutation later keeps nothing.
@@ -3129,7 +3191,36 @@ bool ShaderPrecompiler::TakeReusedCompile(uint64_t key, const PrecompileReuseIde
 			g_reuse.held_bytes.store(m_reuse_bytes, std::memory_order_relaxed);
 			taken.emplace(std::move(entry));
 			m_reuse.erase(found);
+		} else if (const auto sit = m_reuse_spill.find(key); sit != m_reuse_spill.end()) {
+			const auto se = sit->second;
+			same = SameProgram(*se.record, identity) && se.record->push_data_start == push_data_start &&
+			       se.record->specialization == specialization;
+			if (same && m_spill_file != nullptr && se.spirv_words > 0) {
+				spill_spirv.resize(se.spirv_words);
+				spill_info_words.resize(se.info_words);
+#ifdef _WIN32
+				const bool sought = (_fseeki64(m_spill_file, static_cast<long long>(se.offset), SEEK_SET) == 0);
+#else
+				const bool sought = (fseeko(m_spill_file, static_cast<off_t>(se.offset), SEEK_SET) == 0);
+#endif
+				if (sought &&
+				    std::fread(spill_spirv.data(), sizeof(uint32_t), se.spirv_words, m_spill_file) == se.spirv_words &&
+				    (se.info_words == 0 ||
+				     std::fread(spill_info_words.data(), sizeof(uint32_t), se.info_words, m_spill_file) == se.info_words)) {
+					from_spill         = true;
+					spill_translate_ms = se.translate_ms;
+					spill_compile_ms   = se.compile_ms;
+				}
+			}
+			m_reuse_spill.erase(sit);
 		}
+	}
+	if (from_spill && same && DeserializeCompiledInfo(spill_info_words, out.info)) {
+		out.spirv        = std::move(spill_spirv);
+		out.translate_ms = spill_translate_ms;
+		out.compile_ms   = spill_compile_ms;
+		g_reuse.found.fetch_add(1, std::memory_order_relaxed);
+		return true;
 	}
 	if (taken.has_value() && same) {
 		out.spirv        = std::move(taken->spirv);
