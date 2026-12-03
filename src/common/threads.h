@@ -45,6 +45,7 @@ public:
 	// Based on TheCruZ/KytyPS5-GTA 12ec19890 (threads.h), GPL-2.0.
 	static void RaiseCurrentPriority();
 	static void PinCurrent(int logical_cpu);
+	static bool PinCurrentThreadToEfficiencyCpus();
 	// Keeps the threads of the process that pick no processors themselves off the physical cores
 	// of `logical_cpus` (and their SMT siblings), for threads pinned there, when at least
 	// `min_other_cores` other physical cores remain. Returns what was done.

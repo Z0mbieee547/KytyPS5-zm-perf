@@ -1862,6 +1862,7 @@ void PipelineCache::FastFirstComputeWorkers::Stop() {
 }
 
 void PipelineCache::FastFirstComputeWorkers::WorkerLoop() {
+	Common::Thread::PinCurrentThreadToEfficiencyCpus();
 	for (;;) {
 		Job job {};
 		{
