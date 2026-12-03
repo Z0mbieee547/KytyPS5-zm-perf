@@ -16,7 +16,17 @@
 #include "common/onceValue.h"
 #include "common/profiler.h"
 #include "common/startupTrace.h"
+#include "common/tempSsdCache.h"
 #include "common/threads.h"
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include "common/shaderEnv.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/guest_gpu/hardwareContext.h"
@@ -2134,6 +2144,7 @@ PipelineCache::~PipelineCache() {
 	m_fast_first_compute.reset();
 	PipelineBinaryCache::Flush();
 	Save();
+	Common::TempSsdCache::Shutdown();
 	auto destroy = [this](const auto& pipelines) {
 		for (const auto& [key, pipeline]: pipelines) {
 			(void)key;
@@ -2318,8 +2329,83 @@ bool PipelineCache::Save(bool background) {
 		const auto save_begin  = std::chrono::steady_clock::now(); // KYTY_TRACE_STARTUP
 		double     fetch_ms    = 0.0;
 		const bool written     = [&] {
-			size_t               size = 0;
-			vk::Result           result;
+			size_t     size   = 0;
+			vk::Result result = vk::Result::eSuccess;
+			const size_t prefix_size = signature.size() + sizeof(uint64_t);
+			constexpr uint64_t kHeadroomBytes = uint64_t {128} << 20u;
+#ifdef _WIN32
+			if (Common::TempSsdCache::Enabled() && Common::File::CreateDirectories(path.parent_path())) {
+				auto temp_path = path;
+				temp_path += ".tmp";
+				uint64_t reserved_bytes = 0;
+				auto release_res = [&]() {
+					if (reserved_bytes > 0) {
+						Common::TempSsdCache::Release(reserved_bytes);
+						reserved_bytes = 0;
+					}
+				};
+				bool fallback = false;
+				for (uint32_t attempt = 0; attempt < 3; attempt++) {
+					size   = 0;
+					result = device.getPipelineCacheData(cache, &size, nullptr);
+					if (result != vk::Result::eSuccess || size == 0) break;
+					const uint64_t cap = static_cast<uint64_t>(prefix_size) + static_cast<uint64_t>(size) + kHeadroomBytes;
+					release_res();
+					if (!Common::TempSsdCache::TryReserve(cap)) { fallback = true; break; }
+					reserved_bytes = cap;
+					const std::wstring wtemp = temp_path.wstring();
+					HANDLE hfile = ::CreateFileW(wtemp.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+					if (hfile == INVALID_HANDLE_VALUE) { fallback = true; break; }
+					HANDLE hmap = ::CreateFileMappingW(hfile, nullptr, PAGE_READWRITE, static_cast<DWORD>(cap >> 32u), static_cast<DWORD>(cap & 0xFFFFFFFFu), nullptr);
+					if (hmap == nullptr) { ::CloseHandle(hfile); ::DeleteFileW(wtemp.c_str()); fallback = true; break; }
+					void* view = ::MapViewOfFile(hmap, FILE_MAP_WRITE | FILE_MAP_READ, 0, 0, static_cast<SIZE_T>(cap));
+					if (view == nullptr) { ::CloseHandle(hmap); ::CloseHandle(hfile); ::DeleteFileW(wtemp.c_str()); fallback = true; break; }
+					size_t out_size = static_cast<size_t>(cap - prefix_size);
+					auto* payload_ptr = static_cast<uint8_t*>(view) + prefix_size;
+					result = device.getPipelineCacheData(cache, &out_size, payload_ptr);
+					if (result == vk::Result::eIncomplete) {
+						::UnmapViewOfFile(view); ::CloseHandle(hmap); ::CloseHandle(hfile); ::DeleteFileW(wtemp.c_str());
+						continue;
+					}
+					if (result != vk::Result::eSuccess || out_size == 0) {
+						::UnmapViewOfFile(view); ::CloseHandle(hmap); ::CloseHandle(hfile); ::DeleteFileW(wtemp.c_str());
+						break;
+					}
+					fetch_ms = MillisecondsSince(save_begin);
+					const uint64_t payload_hash = XXH3_64bits(payload_ptr, out_size);
+					std::memcpy(view, signature.data(), signature.size());
+					std::memcpy(static_cast<uint8_t*>(view) + signature.size(), &payload_hash, sizeof(payload_hash));
+					const uint64_t final_size = static_cast<uint64_t>(prefix_size) + static_cast<uint64_t>(out_size);
+					const BOOL fv = ::FlushViewOfFile(view, static_cast<SIZE_T>(final_size));
+					::UnmapViewOfFile(view);
+					::CloseHandle(hmap);
+					LARGE_INTEGER li {};
+					li.QuadPart = static_cast<LONGLONG>(final_size);
+					const BOOL tr = (::SetFilePointerEx(hfile, li, nullptr, FILE_BEGIN) != 0) && (::SetEndOfFile(hfile) != 0);
+					const BOOL ff = ::FlushFileBuffers(hfile);
+					::CloseHandle(hfile);
+					release_res();
+					if (!fv || !tr || !ff || !Common::File::RenameFile(temp_path, path)) {
+						::DeleteFileW(wtemp.c_str());
+						PipelineCacheLog("Vulkan pipeline cache: failed to write {} (mmap)", Common::PathToString(path));
+						return false;
+					}
+					PipelineCacheLog("Vulkan pipeline cache: saved {} bytes to {} (mmap)", out_size, Common::PathToString(path));
+					if (Common::StartupTrace::Enabled()) {
+						std::fprintf(stderr, "STARTUP_PCACHE_SAVE bytes=%zu fetch_ms=%.0f total_ms=%.0f mode=mmap\n", out_size, fetch_ms, MillisecondsSince(save_begin));
+						std::fflush(stderr);
+					}
+					saved_bytes = out_size;
+					cache_saved_bytes->store(out_size, std::memory_order_relaxed);
+					return true;
+				}
+				release_res();
+				if (!fallback) {
+					PipelineCacheLog("Vulkan pipeline cache: save failed ({}, {} bytes)", vk::to_string(result), size);
+					return false;
+				}
+			}
+#endif
 			std::vector<uint8_t> payload;
 			for (uint32_t attempt = 0; attempt < 3; attempt++) {
 				size   = 0;

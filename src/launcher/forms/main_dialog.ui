@@ -797,7 +797,16 @@
 <property name="maximumSize"><size><width>280</width><height>16777215</height></size></property><property name="text"><string>RAM Shader Cache Limit</string></property><property name="textStyle" stdset="0"><string notr="true">Body/Strong</string></property></widget></item>
 <item><layout class="QVBoxLayout" name="rowRamLimitControl"><property name="spacing"><number>8</number></property>
 <item><widget class="QSpinBox" name="graphics_ram_cache_mb"><property name="minimum"><number>512</number></property><property name="maximum"><number>16384</number></property><property name="singleStep"><number>512</number></property><property name="value"><number>4096</number></property><property name="suffix"><string> MiB</string></property></widget></item>
-<item><widget class="QLabel" name="row_ram_description"><property name="text"><string>System RAM budget for the in-memory translated shader store (KYTY_PERF_SHADER_REUSE_MB). Raise to 8192-12288 MiB on 32 GB+ systems.</string></property>
+<item><widget class="QLabel" name="row_ram_description"><property name="text"><string>System RAM budget for the in-memory translated shader store (KYTY_PERF_SHADER_REUSE_MB). Recommended: 2048-3072 MiB on 32 GB systems so Windows keeps RAM headroom.</string></property>
+<property name="wordWrap"><bool>true</bool></property><property name="textStyle" stdset="0"><string notr="true">Body/Description</string></property><property name="tone" stdset="0"><string notr="true">secondary</string></property></widget></item>
+</layout></item></layout></item>
+<item><widget class="QFrame" name="row_ssd_temp_divider"><property name="divider" stdset="0"><bool>true</bool></property></widget></item>
+<item><layout class="QHBoxLayout" name="rowSsdTempLimit"><property name="spacing"><number>24</number></property><property name="topMargin"><number>12</number></property>
+<item alignment="Qt::AlignTop"><widget class="QLabel" name="rowSsdTempLimit_label"><property name="minimumSize"><size><width>280</width><height>0</height></size></property>
+<property name="maximumSize"><size><width>280</width><height>16777215</height></size></property><property name="text"><string>Temp SSD Cache Limit</string></property><property name="textStyle" stdset="0"><string notr="true">Body/Strong</string></property></widget></item>
+<item><layout class="QVBoxLayout" name="rowSsdTempLimitControl"><property name="spacing"><number>8</number></property>
+<item><widget class="QSpinBox" name="graphics_ssd_temp_cache_mb"><property name="minimum"><number>0</number></property><property name="maximum"><number>32768</number></property><property name="singleStep"><number>512</number></property><property name="value"><number>4096</number></property><property name="suffix"><string> MiB</string></property><property name="specialValueText"><string>Off</string></property></widget></item>
+<item><widget class="QLabel" name="row_ssd_temp_description"><property name="text"><string>Session-only temporary SSD cache cap (KYTY_SSD_TEMP_CACHE_MB, 0 = Off). Used for low-RAM pipeline saves and shader reuse overflow; auto-deleted on exit.</string></property>
 <property name="wordWrap"><bool>true</bool></property><property name="textStyle" stdset="0"><string notr="true">Body/Description</string></property><property name="tone" stdset="0"><string notr="true">secondary</string></property></widget></item>
 </layout></item></layout></item>
 <item><spacer name="graphicsBodySpacer"><property name="orientation"><enum>Qt::Vertical</enum></property><property name="sizeHint" stdset="0"><size><width>20</width><height>0</height></size></property></spacer></item>
@@ -1995,6 +2004,46 @@
              <property name="divider" stdset="0">
               <bool>true</bool>
              </property>
+            </widget>
+           </item>
+           <item>
+            <layout class="QHBoxLayout" name="rowSsdTempDir">
+             <property name="spacing"><number>24</number></property>
+             <property name="topMargin"><number>12</number></property>
+             <item alignment="Qt::AlignTop">
+              <widget class="QLabel" name="row_ssd_temp_dir_label">
+               <property name="minimumSize"><size><width>280</width><height>0</height></size></property>
+               <property name="maximumSize"><size><width>280</width><height>16777215</height></size></property>
+               <property name="text"><string>Temp SSD Cache Folder</string></property>
+               <property name="textStyle" stdset="0"><string notr="true">Body/Strong</string></property>
+              </widget>
+             </item>
+             <item>
+              <layout class="QVBoxLayout" name="rowSsdTempDirControl">
+               <property name="spacing"><number>8</number></property>
+               <item>
+                <layout class="QHBoxLayout" name="rowSsdTempDirRow">
+                 <property name="spacing"><number>8</number></property>
+                 <item><widget class="QLineEdit" name="advanced_ssd_temp_cache_dir"><property name="placeholderText"><string>Default (_TempCache)</string></property></widget></item>
+                 <item><widget class="QPushButton" name="advanced_ssd_temp_browse"><property name="text"><string>Browse...</string></property></widget></item>
+                 <item><widget class="QPushButton" name="advanced_ssd_temp_reset"><property name="text"><string>Reset</string></property></widget></item>
+                </layout>
+               </item>
+               <item>
+                <widget class="QLabel" name="row_ssd_temp_dir_description">
+                 <property name="text"><string>Optional custom folder for temporary per-session SSD cache files (KYTY_SSD_TEMP_CACHE_DIR). Leave empty to use _TempCache next to the emulator; auto-deleted on exit.</string></property>
+                 <property name="wordWrap"><bool>true</bool></property>
+                 <property name="textStyle" stdset="0"><string notr="true">Body/Description</string></property>
+                 <property name="tone" stdset="0"><string notr="true">secondary</string></property>
+                </widget>
+               </item>
+              </layout>
+             </item>
+            </layout>
+           </item>
+           <item>
+            <widget class="QFrame" name="row_ssd_temp_dir_divider">
+             <property name="divider" stdset="0"><bool>true</bool></property>
             </widget>
            </item>
            <item>
