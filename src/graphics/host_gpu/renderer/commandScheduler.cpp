@@ -380,6 +380,14 @@ void CommandScheduler::Wait(uint64_t tick) {
 	if (timeline) SyncTimeline::NoteCaller(0);
 }
 
+static bool SchedulerPopNoWaitEnabled() noexcept {
+	static const bool enabled = []() noexcept {
+		const char* v = std::getenv("KYTY_SCHEDULER_POP_NO_WAIT");
+		return v == nullptr || !(v[0] == '0' && v[1] == '\0');
+	}();
+	return enabled;
+}
+
 void CommandScheduler::PopPendingOperations() {
 	for (;;) {
 		PendingOperation operation;
@@ -390,8 +398,50 @@ void CommandScheduler::PopPendingOperations() {
 			}
 			operation = std::move(m_pending_operations.front());
 			m_pending_operations.pop();
+			m_pending_front_tick.store(m_pending_operations.empty() ? 0u : m_pending_operations.front().tick,
+			                           std::memory_order_relaxed);
+			m_pending_count.store(m_pending_operations.size(), std::memory_order_release);
 		}
 		WaitPriorityOperations(operation.tick);
+		RunOperation(std::move(operation.callback));
+	}
+}
+
+void CommandScheduler::TryPopPendingOperations() {
+	if (!SchedulerPopNoWaitEnabled()) {
+		PopPendingOperations();
+		return;
+	}
+	if (m_pending_count.load(std::memory_order_acquire) == 0) {
+		return;
+	}
+	const uint64_t front_tick = m_pending_front_tick.load(std::memory_order_relaxed);
+	if (front_tick >= CurrentTick()) {
+		return;
+	}
+	for (;;) {
+		PendingOperation operation;
+		{
+			std::lock_guard lock(m_operation_mutex);
+			if (m_pending_operations.empty()) {
+				return;
+			}
+			const uint64_t tick = m_pending_operations.front().tick;
+			if (tick >= CurrentTick() || !IsFree(tick)) {
+				return;
+			}
+			const bool active_before_or_at = m_priority_active && m_priority_active_tick <= tick;
+			const bool queued_before_or_at =
+			    !m_priority_operations.empty() && m_priority_operations.front().tick <= tick;
+			if (active_before_or_at || queued_before_or_at) {
+				return;
+			}
+			operation = std::move(m_pending_operations.front());
+			m_pending_operations.pop();
+			m_pending_front_tick.store(m_pending_operations.empty() ? 0u : m_pending_operations.front().tick,
+			                           std::memory_order_relaxed);
+			m_pending_count.store(m_pending_operations.size(), std::memory_order_release);
+		}
 		RunOperation(std::move(operation.callback));
 	}
 }
@@ -411,6 +461,12 @@ void CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operation, 
 	if (m_operation_state == OperationState::Open) {
 		auto& queue = priority ? m_priority_operations : m_pending_operations;
 		queue.push({std::move(operation), CurrentTick()});
+		if (!priority) {
+			if (m_pending_operations.size() == 1) {
+				m_pending_front_tick.store(m_pending_operations.front().tick, std::memory_order_relaxed);
+			}
+			m_pending_count.store(m_pending_operations.size(), std::memory_order_release);
+		}
 		lock.unlock();
 		if (priority) {
 			m_operation_available.notify_one();

@@ -72,6 +72,7 @@ public:
 	void                      Shutdown();
 	void                      Wait(uint64_t tick);
 	void                      PopPendingOperations();
+	void                      TryPopPendingOperations();
 	void                      DrainPriorityOperations();
 	void                      WaitPriorityOperations(uint64_t tick);
 	// True when WaitPriorityOperations(tick) would return at once: no priority completion queued at or
@@ -174,6 +175,8 @@ private:
 	CommandBuffer                m_command;
 	DynamicState                 m_dynamic_state;
 	std::queue<PendingOperation> m_pending_operations;
+	std::atomic<uint64_t>        m_pending_count {0};
+	std::atomic<uint64_t>        m_pending_front_tick {0};
 	std::queue<PendingOperation> m_priority_operations;
 	std::mutex                   m_operation_mutex;
 	std::condition_variable      m_operation_available;

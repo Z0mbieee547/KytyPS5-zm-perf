@@ -4633,7 +4633,7 @@ bool RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 
 	EXIT_IF(buffer.IsInvalid());
 	EXIT_IF(args.offset_source == DrawOffsetSource::DrawState && args.first_instance != 0);
-	m_context.GetCommandScheduler().PopPendingOperations();
+	m_context.GetCommandScheduler().TryPopPendingOperations();
 	if (SkipDirectDrawsCeiling() && DebugPresentCount().load() >= 2600u) { // in the scene only (from frame 2600)
 		ResetBindings();
 		return true;
@@ -4776,7 +4776,7 @@ bool RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
 
 	EXIT_IF(buffer.IsInvalid());
 	EXIT_IF(args.offset_source == DrawOffsetSource::DrawState && args.first_instance != 0);
-	m_context.GetCommandScheduler().PopPendingOperations();
+	m_context.GetCommandScheduler().TryPopPendingOperations();
 	if (SkipDirectDrawsCeiling() && DebugPresentCount().load() >= 2600u) { // in the scene only (from frame 2600)
 		ResetBindings();
 		return true;
@@ -4908,7 +4908,7 @@ const char* RenderExecutor::DrawIndirectGpu(uint64_t submit_id, CommandBuffer& b
 	auto&       ucfg     = buffer.GetUserConfig();
 	auto&       sh_ctx   = buffer.GetShaders();
 
-	m_context.GetCommandScheduler().PopPendingOperations();
+	m_context.GetCommandScheduler().TryPopPendingOperations();
 	const auto debug_op =
 	    args.indexed ? CommandBufferDebugOp::DrawIndex : CommandBufferDebugOp::DrawIndexAuto;
 	buffer.SetDebugInfo(static_cast<uint32_t>(debug_op), submit_id, 0, 0, args.max_count, 0,
