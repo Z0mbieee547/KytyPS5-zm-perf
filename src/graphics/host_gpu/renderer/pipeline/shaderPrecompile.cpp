@@ -2275,6 +2275,7 @@ void ShaderPrecompiler::WriteInflightLocked() {
 
 void ShaderPrecompiler::Worker(uint32_t index) {
 	g_background_thread = true;
+	if (!Config::PrecompileOnly()) Common::Thread::PinCurrentThreadToEfficiencyCpus();
 	Common::Thread::SetCurrentName(fmt::format("Thread_ShaderPrecompile{}", index).c_str());
 	std::vector<vk::ShaderModule> unused;
 	for (;;) {
@@ -3453,6 +3454,7 @@ void ShaderPrecompiler::EnqueueEarlyCompute(EarlyComputeShaderDesc&& desc) {
 
 void ShaderPrecompiler::EarlyComputeWorker(uint32_t index) {
 	g_background_thread = true;
+	if (!Config::PrecompileOnly()) Common::Thread::PinCurrentThreadToEfficiencyCpus();
 	Common::Thread::SetCurrentName(fmt::format("Thread_EarlyCompute{}", index).c_str());
 	LowerCurrentThreadPriority();
 	for (;;) {

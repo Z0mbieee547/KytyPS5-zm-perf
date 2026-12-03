@@ -485,6 +485,42 @@ void Thread::PinCurrent(int logical_cpu) {
 #endif
 }
 
+bool Thread::PinCurrentThreadToEfficiencyCpus() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	static const auto mask_and_count = []() -> std::pair<DWORD_PTR, size_t> {
+		if (const char* v = std::getenv("KYTY_SHADER_BG_ECORES"); v != nullptr && v[0] == '0' && v[1] == '\0') {
+			return {0, 0};
+		}
+		const auto cpus = SystemLogicalCpus();
+		if (cpus.empty()) return {0, 0};
+		uint8_t fastest = 0;
+		uint8_t slowest = 255;
+		for (const auto& cpu: cpus) {
+			fastest = std::max(fastest, cpu.efficiency);
+			slowest = std::min(slowest, cpu.efficiency);
+		}
+		if (fastest == slowest) return {0, 0};
+		DWORD_PTR mask  = 0;
+		size_t    count = 0;
+		for (const auto& cpu: cpus) {
+			if (cpu.efficiency < fastest && cpu.logical >= 0 && cpu.logical < 64) {
+				mask |= (DWORD_PTR {1} << static_cast<uint32_t>(cpu.logical));
+				++count;
+			}
+		}
+		if (count < 8) return {0, 0};
+		std::fprintf(stderr, "SHADER_BG_ECORES pinned to %zu efficiency CPUs (mask=0x%llx)\n", count,
+		             static_cast<unsigned long long>(mask));
+		std::fflush(stderr);
+		return {mask, count};
+	}();
+	if (mask_and_count.first == 0) return false;
+	return ::SetThreadAffinityMask(::GetCurrentThread(), mask_and_count.first) != 0;
+#else
+	return false;
+#endif
+}
+
 std::string Thread::ReserveCores(std::span<const int> logical_cpus, size_t min_other_cores) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	ULONG length = 0;

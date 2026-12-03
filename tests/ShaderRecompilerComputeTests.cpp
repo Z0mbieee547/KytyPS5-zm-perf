@@ -2465,6 +2465,34 @@ public:
     Require("SchedulerTimeline", "shutdown drain",
             reentrant == 2 && concurrent_completed.load(),
             "shutdown lost reentrant or concurrent deferred work");
+    {
+      CommandScheduler nonblocking(Renderer(), m_runtime_context);
+      std::binary_semaphore prio_entered(0);
+      std::binary_semaphore release_prio(0);
+      std::atomic<int> order{0};
+      int prio_order = 0;
+      int defer_order = 0;
+      const uint64_t t = nonblocking.CurrentTick();
+      nonblocking.DeferPriorityOperation([&] {
+        prio_entered.release();
+        release_prio.acquire();
+        prio_order = ++order;
+      });
+      nonblocking.DeferOperation([&] { defer_order = ++order; });
+      nonblocking.Flush();
+      nonblocking.Wait(t);
+      prio_entered.acquire();
+      nonblocking.TryPopPendingOperations();
+      Require("SchedulerTimeline", "TryPop no-wait behind priority",
+              defer_order == 0,
+              "TryPopPendingOperations ran deferred op before active priority op");
+      release_prio.release();
+      nonblocking.PopPendingOperations();
+      Require("SchedulerTimeline", "TryPop preserves ordering",
+              prio_order == 1 && defer_order == 2,
+              "deferred op did not execute after priority op");
+      nonblocking.Shutdown();
+    }
     std::printf("[host]    %-32s ok\n", "SchedulerTimeline");
   }
 
