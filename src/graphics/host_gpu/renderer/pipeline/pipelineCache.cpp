@@ -2144,7 +2144,6 @@ PipelineCache::~PipelineCache() {
 	m_fast_first_compute.reset();
 	PipelineBinaryCache::Flush();
 	Save();
-	Common::TempSsdCache::Shutdown();
 	auto destroy = [this](const auto& pipelines) {
 		for (const auto& [key, pipeline]: pipelines) {
 			(void)key;
@@ -2159,6 +2158,7 @@ PipelineCache::~PipelineCache() {
 	if (m_save_thread.joinable()) {
 		m_save_thread.join();
 	}
+	Common::TempSsdCache::Shutdown();
 	destroy(m_graphics_pipelines);
 	destroy(m_compute_pipelines);
 	DestroyGraphicsPipelineLibraryCache(m_graphics);
@@ -2315,6 +2315,7 @@ bool PipelineCache::Save(bool background) {
 	if (m_save_thread.joinable()) {
 		m_save_thread.join();
 	}
+	Common::TempSsdCache::Shutdown();
 	m_pipelines_since_save = 0;
 
 	// Fetch, hash, write and rename on a background thread for periodic saves (vkGetPipelineCacheData
@@ -2324,7 +2325,7 @@ bool PipelineCache::Save(bool background) {
 	if (m_warm != nullptr) warm_entries = m_warm->TakeMarked();
 	auto write = [device = m_graphics.device, cache = m_driver_cache, path = m_driver_cache_path,
 	              signature = DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties()), warm = m_warm,
-	              warm_entries = std::move(warm_entries), cache_saved_bytes = m_cache_saved_bytes]() mutable {
+	              warm_entries = std::move(warm_entries), cache_saved_bytes = m_cache_saved_bytes, background]() mutable {
 		uint64_t   saved_bytes = 0;
 		const auto save_begin  = std::chrono::steady_clock::now(); // KYTY_TRACE_STARTUP
 		double     fetch_ms    = 0.0;
@@ -2355,11 +2356,11 @@ bool PipelineCache::Save(bool background) {
 					reserved_bytes = cap;
 					const std::wstring wtemp = temp_path.wstring();
 					HANDLE hfile = ::CreateFileW(wtemp.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-					if (hfile == INVALID_HANDLE_VALUE) { fallback = true; break; }
+					if (hfile == INVALID_HANDLE_VALUE) { Common::TempSsdCache::TripFault("pipeline cache mmap CreateFileW failed"); fallback = true; break; }
 					HANDLE hmap = ::CreateFileMappingW(hfile, nullptr, PAGE_READWRITE, static_cast<DWORD>(cap >> 32u), static_cast<DWORD>(cap & 0xFFFFFFFFu), nullptr);
-					if (hmap == nullptr) { ::CloseHandle(hfile); ::DeleteFileW(wtemp.c_str()); fallback = true; break; }
+					if (hmap == nullptr) { ::CloseHandle(hfile); ::DeleteFileW(wtemp.c_str()); Common::TempSsdCache::TripFault("pipeline cache mmap CreateFileMappingW failed"); fallback = true; break; }
 					void* view = ::MapViewOfFile(hmap, FILE_MAP_WRITE | FILE_MAP_READ, 0, 0, static_cast<SIZE_T>(cap));
-					if (view == nullptr) { ::CloseHandle(hmap); ::CloseHandle(hfile); ::DeleteFileW(wtemp.c_str()); fallback = true; break; }
+					if (view == nullptr) { ::CloseHandle(hmap); ::CloseHandle(hfile); ::DeleteFileW(wtemp.c_str()); Common::TempSsdCache::TripFault("pipeline cache mmap MapViewOfFile failed"); fallback = true; break; }
 					size_t out_size = static_cast<size_t>(cap - prefix_size);
 					auto* payload_ptr = static_cast<uint8_t*>(view) + prefix_size;
 					result = device.getPipelineCacheData(cache, &out_size, payload_ptr);
@@ -2382,10 +2383,10 @@ bool PipelineCache::Save(bool background) {
 					LARGE_INTEGER li {};
 					li.QuadPart = static_cast<LONGLONG>(final_size);
 					const BOOL tr = (::SetFilePointerEx(hfile, li, nullptr, FILE_BEGIN) != 0) && (::SetEndOfFile(hfile) != 0);
-					const BOOL ff = ::FlushFileBuffers(hfile);
+					const BOOL ff = background ? TRUE : ::FlushFileBuffers(hfile);
 					::CloseHandle(hfile);
 					release_res();
-					if (!fv || !tr || !ff || !Common::File::RenameFile(temp_path, path)) {
+					if (!fv || !tr || !ff || !Common::File::RenameFile(temp_path, path)) { if (!fv || !tr || !ff) { Common::TempSsdCache::TripFault("pipeline cache mmap flush/SetEndOfFile failed"); }
 						::DeleteFileW(wtemp.c_str());
 						PipelineCacheLog("Vulkan pipeline cache: failed to write {} (mmap)", Common::PathToString(path));
 						return false;

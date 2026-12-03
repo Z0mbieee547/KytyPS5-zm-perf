@@ -3019,7 +3019,10 @@ void ShaderPrecompiler::StoreReuse(const PrecompileStageRecord& record, uint64_t
 			SerializeCompiledInfo(info, info_words);
 			const uint64_t spill_bytes =
 			    static_cast<uint64_t>(spirv.size() + info_words.size()) * sizeof(uint32_t);
-			if (spill_bytes > 0 && Common::TempSsdCache::TryReserve(spill_bytes)) {
+			const uint64_t ssd_limit = Common::TempSsdCache::LimitBytes();
+			if (spill_bytes > 0 && m_spill_write_offset < ssd_limit &&
+			    spill_bytes <= ssd_limit - m_spill_write_offset &&
+			    Common::TempSsdCache::TryReserve(spill_bytes)) {
 				if (m_spill_file == nullptr) {
 					const auto dir = Common::TempSsdCache::SessionDir();
 					if (!dir.empty()) {
@@ -3030,36 +3033,39 @@ void ShaderPrecompiler::StoreReuse(const PrecompileStageRecord& record, uint64_t
 						m_spill_file = std::fopen(m_spill_path.string().c_str(), "w+b");
 #endif
 					}
-				}
-				bool spilled = false;
-				if (m_spill_file != nullptr) {
-#ifdef _WIN32
-					const bool sought = (_fseeki64(m_spill_file, static_cast<long long>(m_spill_write_offset), SEEK_SET) == 0);
-#else
-					const bool sought = (fseeko(m_spill_file, static_cast<off_t>(m_spill_write_offset), SEEK_SET) == 0);
-#endif
-					if (sought &&
-					    std::fwrite(spirv.data(), sizeof(uint32_t), spirv.size(), m_spill_file) == spirv.size() &&
-					    (info_words.empty() ||
-					     std::fwrite(info_words.data(), sizeof(uint32_t), info_words.size(), m_spill_file) == info_words.size())) {
-						ReuseSpillEntry se;
-						se.record       = &record;
-						se.offset       = m_spill_write_offset;
-						se.spirv_words  = static_cast<uint32_t>(spirv.size());
-						se.info_words   = static_cast<uint32_t>(info_words.size());
-						se.translate_ms = translate_ms;
-						se.compile_ms   = compile_ms;
-						m_reuse_spill.emplace(key, se);
-						m_spill_write_offset += spill_bytes;
-						g_reuse.stored.fetch_add(1, std::memory_order_relaxed);
-						spilled = true;
+					if (m_spill_file == nullptr) {
+						Common::TempSsdCache::Release(spill_bytes);
+						Common::TempSsdCache::TripFault("shader_spill open failed");
+						ReuseNoteFull(cost, true);
+						return;
 					}
 				}
-				if (spilled) {
+#ifdef _WIN32
+				const bool sought = (_fseeki64(m_spill_file, static_cast<long long>(m_spill_write_offset), SEEK_SET) == 0);
+#else
+				const bool sought = (fseeko(m_spill_file, static_cast<off_t>(m_spill_write_offset), SEEK_SET) == 0);
+#endif
+				if (sought &&
+				    std::fwrite(spirv.data(), sizeof(uint32_t), spirv.size(), m_spill_file) == spirv.size() &&
+				    (info_words.empty() ||
+				     std::fwrite(info_words.data(), sizeof(uint32_t), info_words.size(), m_spill_file) == info_words.size())) {
+					ReuseSpillEntry se;
+					se.record       = &record;
+					se.offset       = m_spill_write_offset;
+					se.spirv_words  = static_cast<uint32_t>(spirv.size());
+					se.info_words   = static_cast<uint32_t>(info_words.size());
+					se.translate_ms = translate_ms;
+					se.compile_ms   = compile_ms;
+					m_reuse_spill.emplace(key, se);
+					m_spill_write_offset += spill_bytes;
+					g_reuse.stored.fetch_add(1, std::memory_order_relaxed);
 					unused_plan = std::move(plan);
 					return;
 				}
+				std::fclose(m_spill_file);
+				m_spill_file = nullptr;
 				Common::TempSsdCache::Release(spill_bytes);
+				Common::TempSsdCache::TripFault("shader_spill write failed");
 			}
 		}
 		ReuseNoteFull(cost, true);
