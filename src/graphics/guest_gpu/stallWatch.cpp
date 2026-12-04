@@ -2,6 +2,7 @@
 
 #include "graphics/host_gpu/renderer/debugSample.h"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <tlhelp32.h>
 #include <psapi.h>
@@ -223,3 +224,8 @@ void StartIfEnabled() {
 }
 
 } // namespace Libs::Graphics::StallWatch
+#else
+namespace Libs::Graphics::StallWatch {
+void StartIfEnabled() {}
+} // namespace Libs::Graphics::StallWatch
+#endif
