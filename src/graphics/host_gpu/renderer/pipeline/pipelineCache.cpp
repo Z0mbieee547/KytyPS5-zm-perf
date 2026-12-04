@@ -2336,8 +2336,8 @@ bool PipelineCache::Save(bool background) {
 			constexpr uint64_t kHeadroomBytes = uint64_t {128} << 20u;
 #ifdef _WIN32
 			if (Common::TempSsdCache::Enabled() && Common::File::CreateDirectories(path.parent_path())) {
-				auto temp_path = path;
-				temp_path += ".tmp";
+				const auto sess_dir = Common::TempSsdCache::SessionDir();
+				auto temp_path = sess_dir.empty() ? (path.parent_path() / (path.filename().string() + ".tmp")) : (sess_dir / (path.filename().string() + ".tmp"));
 				uint64_t reserved_bytes = 0;
 				auto release_res = [&]() {
 					if (reserved_bytes > 0) {
@@ -2386,7 +2386,22 @@ bool PipelineCache::Save(bool background) {
 					const BOOL ff = background ? TRUE : ::FlushFileBuffers(hfile);
 					::CloseHandle(hfile);
 					release_res();
-					if (!fv || !tr || !ff || !Common::File::RenameFile(temp_path, path)) { if (!fv || !tr || !ff) { Common::TempSsdCache::TripFault("pipeline cache mmap flush/SetEndOfFile failed"); }
+					bool replaced = false;
+					if (fv && tr && ff) {
+						replaced = Common::File::RenameFile(temp_path, path);
+						if (!replaced) {
+							// Cross-volume custom KYTY_SSD_TEMP_CACHE_DIR (e.g. D:\ -> E:\): stage atomic copy on target volume.
+							auto target_tmp = path;
+							target_tmp += ".tmp";
+							const std::wstring wtarget_tmp = target_tmp.wstring();
+							if (::CopyFileW(wtemp.c_str(), wtarget_tmp.c_str(), FALSE) != 0) {
+								replaced = Common::File::RenameFile(target_tmp, path);
+								if (!replaced) ::DeleteFileW(wtarget_tmp.c_str());
+							}
+							if (replaced) ::DeleteFileW(wtemp.c_str());
+						}
+					}
+					if (!fv || !tr || !ff || !replaced) { if (!fv || !tr || !ff) { Common::TempSsdCache::TripFault("pipeline cache mmap flush/SetEndOfFile failed"); }
 						::DeleteFileW(wtemp.c_str());
 						PipelineCacheLog("Vulkan pipeline cache: failed to write {} (mmap)", Common::PathToString(path));
 						return false;

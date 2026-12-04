@@ -512,7 +512,7 @@ void MainDialogPrivate::ShowPage(int page) {
 	m_ui->pages->setCurrentIndex(page);
 	if (page == PAGE_SHADERS) {
 		UpdateCacheInfo();
-	} else if (page == PAGE_DISPLAY || page == PAGE_GRAPHICS) {
+	} else if (page == PAGE_DISPLAY || page == PAGE_GRAPHICS || page == PAGE_ADVANCED) {
 		LoadSettingsPages();
 	} else if (page == PAGE_MODS) {
 		BuildModsPage();
@@ -1293,6 +1293,7 @@ void MainDialogPrivate::ConnectSettingsPages() {
 	        [apply](int value) { apply([value](Configuration& info) { info.ram_shader_cache_mb = value; }); });
 	connect(m_ui->graphics_ssd_temp_cache_mb, qOverload<int>(&QSpinBox::valueChanged), this,
 	        [apply](int value) { apply([value](Configuration& info) { info.ssd_temp_cache_mb = value; }); });
+	connect(m_ui->advanced_ssd_temp_cache_dir, &QLineEdit::textEdited, this, [apply](const QString& text) { apply([dir = text.trimmed()](Configuration& info) { info.ssd_temp_cache_dir = dir; }); });
 	connect(m_ui->advanced_ssd_temp_cache_dir, &QLineEdit::editingFinished, this, [this, apply]() {
 		const QString dir = m_ui->advanced_ssd_temp_cache_dir->text().trimmed();
 		apply([dir](Configuration& info) { info.ssd_temp_cache_dir = dir; });
@@ -2558,7 +2559,7 @@ void MainDialogPrivate::Update() {
 	UpdatePlaySummary(item);
 	if (const int page = m_ui->pages->currentIndex(); page == PAGE_SHADERS) {
 		UpdateCacheInfo();
-	} else if (page == PAGE_DISPLAY || page == PAGE_GRAPHICS) {
+	} else if (page == PAGE_DISPLAY || page == PAGE_GRAPHICS || page == PAGE_ADVANCED) {
 		LoadSettingsPages();
 	}
 	if (m_process.state() != QProcess::NotRunning) {
