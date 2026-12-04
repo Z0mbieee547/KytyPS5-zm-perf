@@ -1743,6 +1743,46 @@
              </item>
             </layout>
            </item>
+           <item>
+            <widget class="QFrame" name="row_ssd_temp_dir_divider">
+             <property name="divider" stdset="0"><bool>true</bool></property>
+            </widget>
+           </item>
+           <item>
+            <layout class="QHBoxLayout" name="rowSsdTempDir">
+             <property name="spacing"><number>24</number></property>
+             <property name="topMargin"><number>12</number></property>
+             <item alignment="Qt::AlignTop">
+              <widget class="QLabel" name="row_ssd_temp_dir_label">
+               <property name="minimumSize"><size><width>280</width><height>0</height></size></property>
+               <property name="maximumSize"><size><width>280</width><height>16777215</height></size></property>
+               <property name="text"><string>Temp SSD Cache Folder</string></property>
+               <property name="textStyle" stdset="0"><string notr="true">Body/Strong</string></property>
+              </widget>
+             </item>
+             <item>
+              <layout class="QVBoxLayout" name="rowSsdTempDirControl">
+               <property name="spacing"><number>8</number></property>
+               <item>
+                <layout class="QHBoxLayout" name="rowSsdTempDirRow">
+                 <property name="spacing"><number>8</number></property>
+                 <item><widget class="QLineEdit" name="advanced_ssd_temp_cache_dir"><property name="placeholderText"><string>Default (_TempCache)</string></property></widget></item>
+                 <item><widget class="QPushButton" name="advanced_ssd_temp_browse"><property name="text"><string>Browse...</string></property></widget></item>
+                 <item><widget class="QPushButton" name="advanced_ssd_temp_reset"><property name="text"><string>Reset</string></property></widget></item>
+                </layout>
+               </item>
+               <item>
+                <widget class="QLabel" name="row_ssd_temp_dir_description">
+                 <property name="text"><string>Optional custom folder for temporary per-session SSD cache files (KYTY_SSD_TEMP_CACHE_DIR). Leave empty to use _TempCache next to the emulator; auto-deleted on exit.</string></property>
+                 <property name="wordWrap"><bool>true</bool></property>
+                 <property name="textStyle" stdset="0"><string notr="true">Body/Description</string></property>
+                 <property name="tone" stdset="0"><string notr="true">secondary</string></property>
+                </widget>
+               </item>
+              </layout>
+             </item>
+            </layout>
+           </item>
 <item><widget class="BrushHeading" name="advanced_section_support"><property name="text"><string>Support</string></property>
 <property name="textStyle" stdset="0"><string notr="true">Heading/Section</string></property>
 <property name="spaced" stdset="0"><bool>true</bool></property></widget></item>
@@ -2004,46 +2044,6 @@
              <property name="divider" stdset="0">
               <bool>true</bool>
              </property>
-            </widget>
-           </item>
-           <item>
-            <layout class="QHBoxLayout" name="rowSsdTempDir">
-             <property name="spacing"><number>24</number></property>
-             <property name="topMargin"><number>12</number></property>
-             <item alignment="Qt::AlignTop">
-              <widget class="QLabel" name="row_ssd_temp_dir_label">
-               <property name="minimumSize"><size><width>280</width><height>0</height></size></property>
-               <property name="maximumSize"><size><width>280</width><height>16777215</height></size></property>
-               <property name="text"><string>Temp SSD Cache Folder</string></property>
-               <property name="textStyle" stdset="0"><string notr="true">Body/Strong</string></property>
-              </widget>
-             </item>
-             <item>
-              <layout class="QVBoxLayout" name="rowSsdTempDirControl">
-               <property name="spacing"><number>8</number></property>
-               <item>
-                <layout class="QHBoxLayout" name="rowSsdTempDirRow">
-                 <property name="spacing"><number>8</number></property>
-                 <item><widget class="QLineEdit" name="advanced_ssd_temp_cache_dir"><property name="placeholderText"><string>Default (_TempCache)</string></property></widget></item>
-                 <item><widget class="QPushButton" name="advanced_ssd_temp_browse"><property name="text"><string>Browse...</string></property></widget></item>
-                 <item><widget class="QPushButton" name="advanced_ssd_temp_reset"><property name="text"><string>Reset</string></property></widget></item>
-                </layout>
-               </item>
-               <item>
-                <widget class="QLabel" name="row_ssd_temp_dir_description">
-                 <property name="text"><string>Optional custom folder for temporary per-session SSD cache files (KYTY_SSD_TEMP_CACHE_DIR). Leave empty to use _TempCache next to the emulator; auto-deleted on exit.</string></property>
-                 <property name="wordWrap"><bool>true</bool></property>
-                 <property name="textStyle" stdset="0"><string notr="true">Body/Description</string></property>
-                 <property name="tone" stdset="0"><string notr="true">secondary</string></property>
-                </widget>
-               </item>
-              </layout>
-             </item>
-            </layout>
-           </item>
-           <item>
-            <widget class="QFrame" name="row_ssd_temp_dir_divider">
-             <property name="divider" stdset="0"><bool>true</bool></property>
             </widget>
            </item>
            <item>

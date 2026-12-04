@@ -136,6 +136,8 @@ std::filesystem::path SessionDir() {
 	}
 	g_session_dir     = dir;
 	g_session_created = true;
+	std::fprintf(stderr, "TEMP_SSD_CACHE session_dir=%s limit_MiB=%llu\n", dir.string().c_str(), static_cast<unsigned long long>(LimitBytes() >> 20u));
+	std::fflush(stderr);
 	if (!g_atexit_bound) {
 		g_atexit_bound = true;
 		std::atexit(Shutdown);
