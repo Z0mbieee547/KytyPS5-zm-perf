@@ -2092,9 +2092,15 @@ QProcessEnvironment MainDialogPrivate::GameEnvironment(const Configuration& info
 	env.insert(QStringLiteral("KYTY_VRAM_HEADROOM_PCT"), QString::number(std::clamp(info.vram_headroom_pct, 5, 40)));
 	env.insert(QStringLiteral("KYTY_PERF_SHADER_REUSE_MB"), QString::number(std::clamp(info.ram_shader_cache_mb, 512, 16384)));
 	env.insert(QStringLiteral("KYTY_SSD_TEMP_CACHE_MB"), QString::number(std::clamp(info.ssd_temp_cache_mb, 0, 32768)));
-	env.insert(QStringLiteral("KYTY_SHADER_BG_ECORES"), HostInfo::HasHybridEfficiencyCpus() ? QStringLiteral("1") : QStringLiteral("0"));
-	env.insert(QStringLiteral("KYTY_PERF_DIRECT_RANGES"), QStringLiteral("1"));
-	env.insert(QStringLiteral("KYTY_SCHEDULER_POP_NO_WAIT"), QStringLiteral("0"));
+	if (!env.contains(QStringLiteral("KYTY_SHADER_BG_ECORES"))) {
+		env.insert(QStringLiteral("KYTY_SHADER_BG_ECORES"), HostInfo::HasHybridEfficiencyCpus() ? QStringLiteral("1") : QStringLiteral("0"));
+	}
+	if (!env.contains(QStringLiteral("KYTY_PERF_DIRECT_RANGES"))) {
+		env.insert(QStringLiteral("KYTY_PERF_DIRECT_RANGES"), QStringLiteral("1"));
+	}
+	if (!env.contains(QStringLiteral("KYTY_SCHEDULER_POP_NO_WAIT"))) {
+		env.insert(QStringLiteral("KYTY_SCHEDULER_POP_NO_WAIT"), QStringLiteral("0"));
+	}
 	if (const QString temp_dir = info.ssd_temp_cache_dir.trimmed(); !temp_dir.isEmpty()) {
 		env.insert(QStringLiteral("KYTY_SSD_TEMP_CACHE_DIR"), temp_dir);
 	} else {
@@ -2187,7 +2193,8 @@ void MainDialogPrivate::ReadSettings(QSettings& s) {
 	const int saved_threads    = s.value(SETTINGS_PRECOMPILE_THREADS, 0).toInt();
 	g_precompile_threads       = saved_threads > 0 ? std::clamp(saved_threads, 1, 64) : DefaultPrecompileThreads();
 	g_precompile_on_start      = s.value(SETTINGS_PRECOMPILE_ON_START, true).toBool();
-	g_auto_tuned               = s.value(SETTINGS_AUTO_TUNED, false).toBool();
+	const bool has_existing_cfg = s.contains(SETTINGS_CHECK_UPDATES) || s.contains(SETTINGS_PRECOMPILE_THREADS);
+	g_auto_tuned               = s.contains(SETTINGS_AUTO_TUNED) ? s.value(SETTINGS_AUTO_TUNED, false).toBool() : has_existing_cfg;
 	g_precompile_progress.clear();
 	s.beginGroup(SETTINGS_PRECOMPILE_PROGRESS);
 	for (const auto& title_id: s.childKeys()) {
