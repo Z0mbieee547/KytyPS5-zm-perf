@@ -1,7 +1,7 @@
 # KytyPS5-zm-perf (Windows x64)
 
 [![Latest Release](https://img.shields.io/github/v/release/Z0mbieee547/KytyPS5-zm-perf?label=Windows%20Release)](https://github.com/Z0mbieee547/KytyPS5-zm-perf/releases/latest)
-[![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D4.svg)](#how-to-use-the-release--play)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Linux%20x86__64%20%7C%20macOS%20x86__64-0078D4.svg)](#system-requirements)
 [![License](https://img.shields.io/badge/license-GPL--2.0-blue.svg)](LICENSE)
 
 **KytyPS5-zm-perf** is a Windows x64 performance-focused fork of [KytyPS5](https://github.com/KytyPS5/KytyPS5) and [Erlou93's KytyPS5-Erlou (Yōtei) fork](https://github.com/Erlou93/KytyPS5-Erlou), originally derived from [Kyty](https://github.com/InoriRus/Kyty). It ships **ThinLTO + PGO** Windows builds tuned for smooth frame pacing, lower RAM/VRAM pressure in heavy open-world areas, and minimal shader stutter.
@@ -19,6 +19,16 @@
 - **Hybrid CPU E-core pinning (`SHADER_BG_ECORES`)**: On hybrid CPUs with 8+ E-cores (e.g., Intel Core Ultra 7 270K Plus 8P+16E), pins in-game background shader compile workers to E-cores so P-cores stay dedicated to the game and GPU thread.
 - **Thread-local mapping cache (`ProtectMappedUnlocked`)**: Reduces redundant `std::map` lookups during heavy `VirtualProtect` bursts with zero behavioral change.
 - **Windows Defender-clean `launcher.exe`**: Built with proper PE `VERSIONINFO` metadata and new Launcher controls for Temp SSD Cache size and folder location.
+
+## System Requirements
+
+| Component | Minimum | Recommended |
+|---|---|---|
+| **OS** | Windows 10/11 (64-bit), Linux x86_64, or macOS (x86_64 / Apple Silicon via Rosetta 2) | Windows 11 64-bit (primary target, ThinLTO + PGO) |
+| **CPU** | 6-core / 12-thread x86-64 CPU (AVX2) | 8+ core modern CPU (hybrid CPUs with 8+ E-cores automatically pin background shader workers to E-cores) |
+| **GPU** | Vulkan 1.3 capable GPU with **8 GB VRAM** (NVIDIA / AMD) | **12–16 GB+ VRAM** GPU (RTX 40/50 series for optional DLSS Frame Generation) |
+| **RAM** | **16 GB** (keep RAM Shader Cache at `1024–2048 MiB` + Windows pagefile enabled) | **32 GB+** (keeps ~4 GB pinned GPU memory + `2048–3072 MiB` shader store without paging) |
+| **Storage** | SSD with at least **10 GB** free for `_PipelineCache` and temporary session cache | Fast **NVMe SSD** (optional dedicated drive for **Temp SSD Cache Folder**) |
 
 ## How to Use the Release & Play
 
