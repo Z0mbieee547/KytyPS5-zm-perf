@@ -36,12 +36,28 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           submodules: recursive
 
       - name: Setup Visual Studio environment
-        uses: ilammy/msvc-dev-cmd@v1
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw "Visual Studio with C++ x64 tools not found" }
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+          $envLines = cmd /c "`"$vcvars`" >nul && set"
+          foreach ($line in $envLines) {
+            if ($line -match '^([^=]+)=(.*)$') {
+              $k = $matches[1]; $v = $matches[2]
+              if ($k -ieq 'PATH') {
+                $v.Split(';') | Where-Object { $_ } | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              } else {
+                "$k=$v" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+              }
+            }
+          }
 
       - name: Locate vcpkg
         id: vcpkg
@@ -56,7 +72,7 @@ jobs:
 
       - name: Cache glslang
         id: glslang_cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ steps.vcpkg.outputs.root }}\installed\x64-windows
           key: glslang-${{ runner.os }}-${{ runner.arch }}-${{ steps.vcpkg.outputs.port_hash }}-tools-opt
@@ -131,7 +147,7 @@ jobs:
           cmake --install _Build/windows --prefix _Build/windows/install
 
       - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: KytyPS5-Windows-x64
           path: _Build/windows/install/**
@@ -144,7 +160,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           submodules: recursive
 
@@ -287,7 +303,7 @@ jobs:
           unzip -t "$archive"
 
       - name: Upload macOS artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: KytyPS5-macOS-x86_64
           path: ${{ runner.temp }}/KytyPS5-macOS-x86_64.zip
@@ -300,7 +316,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           submodules: recursive
 
@@ -431,7 +447,7 @@ jobs:
           _Build/linux/install/kyty_emulator --help > /dev/null
 
       - name: Upload Linux artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: KytyPS5-Linux-x86_64
           path: _Build/linux/install/**
@@ -456,21 +472,21 @@ jobs:
     steps:
       - name: Download Windows build
         if: needs.windows.result == 'success'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: KytyPS5-Windows-x64
           path: artifacts/KytyPS5-Windows-x64
 
       - name: Download macOS build
         if: needs.macos.result == 'success'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: KytyPS5-macOS-x86_64
           path: artifacts/KytyPS5-macOS-x86_64
 
       - name: Download Linux build
         if: needs.linux.result == 'success'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: KytyPS5-Linux-x86_64
           path: artifacts/KytyPS5-Linux-x86_64

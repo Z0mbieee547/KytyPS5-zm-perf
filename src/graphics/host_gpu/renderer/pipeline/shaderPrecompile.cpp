@@ -3626,7 +3626,9 @@ void ShaderPrecompiler::CompileEarlyCompute(const EarlyComputeJob& job) {
 	const auto begin = std::chrono::steady_clock::now();
 	std::vector<uint32_t>                    spirv;
 	ShaderRecompiler::IR::CompiledShaderInfo program_info;
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
 	try {
+#endif
 		auto source = ShaderRecompiler::PrepareShaderSource(desc.code, options);
 		if (!source.calls.empty() || source.unsupported_call_pc != UINT32_MAX) {
 			m_early_skipped.fetch_add(1, std::memory_order_relaxed);
@@ -3672,10 +3674,12 @@ void ShaderPrecompiler::CompileEarlyCompute(const EarlyComputeJob& job) {
 		}
 		spirv        = std::move(compiled.spirv);
 		program_info = std::move(compiled.program).TakeCompiledInfo();
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
 	} catch (...) {
 		m_early_skipped.fetch_add(1, std::memory_order_relaxed);
 		return;
 	}
+#endif
 	if (m_graphics.bindless_layout == nullptr &&
 	    std::ranges::any_of(program_info.info.images, &ShaderRecompiler::IR::ImageResource::bindless)) {
 		m_early_skipped.fetch_add(1, std::memory_order_relaxed);

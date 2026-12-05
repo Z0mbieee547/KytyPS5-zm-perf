@@ -13,6 +13,11 @@
 #include <windows.h>
 #endif
 
+#ifdef _WIN32
+static inline int SeekFile64(std::FILE* f, int64_t off, int origin) { return _fseeki64(f, off, origin); }
+#else
+static inline int SeekFile64(std::FILE* f, int64_t off, int origin) { return fseeko(f, static_cast<off_t>(off), origin); }
+#endif
 namespace Libs::Graphics {
 
 namespace IR = ShaderRecompiler::IR;
@@ -853,7 +858,7 @@ ReuseDisk::ReuseDisk(std::filesystem::path path, uint64_t identity): m_path(std:
 		uint64_t pos = 16;
 		for (;;) {
 			uint32_t head[10] {};
-			if (_fseeki64(m_file, static_cast<int64_t>(pos), SEEK_SET) != 0 || std::fread(head, 4, 10, m_file) != 10) break;
+			if (SeekFile64(m_file, static_cast<int64_t>(pos), SEEK_SET) != 0 || std::fread(head, 4, 10, m_file) != 10) break;
 			const uint64_t key     = head[1] | (static_cast<uint64_t>(head[2]) << 32u);
 			const uint32_t bytes   = head[3];
 			const uint64_t program = head[4] | (static_cast<uint64_t>(head[5]) << 32u);
@@ -864,7 +869,7 @@ ReuseDisk::ReuseDisk(std::filesystem::path path, uint64_t identity): m_path(std:
 			}
 			const uint64_t payload = pos + HeadBytes;
 			const uint64_t end     = payload + ((uint64_t {bytes} + 3u) & ~uint64_t {3});
-			if (_fseeki64(m_file, static_cast<int64_t>(end - 1), SEEK_SET) != 0 || std::fgetc(m_file) == EOF) {
+			if (SeekFile64(m_file, static_cast<int64_t>(end - 1), SEEK_SET) != 0 || std::fgetc(m_file) == EOF) {
 				damaged++; // a torn tail
 				break;
 			}
@@ -921,7 +926,7 @@ size_t ReuseDisk::Plans() const {
 bool ReuseDisk::ReadPayload(const Frame& frame, std::vector<uint32_t>& payload) {
 	uint64_t             hash = 0;
 	std::vector<uint8_t> stored(frame.bytes);
-	if (m_file == nullptr || _fseeki64(m_file, static_cast<int64_t>(frame.offset - 8), SEEK_SET) != 0 ||
+	if (m_file == nullptr || SeekFile64(m_file, static_cast<int64_t>(frame.offset - 8), SEEK_SET) != 0 ||
 	    std::fread(&hash, 8, 1, m_file) != 1 || std::fread(stored.data(), 1, stored.size(), m_file) != stored.size()) {
 		return false;
 	}
@@ -1009,7 +1014,7 @@ void ReuseDisk::Store(uint64_t key, uint64_t program, std::span<const uint32_t> 
 		head[1] = static_cast<uint32_t>(key);
 		head[2] = static_cast<uint32_t>(key >> 32u);
 	}
-	if (_fseeki64(m_file, static_cast<int64_t>(m_end), SEEK_SET) != 0) return;
+	if (SeekFile64(m_file, static_cast<int64_t>(m_end), SEEK_SET) != 0) return;
 	const bool ok = std::fwrite(head, 4, 8, m_file) == 8 && std::fwrite(&hash, 8, 1, m_file) == 1 &&
 	                std::fwrite(stored.data(), 1, stored.size(), m_file) == stored.size();
 	if (!ok) return;
