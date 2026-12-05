@@ -292,6 +292,10 @@ private:
 	QPointer<ConfigurationItem> m_running_item;
 };
 
+static int DefaultPrecompileThreads() {
+	return std::clamp(QThread::idealThreadCount(), 1, 64);
+}
+
 QByteArray MainDialogPrivate::g_last_geometry;
 bool       MainDialogPrivate::g_check_updates_on_startup = true;
 int        MainDialogPrivate::g_precompile_threads       = 0;
@@ -461,6 +465,16 @@ void MainDialogPrivate::Setup(MainDialog* main_dialog) {
 	m_ui->precompile_eta->setVisible(false);
 	m_ui->precompile_status->setVisible(false);
 	m_ui->precompile_pause_button->setVisible(false);
+	const int max_threads = DefaultPrecompileThreads();
+	if (g_precompile_threads <= 0) {
+		g_precompile_threads = max_threads;
+	}
+	m_ui->precompile_threads->setMaximum(std::max(64, max_threads));
+	m_ui->precompile_threads->setSpecialValueText(tr("Max (%1)").arg(max_threads));
+	m_ui->precompile_threads->setToolTip(
+	    tr("Compile threads. Defaults to your system's max CPU threads (%1 detected) for fastest precompiling.").arg(max_threads));
+	m_ui->row_threads_description->setText(
+	    tr("Uses your system's max CPU threads by default (%1 detected) for fastest shader precompiling. Lower this value if you want to keep your PC more responsive while compiling.").arg(max_threads));
 	m_ui->precompile_threads->setValue(g_precompile_threads);
 	m_ui->precompile_on_start->setChecked(g_precompile_on_start);
 	connect(m_ui->precompile_button, &QPushButton::clicked, this, [this]() { Precompile(); });
@@ -1400,8 +1414,7 @@ void MainDialogPrivate::ApplyRecommendedSettings() {
 		rec_ram_cache_mb = max_mode ? 3072 : 2048;
 	}
 
-	const int rec_threads = max_mode ? std::clamp(cores - 2, 2, 24)
-	                                 : std::clamp(cores - std::max(2, cores / 6), 2, 24);
+	const int rec_threads = DefaultPrecompileThreads();
 
 	info->gpu_index                  = -1;
 	info->screen_resolution          = rec_res;
@@ -2012,9 +2025,8 @@ QProcessEnvironment MainDialogPrivate::GameEnvironment(const Configuration& info
 	if (!g_precompile_on_start) {
 		env.insert(QStringLiteral("KYTY_SHADER_PRECOMPILE_WAIT"), QStringLiteral("0"));
 	}
-	if (g_precompile_threads > 0) {
-		env.insert(QStringLiteral("KYTY_SHADER_PRECOMPILE_THREADS"), QString::number(g_precompile_threads));
-	}
+	const int precompile_threads = g_precompile_threads > 0 ? g_precompile_threads : DefaultPrecompileThreads();
+	env.insert(QStringLiteral("KYTY_SHADER_PRECOMPILE_THREADS"), QString::number(precompile_threads));
 	if (info.dlss_fg_enabled) {
 		env.insert(QStringLiteral("KYTY_DLSS_FG"), QStringLiteral("1"));
 		const int mult = std::clamp(info.dlss_fg_multiplier, 2, 4);
@@ -2136,7 +2148,8 @@ void MainDialogPrivate::ReadSettings(QSettings& s) {
 
 	g_last_geometry = s.value(SETTINGS_MAIN_LAST_GEOMETRY, g_last_geometry).toByteArray();
 	g_check_updates_on_startup = s.value(SETTINGS_CHECK_UPDATES, true).toBool();
-	g_precompile_threads       = std::clamp(s.value(SETTINGS_PRECOMPILE_THREADS, 0).toInt(), 0, 64);
+	const int saved_threads    = s.value(SETTINGS_PRECOMPILE_THREADS, 0).toInt();
+	g_precompile_threads       = saved_threads > 0 ? std::clamp(saved_threads, 1, 64) : DefaultPrecompileThreads();
 	g_precompile_on_start      = s.value(SETTINGS_PRECOMPILE_ON_START, true).toBool();
 	g_precompile_progress.clear();
 	s.beginGroup(SETTINGS_PRECOMPILE_PROGRESS);
@@ -2303,9 +2316,8 @@ void MainDialogPrivate::Precompile(const QStringList& extra) {
 	}
 	// The same arguments as the game's run (the same device and settings, so the same pipelines), without the game.
 	args << QStringLiteral("--precompile-only") << extra;
-	if (g_precompile_threads > 0) {
-		args << QStringLiteral("--precompile-threads") << QString::number(g_precompile_threads);
-	}
+	const int precompile_threads = g_precompile_threads > 0 ? g_precompile_threads : DefaultPrecompileThreads();
+	args << QStringLiteral("--precompile-threads") << QString::number(precompile_threads);
 
 	const QDir runtime_dir = QFileInfo(m_interpreter).absoluteDir();
 	m_precompile.setProgram(m_interpreter);
