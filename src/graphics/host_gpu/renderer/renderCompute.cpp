@@ -450,7 +450,7 @@ void TryCaptureFsr3ForStreamline(RenderContext& ctx, vk::CommandBuffer cmd, cons
 		return;
 	}
 	if (g_acc_h != 0 && prog.shader_hash == g_acc_h) {
-		if (g_acc_out < b.images.size()) StreamlineDlss::NoteFsr3HudlessColor(cmd, MakeSlAtt(ctx, b.images[g_acc_out]));
+		if (g_acc_out < b.images.size()) StreamlineDlss::NoteFsr3HudlessColor(MakeSlAtt(ctx, b.images[g_acc_out]));
 		return;
 	}
 	if ((g_prep_h != 0 && g_acc_h != 0) || b.images.size() < 3u) return;
@@ -484,7 +484,7 @@ void TryCaptureFsr3ForStreamline(RenderContext& ctx, vk::CommandBuffer cmd, cons
 	} else if (g_acc_h == 0 && rw == 3u && o_i != UINT32_MAX) {
 		g_acc_h = prog.shader_hash; g_acc_out = o_i;
 		std::fprintf(stderr, "DLSS_FSR3_HOOK accumulate: hash=0x%016llx out=%u rw=%u\n", (unsigned long long)g_acc_h, o_i, rw);
-		StreamlineDlss::NoteFsr3HudlessColor(cmd, MakeSlAtt(ctx, b.images[o_i]));
+		StreamlineDlss::NoteFsr3HudlessColor(MakeSlAtt(ctx, b.images[o_i]));
 	}
 }
 } // namespace

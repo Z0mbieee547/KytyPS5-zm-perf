@@ -315,9 +315,7 @@ struct State {
 	static constexpr uint32_t         kSnapSlots = 3u;
 	std::array<SnapImage, kSnapSlots> snap_depth {};
 	std::array<SnapImage, kSnapSlots> snap_mvec {};
-	std::array<SnapImage, kSnapSlots> snap_hudless {};
 	uint32_t                          snap_cursor = 0u;
-	uint32_t                          snap_hudless_cursor = 0u;
 	bool            opts_applied      = false;
 	SlDlssgOptions  last_opts {};
 };
@@ -586,7 +584,6 @@ void DestroySnapImage(State::SnapImage& s) {
 		std::scoped_lock lock(g_sl.inputs_mutex);
 		if (g_sl.last_depth.image == s.img.image) { g_sl.last_depth = {}; g_sl.fsr3_fresh = false; }
 		if (g_sl.last_mvec.image == s.img.image) { g_sl.last_mvec = {}; g_sl.fsr3_fresh = false; }
-		if (g_sl.last_fsr3_hudless.image == s.img.image) { g_sl.last_fsr3_hudless = {}; }
 	}
 	if ((s.view != nullptr || s.img.image != nullptr) && g_sl.gfx_ctx->device != nullptr) {
 		g_sl.gfx_ctx->queue_mutex.Lock();
@@ -663,12 +660,10 @@ void NoteFsr3PrepareInputs(vk::CommandBuffer cmd, const SceneAttachment& depth, 
 	g_sl.fsr3_fresh = true;
 }
 
-void NoteFsr3HudlessColor(vk::CommandBuffer cmd, const SceneAttachment& hudless) {
+void NoteFsr3HudlessColor(const SceneAttachment& hudless) {
 	if (!g_sl.active || hudless.image == nullptr || hudless.view == nullptr) return;
-	const uint32_t  slot   = g_sl.snap_hudless_cursor++ % State::kSnapSlots;
-	SceneAttachment snap_h = SnapshotToPrivate(cmd, hudless, g_sl.snap_hudless[slot]);
 	std::scoped_lock lock(g_sl.inputs_mutex);
-	if (snap_h.image != nullptr && snap_h.view != nullptr) g_sl.last_fsr3_hudless = snap_h;
+	g_sl.last_fsr3_hudless = hudless;
 }
 
 void NoteDepthAttachment(const SceneAttachment& depth) {
@@ -712,14 +707,8 @@ void TagFrameForPresent(vk::CommandBuffer cmd, const SceneAttachment& hudless_co
 		fsr3_fresh   = g_sl.fsr3_fresh;
 		g_sl.fsr3_fresh = false;
 	}
-	static const bool hudless_enabled = []() {
-		const char* v = std::getenv("KYTY_DLSS_HUDLESS");
-		return v == nullptr || v[0] != '0';
-	}();
-	const bool hudless_matches = hudless_enabled && fsr3_hudless.image != nullptr && fsr3_hudless.view != nullptr &&
-	                             fsr3_hudless.width == swapchain_extent.width &&
-	                             fsr3_hudless.height == swapchain_extent.height;
-	const SceneAttachment& chosen_hudless = hudless_matches ? fsr3_hudless : hudless_color;
+	(void)fsr3_hudless;
+	const SceneAttachment& chosen_hudless = hudless_color;
 	SlViewportHandle vp {};
 	SlConstants      consts {};
 	if (swapchain_extent.height > 0) {
@@ -728,13 +717,8 @@ void TagFrameForPresent(vk::CommandBuffer cmd, const SceneAttachment& hudless_co
 	if (cb.valid) {
 		consts.jitterOffset[0] = cb.jitter[0];
 		consts.jitterOffset[1] = cb.jitter[1];
-		float mv_sx = cb.mvec_scale[0];
-		float mv_sy = cb.mvec_scale[1];
-		// AMD FSR3 fMotionVectorScale is in render-pixel space; NVIDIA Streamline expects UV space [-1, 1].
-		if (cb.render_w > 0u && std::fabs(mv_sx) > 2.0f) mv_sx /= static_cast<float>(cb.render_w);
-		if (cb.render_h > 0u && std::fabs(mv_sy) > 2.0f) mv_sy /= static_cast<float>(cb.render_h);
-		consts.mvecScale[0]    = mv_sx;
-		consts.mvecScale[1]    = mv_sy;
+		consts.mvecScale[0]    = cb.mvec_scale[0];
+		consts.mvecScale[1]    = cb.mvec_scale[1];
 		if (cb.tan_half_fov > 0.05f && cb.tan_half_fov < 5.0f) consts.cameraFOV = 2.0f * std::atan(cb.tan_half_fov);
 		if (cb.upscale_h > 0) consts.cameraAspectRatio = static_cast<float>(cb.upscale_w) / static_cast<float>(cb.upscale_h);
 		const bool inv_z = (cb.device_to_view_depth[0] <= 0.0f || cb.device_to_view_depth[2] < 0.0f);
@@ -781,11 +765,11 @@ void TagFrameForPresent(vk::CommandBuffer cmd, const SceneAttachment& hudless_co
 	add_tag(mvec, kBufMotionVectors);
 	if (!g_sl.logged_inputs && (depth.image != nullptr || mvec.image != nullptr)) {
 		g_sl.logged_inputs = true;
-		std::fprintf(stderr, "DLSS_FG inputs: depth=%ux%u(fmt=%u) mvec=%ux%u(fmt=%u) hudless=%ux%u(fmt=%u,distinct=%d,fsr3=%ux%u) mv_raw=(%.2f,%.2f) mv_uv=(%.4f,%.4f) render=%ux%u pcl=%d\n",
+		std::fprintf(stderr, "DLSS_FG inputs: depth=%ux%u(fmt=%u) mvec=%ux%u(fmt=%u) hudless=%ux%u(fmt=%u) pcl=%d\n",
 		             depth.width, depth.height, static_cast<uint32_t>(depth.format),
 		             mvec.width, mvec.height, static_cast<uint32_t>(mvec.format),
-		             chosen_hudless.width, chosen_hudless.height, static_cast<uint32_t>(chosen_hudless.format), has_distinct_hudless ? 1 : 0, fsr3_hudless.width, fsr3_hudless.height,
-		             cb.mvec_scale[0], cb.mvec_scale[1], consts.mvecScale[0], consts.mvecScale[1], cb.render_w, cb.render_h, g_sl.slPCLSetMarker != nullptr ? 1 : 0);
+		             hudless_color.width, hudless_color.height, static_cast<uint32_t>(hudless_color.format),
+		             g_sl.slPCLSetMarker != nullptr ? 1 : 0);
 	}
 	if (tag_count > 0) {
 		(void)g_sl.slSetTagForFrame(token, &vp, tags.data(), tag_count, nullptr);
@@ -887,10 +871,6 @@ void ShutdownBeforeSwapchain() {
 			if (snap.img.image != nullptr) g_sl.gfx_ctx->DestroyImageNow(snap.img);
 		}
 		for (auto& snap: g_sl.snap_mvec) {
-			if (snap.view != nullptr) { g_sl.gfx_ctx->device.destroyImageView(snap.view, nullptr); snap.view = nullptr; }
-			if (snap.img.image != nullptr) g_sl.gfx_ctx->DestroyImageNow(snap.img);
-		}
-		for (auto& snap: g_sl.snap_hudless) {
 			if (snap.view != nullptr) { g_sl.gfx_ctx->device.destroyImageView(snap.view, nullptr); snap.view = nullptr; }
 			if (snap.img.image != nullptr) g_sl.gfx_ctx->DestroyImageNow(snap.img);
 		}
