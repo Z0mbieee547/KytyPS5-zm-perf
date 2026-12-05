@@ -3702,12 +3702,22 @@ void PipelineCache::RecreateComputePipeline(Pipeline& pipeline, const ShaderComp
 }
 
 namespace {
-// About 5 minutes at 30 fps: an area the player left. A pipeline created again costs a driver-cache lookup (~1-5 ms).
-// KYTY_TEST_PIPELINE_IDLE_FRAMES=<n> (test only): another idle span, to run the re-creation path often in a short run.
+// About 2 minutes at 30 fps (1 minute at 60 fps): an area the player left. A pipeline created again costs a driver-cache lookup (~1-5 ms).
+// KYTY_PIPELINE_IDLE_FRAMES=<n>: tunable idle span in presented frames (default 3600, clamped 300..60000).
+// KYTY_TEST_PIPELINE_IDLE_FRAMES=<n> (test only): fallback override for short-run recreation tests.
 uint32_t PipelineIdleFrames() {
 	static const uint32_t frames = [] {
-		const char* value = std::getenv("KYTY_TEST_PIPELINE_IDLE_FRAMES");
-		return value != nullptr ? static_cast<uint32_t>(std::max(1, std::atoi(value))) : 9000u;
+		if (const char* v = std::getenv("KYTY_PIPELINE_IDLE_FRAMES"); v != nullptr && v[0] != '\0') {
+			char*                    end = nullptr;
+			const unsigned long long n   = std::strtoull(v, &end, 10);
+			if (end != v) {
+				return static_cast<uint32_t>(std::clamp<unsigned long long>(n, 300ull, 60000ull));
+			}
+		}
+		if (const char* value = std::getenv("KYTY_TEST_PIPELINE_IDLE_FRAMES"); value != nullptr && value[0] != '\0') {
+			return static_cast<uint32_t>(std::max(1, std::atoi(value)));
+		}
+		return 3600u;
 	}();
 	return frames;
 }
@@ -3727,7 +3737,7 @@ void PipelineCache::EvictIdlePipelines(CommandScheduler& scheduler) {
 	};
 	std::vector<Retired> retired;
 	size_t               live  = 0;
-	const auto           sweep = [&](auto& map, auto&& is_pinned) {
+	const auto           sweep = [&](auto& map, auto&& is_pinned, auto&& on_evict) {
         for (auto& [key, pointer]: map) {
             auto& p = *pointer;
             if (p.pipeline == nullptr) continue;
@@ -3739,11 +3749,19 @@ void PipelineCache::EvictIdlePipelines(CommandScheduler& scheduler) {
             const auto last_used = p.last_used;
             p                    = Pipeline {};
             p.last_used          = last_used;
+            on_evict(key);
         }
 	};
-	sweep(m_graphics_pipelines, [](const auto&) { return false; });
-	sweep(m_compute_pipelines,
-	      [this](uint64_t key) { return m_fast_first_compute != nullptr && m_fast_first_compute->IsPending(key); });
+	sweep(m_graphics_pipelines, [](const auto&) { return false; }, [](const auto&) {});
+	sweep(
+	    m_compute_pipelines,
+	    [this](uint64_t key) { return m_fast_first_compute != nullptr && m_fast_first_compute->IsPending(key); },
+	    [this](uint64_t key) {
+		    auto& fast_slot = m_compute_fast[static_cast<size_t>((key * 11400714819323198485ull) >> 56)];
+		    if (fast_slot.id == key) {
+			    fast_slot = {};
+		    }
+	    });
 	if (retired.empty()) return;
 	m_evicted += retired.size();
 	if (PerfEnabled()) {
