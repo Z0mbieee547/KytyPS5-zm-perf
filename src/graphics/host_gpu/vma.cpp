@@ -384,6 +384,39 @@ bool GraphicContext::CreateAllocator() {
 	return true;
 }
 
+namespace {
+struct VramBudgetCache {
+	std::mutex   mutex;
+	VmaAllocator allocator          = nullptr;
+	uint64_t     last_target        = 0;
+	uint64_t     last_effective     = 0;
+	int64_t      last_query_time_ns = 0;
+	bool         valid              = false;
+};
+VramBudgetCache g_vram_budget_cache;
+
+uint64_t VramBudgetCacheIntervalNs() {
+	static const uint64_t ns = []() -> uint64_t {
+		if (const char* v = std::getenv("KYTY_VRAM_BUDGET_CACHE_MS"); v != nullptr && v[0] != '\0') {
+			char*                    end = nullptr;
+			const unsigned long long ms  = std::strtoull(v, &end, 10);
+			if (end != v) {
+				return static_cast<uint64_t>(ms) * 1000000ull;
+			}
+		}
+		return 30ull * 1000000ull;
+	}();
+	return ns;
+}
+
+void InvalidateVramBudgetCache() {
+	std::lock_guard lock(g_vram_budget_cache.mutex);
+	g_vram_budget_cache.valid              = false;
+	g_vram_budget_cache.allocator          = nullptr;
+	g_vram_budget_cache.last_query_time_ns = 0;
+}
+} // namespace
+
 void GraphicContext::DestroyAllocator() {
 	if (allocator == nullptr) {
 		return;
@@ -410,11 +443,13 @@ void GraphicContext::DestroyAllocator() {
 		vmaDestroyPool(allocator, device_buffer_pool);
 		device_buffer_pool = nullptr;
 	}
+	InvalidateVramBudgetCache();
 	vmaDestroyAllocator(allocator);
 	allocator = nullptr;
 }
 
 void GraphicContext::LogMemoryBudget() const {
+	InvalidateVramBudgetCache();
 	if (allocator == nullptr || physical_device == nullptr) {
 		return;
 	}
@@ -468,7 +503,21 @@ void GraphicContext::GetMemoryCounts(uint64_t& device_blocks, uint64_t& device_a
 	}
 }
 
-void GraphicContext::GetVramBudgetState(uint64_t& target, uint64_t& effective) const {
+void GraphicContext::GetVramBudgetState(uint64_t& target, uint64_t& effective, bool force_refresh) const {
+	const uint64_t cache_ns = VramBudgetCacheIntervalNs();
+	if (cache_ns > 0 && !force_refresh && allocator != nullptr) {
+		const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                           std::chrono::steady_clock::now().time_since_epoch())
+		                           .count();
+		std::lock_guard lock(g_vram_budget_cache.mutex);
+		if (g_vram_budget_cache.valid && g_vram_budget_cache.allocator == allocator &&
+		    now_ns >= g_vram_budget_cache.last_query_time_ns &&
+		    static_cast<uint64_t>(now_ns - g_vram_budget_cache.last_query_time_ns) < cache_ns) {
+			target    = g_vram_budget_cache.last_target;
+			effective = g_vram_budget_cache.last_effective;
+			return;
+		}
+	}
 	uint64_t usage = 0, budget = 0, blocks = 0, allocated = 0;
 	GetDeviceLocalMemoryStats(usage, budget, blocks, allocated);
 	static const uint64_t headroom_pct = [] {
@@ -489,6 +538,17 @@ void GraphicContext::GetVramBudgetState(uint64_t& target, uint64_t& effective) c
 	const uint64_t raw_critical = (budget * 94ull) / 100ull;
 	const uint64_t credit       = (budget != 0 && usage >= raw_critical) ? 0ull : empty;
 	effective                   = usage > credit ? usage - credit : 0;
+	if (cache_ns > 0 && allocator != nullptr) {
+		const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                           std::chrono::steady_clock::now().time_since_epoch())
+		                           .count();
+		std::lock_guard lock(g_vram_budget_cache.mutex);
+		g_vram_budget_cache.allocator          = allocator;
+		g_vram_budget_cache.last_target        = target;
+		g_vram_budget_cache.last_effective     = effective;
+		g_vram_budget_cache.last_query_time_ns = now_ns;
+		g_vram_budget_cache.valid              = true;
+	}
 }
 
 
