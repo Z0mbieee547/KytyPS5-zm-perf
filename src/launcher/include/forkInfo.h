@@ -3,7 +3,7 @@
 
 // The Yōtei fork's own version and addresses (sidebar footer, About, bug report, update check).
 
-constexpr char FORK_VERSION[] = "";
+constexpr char FORK_VERSION[] = "stable-2026-12-05-v6";
 
 // The fork's GitHub repository (no trailing slash): the About "Source code" button opens it and the bug report opens
 // <address>/issues/new after saving the zip. Empty: the button is hidden and the bug report only saves the zip.
@@ -12,7 +12,7 @@ constexpr char FORK_REPOSITORY_URL[] = "https://github.com/Z0mbieee547/KytyPS5-z
 // The GitHub API address of the fork's latest release, "https://api.github.com/repos/<owner>/<repo>/releases/latest".
 // Empty: the update check is off (the upstream KytyPS5 feeds announce upstream releases, not the fork's). Fill it in
 // together with FORK_REPOSITORY_URL once the fork publishes releases whose tags match KYTY_RELEASE_TAG.
-constexpr char FORK_RELEASES_FEED_URL[] = "";
+constexpr char FORK_RELEASES_FEED_URL[] = "https://api.github.com/repos/Z0mbieee547/KytyPS5-zm-perf/releases/latest";
 
 // The game and game versions the fork is tested and tuned on (Play checks: "Game version ... · tested"; any other
 // version or game gets a yellow "untested" note, PLAY stays on). When the fork moves to a new game patch, add the
