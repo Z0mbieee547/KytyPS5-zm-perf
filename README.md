@@ -1,25 +1,51 @@
-# KytyPS5-zm-perf (Windows x64)
+# KytyPS5-zm-perf
 
-[![Latest Release](https://img.shields.io/github/v/release/Z0mbieee547/KytyPS5-zm-perf?label=Windows%20Release)](https://github.com/Z0mbieee547/KytyPS5-zm-perf/releases/latest)
+[![Latest Release](https://img.shields.io/github/v/release/Z0mbieee547/KytyPS5-zm-perf?label=Latest%20Release)](https://github.com/Z0mbieee547/KytyPS5-zm-perf/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Linux%20x86__64%20%7C%20macOS%20x86__64-0078D4.svg)](#system-requirements)
 [![License](https://img.shields.io/badge/license-GPL--2.0-blue.svg)](LICENSE)
 
-**KytyPS5-zm-perf** is a Windows x64 performance-focused fork of [KytyPS5](https://github.com/KytyPS5/KytyPS5) and [Erlou93's KytyPS5-Erlou (Yōtei) fork](https://github.com/Erlou93/KytyPS5-Erlou), originally derived from [Kyty](https://github.com/InoriRus/Kyty). It ships **ThinLTO + PGO** Windows builds tuned for smooth frame pacing, lower RAM/VRAM pressure in heavy open-world areas, and minimal shader stutter.
+**KytyPS5-zm-perf** is a performance-focused fork of [KytyPS5](https://github.com/KytyPS5/KytyPS5) and [Erlou93's KytyPS5-Erlou (Yōtei) fork](https://github.com/Erlou93/KytyPS5-Erlou), originally derived from [Kyty](https://github.com/InoriRus/Kyty). It ships **ThinLTO + PGO** Windows builds tuned for smooth frame pacing, lower RAM/VRAM pressure in heavy open-world areas, fast shader precompiling, and automatic in-place updates.
 
 > [!IMPORTANT]
 > KytyPS5-zm-perf is not affiliated with Sony Interactive Entertainment or PlayStation. This project does not distribute games, keys, or copyrighted system software. Use only game dumps that you have legally obtained from your own console.
 
-## Highlights in `zm-perf`
+## Beginner's Quick Start (First-Time Setup)
 
-- **64 MiB VMA device heap blocks**: Shrinks default large-heap VRAM allocations from 256 MiB to 64 MiB so evicted textures actually release VRAM back to Windows before re-entering heavy areas.
-- **Strictly capped, session-only Temp SSD Cache (`KYTY_SSD_TEMP_CACHE_MB`)**:
-  - **Memory-mapped `PPSA26344.bin` saves**: Stages multi-GB pipeline cache saves on SSD instead of spiking host RAM by ~2–3 GB during saves.
-  - **`ShaderReuse` overflow spill**: Spills translated shaders past the RAM limit to a temporary session file and reads them back on demand.
-  - **Built-in SSD wear protection**: Enforces a hard `2×` cumulative per-session write fuse, skips redundant `FlushFileBuffers` on periodic background saves, trips a per-session circuit-breaker on I/O errors, and automatically deletes its `session-<pid>` folder on exit.
-- **Hybrid CPU E-core pinning (`SHADER_BG_ECORES`)**: On hybrid CPUs with 8+ E-cores (e.g., Intel Core Ultra 7 270K Plus 8P+16E), pins in-game background shader compile workers to E-cores so P-cores stay dedicated to the game and GPU thread.
-- **Thread-local mapping cache (`ProtectMappedUnlocked`)**: Reduces redundant `std::map` lookups during heavy `VirtualProtect` bursts with zero behavioral change.
-- **Windows Defender-clean `launcher.exe`**: Built with proper PE `VERSIONINFO` metadata and new Launcher controls for Temp SSD Cache size and folder location.
+Follow these steps in order — it takes just a few minutes and avoids almost every common setup error:
 
+### Step 1 — Download & Extract to a Short Folder Path
+1. Go to the [**Latest Release**](https://github.com/Z0mbieee547/KytyPS5-zm-perf/releases/latest) page and download **`KytyPS5-zm-perf-v6.1-windows-x64.zip`** (or the newest version listed).
+2. Right-click the ZIP and extract it into a **clean, short folder path** on an SSD (for example, `C:\Games\KytyPS5\`).
+   - Avoid `C:\Program Files` (Windows blocks saving settings there) and avoid deeply nested folder names (Windows has a 260-character path limit that can cause black-screen loading loops).
+3. *(Upgrading from an older build?)* Copy your existing `_SaveData` folder (and `_PipelineCache` if upgrading from `v0.1.6`+) into the new folder. From `v6.1` onward, the launcher can update itself automatically when a new release comes out!
+
+### Step 2 — Optional: Enable NVIDIA DLSS Frame Generation (RTX 40 / 50 GPUs Only)
+- If you have an **NVIDIA RTX 40-series or 50-series GPU** and want smoother frame rates with DLSS Frame Generation:
+  1. Double-click **`Get-NVIDIA-DLSS.cmd`** inside the extracted folder. It downloads the official NVIDIA Streamline DLLs into `streamline\`.
+  2. *(Optional)* If you keep your Streamline DLLs in another folder, you can point to it later under **Launcher → Advanced → Folders → DLSS Streamline Folder**.
+- Skip this step if you have an AMD GPU, Intel GPU, or RTX 20/30 GPU.
+
+### Step 3 — Open the Launcher & Add Your Game
+1. Run **`launcher.exe`**.
+2. Click **Add game** and pick your legally dumped PS5 game folder (containing `eboot.bin`) or `.zar` archive.
+   - Keep your game folder on a short path too (e.g., `C:\Games\PPSA26344\`).
+   - For *Ghost of Yōtei*, make sure your dump is **version `02.002.000` (v2.002)**.
+
+### Step 4 — First-Time Graphics Setup (Auto-Recommended Settings)
+1. Click the **Graphics** tab in the left sidebar.
+2. Select the **Normal (Safe)** preset (recommended for most PCs) and click **Apply Recommended Settings**.
+   - The launcher automatically checks your **GPU VRAM**, **System RAM**, **CPU cores/threads**, and whether **DLSS Frame Gen** DLLs are installed, then sets the safest high-performance values for your exact PC.
+   - Any manual changes you make afterward are always saved to `Kyty.ini` and will **not** be overwritten on future launches.
+
+### Step 5 — Import Shader Hints & Precompile (Do Not Skip!)
+1. Click the **Shaders** tab in the left sidebar.
+2. Click **Import hints…** and choose the bundled **`hints\PPSA26344_02.002.000.kyhints`** file (included in the release).
+3. Click **Precompile** and wait until it finishes before starting the game.
+   - **Note:** Precompiling automatically uses your CPU's **max threads** for maximum speed. Do not crank it higher than your CPU's thread count (e.g., 64 on a 24-thread CPU slows it down). If you want your PC to stay more responsive while compiling, lower **Precompile threads** slightly.
+
+### Step 6 — Play!
+- Click **Play**!
+- Press **`F2`** in-game to show/hide the FPS overlay, or **`Shift+F2`** for detailed VRAM and frame-time telemetry.
 ## System Requirements
 
 | Component | Minimum | Recommended |
@@ -30,56 +56,46 @@
 | **RAM** | **16 GB** (keep RAM Shader Cache at `1024–2048 MiB` + Windows pagefile enabled) | **32 GB+** (keeps ~4 GB pinned GPU memory + `2048–3072 MiB` shader store without paging) |
 | **Storage** | SSD with at least **10 GB** free for `_PipelineCache` and temporary session cache | Fast **NVMe SSD** (optional dedicated drive for **Temp SSD Cache Folder**) |
 
-## How to Use the Release & Play
+## Graphics & Memory Tuning Tips (Plain-English Guide)
 
-### 1. Download & Extract
-1. Open the [**Releases**](https://github.com/Z0mbieee547/KytyPS5-zm-perf/releases/latest) page and download **`KytyPS5-zm-perf-v5-windows-x64.zip`**.
-2. Extract the archive into a **new, clean folder** on an NVMe/SSD drive (avoid `C:\Program Files` so the launcher can save settings and caches without elevation).
-3. Copy your existing `_SaveData` folder into the new directory. If you already have a compatible `_PipelineCache` folder from `v0.1.6`+, you can copy that over as well to keep your compiled shaders.
+If **Apply Recommended Settings** already runs smoothly, you don't need to change anything. If you want to fine-tune for your PC:
 
-### 2. Optional: Enable NVIDIA DLSS Frame Generation (RTX 40 / 50 Series)
-1. Double-click **`Get-NVIDIA-DLSS.cmd`** in the extracted folder to download the official NVIDIA Streamline / DLSS Frame Generation DLLs into `streamline\`.
-2. Restart `launcher.exe` and enable **DLSS Frame Generation (2×)** under **Graphics**.
-
-### 3. Add Your Game & Precompile Shaders
-1. Run **`launcher.exe`**.
-2. Click **Add game** and select your legally dumped PS5 game folder (containing `eboot.bin`).
-3. Go to the **Shaders** tab:
-   - Click **Import hints…** and select the bundled `hints\PPSA26344_02.002.000.kyhints` (for *Ghost of Yōtei* v2.002) or a `.kyhints` file matching your game version.
-   - Click **Precompile** and let it finish before your first play session — this eliminates the majority of in-game shader stutter. *(Note: Precompiling automatically defaults to your system's **max CPU threads** for maximum speed; you can lower **Precompile threads** on the Shaders tab if you need more CPU headroom while compiling.)*
-4. Click **Play**. Use **`F2`** in-game to toggle the performance overlay and **`Shift+F2`** for detailed VRAM/frame-time telemetry.
-## Graphics & Memory Tuning Tips
-
-Start by clicking **Apply Recommended Settings** on **Launcher → Graphics** — it detects your GPU VRAM, system RAM, and CPU thread count automatically. Then fine-tune using the guide below:
-
-### Recommended Budgets by Hardware
-
-| Hardware Tier | VRAM Budget (`KYTY_VRAM_BUDGET_MB`) | VRAM Headroom (`KYTY_VRAM_HEADROOM_PCT`) | RAM Shader Cache (`KYTY_PERF_SHADER_REUSE_MB`) | Temp SSD Cache (`KYTY_SSD_TEMP_CACHE_MB`) |
+| Hardware Tier | VRAM Budget | VRAM Headroom | RAM Shader Cache | Temp SSD Cache |
 |---|---|---|---|---|
 | **8 GB GPU / 16 GB RAM** | `6400–7168 MiB` | `12–15%` | `1024–2048 MiB` | `4096 MiB` |
 | **12 GB GPU / 32 GB RAM** | `9728–10752 MiB` | `6–10%` | `2048–3072 MiB` | `4096–6144 MiB` |
 | **16 GB+ GPU / 32–64 GB RAM** | `13312–14336 MiB` (or `0 = Auto`) | `6–10%` | `3072–4096 MiB` (up to `8192` on 64 GB) | `6144–8192 MiB` |
 
-### Practical Tips for Smooth Gameplay
-- **Keep RAM Shader Cache lean on 32 GB PCs**: Setting **RAM Shader Cache Limit** to **`2048–3072 MiB`** (instead of `8192+ MiB`) leaves Windows and the GPU driver plenty of headroom and prevents paging lag when revisiting heavy areas.
-- **Size Temp SSD Cache for long sessions**: For large pipeline caches (~3 GiB `PPSA26344.bin`), the default `4096 MiB` cap covers 2 mmap saves per session under the `2×` cumulative write fuse. For 15+ minute sessions with multiple periodic saves, bump **Temp SSD Cache Limit** to **`6144 MiB`** or **`8192 MiB`** (or set **`0`** to disable completely).
-- **Point Temp SSD Cache Folder to a fast SSD**: Under **Launcher → Advanced → Folders → Temp SSD Cache Folder**, you can choose a fast secondary NVMe drive (e.g., `D:\TempCache`). Leave it blank to use `_TempCache` next to the emulator. Session folders (`session-<pid>`) are always deleted automatically on exit.
-- **Display & Present Mode**: Use **1920×1080 Fullscreen** with **Mailbox** present mode for the lowest latency and cleanest frame pacing.
-- **Enable Readback**: Keep **Enable readback** turned **ON** (default) so character faces and GPU-written linear textures render properly.
-- **DLSS Frame Generation (RTX 40/50)**: Works best once base native performance is stable; pair with **Mailbox** present mode.
-- **Checkered or pixelated shadows after a stutter/cutscene**: Known upstream behavior when a brand-new shader compiles mid-frame. Quit to the game's main menu and reload your save to clear it.
-- **VRAM creeping up after very long sessions**: Watch **Vulkan budget** in `Shift+F2`. If VRAM stays pinned near 100% and frame times rise, save, exit cleanly, and relaunch.
+- **What is VRAM Budget & Headroom?** It tells the emulator when to start freeing old textures before your GPU fills up and stutters. Leaving `6–12%` headroom prevents sudden Windows VRAM paging cliffs.
+- **What is RAM Shader Cache Limit?** How much system RAM holds translated shaders during play. On 32 GB PCs, keeping this at **`2048–3072 MiB`** (instead of `8192+ MiB`) prevents Windows paging lag when revisiting heavy areas.
+- **What is Temp SSD Cache Limit & Folder?** A strictly capped, **session-only** temporary SSD area (auto-deleted when you close the game) that avoids ~2–3 GB RAM spikes when saving your shader cache and catches shader overflow.
+  - For 15+ minute sessions with large ~3 GiB caches, **`6144 MiB`** or **`8192 MiB`** works best (set **`0`** to turn it off).
+  - Under **Advanced → Folders → Temp SSD Cache Folder**, you can point it to any fast secondary NVMe SSD (e.g., `D:\TempCache`).
+- **Display & Present Mode**: **1920×1080 Fullscreen** with **Mailbox** present mode gives the cleanest frame pacing and lowest input lag.
+- **Keep "Enable readback" ON**: Required so character faces and GPU-written textures render properly.
+- **Automatic Updates**: Enabled by default under **Advanced → Updates**. When a new release is published, click **Yes, Update Now** and the launcher updates in place while keeping your saves, settings, and shader cache intact.
+
+## Quick Troubleshooting
+
+- **Stuck on a black screen at startup?**
+  1. Check that your game dump is **v2.002** (`02.002.000`).
+  2. Move the game folder to a short path like `C:\Games\PPSA26344\`.
+  3. Temporarily disable any `_Patches\*.json` patches and retry.
+- **Checkered or pixelated shadows after a brief stutter or cutscene?** Known upstream behavior when a new shader compiles mid-frame — quit to the game's main menu and reload your save.
+- **Slowdown after a very long session?** Press `Shift+F2` and check **Vulkan budget**; if VRAM is pinned near 100%, save, exit cleanly, and relaunch.
+- **Reporting a bug?** Use **Launcher → Advanced → Export bug report** and attach the generated ZIP to a [GitHub Issue](https://github.com/Z0mbieee547/KytyPS5-zm-perf/issues/new).
 
 ## Key Environment Variables (`zm-perf`)
 
 | Variable | Default | Description |
 |---|---|---|
-| `KYTY_SSD_TEMP_CACHE_MB` | `4096` | Per-session temporary SSD cache cap in MiB (`0–32768`; `0` disables completely). Cumulative session fuse is `2×` this cap. |
+| `KYTY_SSD_TEMP_CACHE_MB` | `4096` | Per-session temporary SSD cache cap in MiB (`0–32768`; `0` disables). Cumulative session fuse is `2×` this cap. |
 | `KYTY_SSD_TEMP_CACHE_DIR` | `_TempCache` | Optional custom root folder for temporary `session-<pid>` folders. |
-| `KYTY_PERF_SHADER_REUSE_MB` | `4096` *(Launcher sets `2048–4096`)* | In-memory translated shader reuse budget in MiB. |
-| `KYTY_SHADER_BG_ECORES` | `1` | Pins in-game background shader compile workers to E-cores on hybrid CPUs with 8+ E-cores (`0` disables). |
+| `KYTY_STREAMLINE_DIR` | `streamline` | Optional custom folder for NVIDIA Streamline / DLSS Frame Generation DLLs. |
+| `KYTY_PERF_SHADER_REUSE_MB` | `2048–4096` | In-memory translated shader reuse budget in MiB. |
+| `KYTY_SHADER_BG_ECORES` | Auto (`1` on 8+ E-core hybrid CPUs, `0` otherwise) | Pins in-game background shader compile workers to E-cores. |
 | `KYTY_PERF_DIRECT_RANGES` | `1` | Direct GPU range tracking for lower CPU overhead (`0` disables). |
-| `KYTY_SCHEDULER_POP_NO_WAIT` | `0` | Opt-in non-sleeping scheduler pop (`1` enables; kept `0` by default so deferred VRAM frees aren't delayed when VRAM is tight). |
+| `KYTY_SCHEDULER_POP_NO_WAIT` | `0` | Opt-in non-sleeping scheduler pop (`1` enables). |
 
 ## Credits
 
