@@ -29,6 +29,7 @@ std::atomic<uint64_t> g_used_bytes {0};
 std::atomic<uint64_t> g_peak_used_bytes {0};
 std::atomic<uint64_t> g_total_written_bytes {0};
 std::atomic<bool>     g_tripped {false};
+std::atomic<bool>     g_shutdown {false};
 std::atomic<bool>     g_summary_logged {false};
 std::mutex            g_dir_mutex;
 std::filesystem::path g_session_dir;
@@ -98,7 +99,7 @@ uint64_t LimitBytes() noexcept {
 }
 
 bool Enabled() noexcept {
-	return !g_tripped.load(std::memory_order_acquire) && LimitBytes() > 0u;
+	return !g_shutdown.load(std::memory_order_acquire) && !g_tripped.load(std::memory_order_acquire) && LimitBytes() > 0u;
 }
 
 uint64_t UsedBytes() noexcept { return g_used_bytes.load(std::memory_order_relaxed); }
@@ -146,7 +147,7 @@ std::filesystem::path SessionDir() {
 }
 
 bool TryReserve(uint64_t bytes) noexcept {
-	if (g_tripped.load(std::memory_order_acquire)) return false;
+	if (g_shutdown.load(std::memory_order_acquire) || g_tripped.load(std::memory_order_acquire)) return false;
 	const uint64_t limit = LimitBytes();
 	if (limit == 0u || bytes == 0u) return false;
 	const uint64_t cumulative_limit =
@@ -178,6 +179,7 @@ void Release(uint64_t bytes) noexcept {
 }
 
 void Shutdown() noexcept {
+	g_shutdown.store(true, std::memory_order_release);
 	std::filesystem::path dir;
 	{
 		std::lock_guard lock(g_dir_mutex);
