@@ -36,7 +36,7 @@
 2. Click **Add game** and select your legally dumped PS5 game folder (containing `eboot.bin`).
 3. Go to the **Shaders** tab:
    - Click **Import hints…** and select the bundled `hints\PPSA26344_02.002.000.kyhints` (for *Ghost of Yōtei* v2.002) or a `.kyhints` file matching your game version.
-   - Click **Precompile** and let it finish before your first play session — this eliminates the majority of in-game shader stutter.
+   - Click **Precompile** and let it finish before your first play session — this eliminates the majority of in-game shader stutter. *(Note: Precompiling automatically defaults to your system's **max CPU threads** for maximum speed; you can lower **Precompile threads** on the Shaders tab if you need more CPU headroom while compiling.)*
 4. Click **Play**. Use **`F2`** in-game to toggle the performance overlay and **`Shift+F2`** for detailed VRAM/frame-time telemetry.
 ## Graphics & Memory Tuning Tips
 

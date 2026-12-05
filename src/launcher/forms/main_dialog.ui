@@ -1228,7 +1228,7 @@
                   </size>
                  </property>
                  <property name="toolTip">
-                  <string>Compile threads. Default: the KYTY_SHADER_PRECOMPILE_THREADS setting (8).</string>
+                  <string>Compile threads. Defaults to your system's max CPU threads for fastest shader precompiling.</string>
                  </property>
                  <property name="specialValueText">
                   <string>Default</string>
@@ -1247,7 +1247,7 @@
                <item>
                 <widget class="QLabel" name="row_threads_description">
                  <property name="text">
-                  <string>More threads finish sooner; fewer keep the PC responsive while you play.</string>
+                  <string>Uses your system's max CPU threads by default for fastest shader precompiling. Lower this value if you want to keep your PC more responsive while compiling.</string>
                  </property>
                  <property name="wordWrap">
                   <bool>true</bool>
