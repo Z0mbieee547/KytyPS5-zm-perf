@@ -66,7 +66,7 @@ struct Fsr3Constants {
 	bool     valid                   = false;
 };
 void NoteFsr3PrepareInputs(vk::CommandBuffer cmd, const SceneAttachment& depth, const SceneAttachment& mvec, const Fsr3Constants& cb);
-void NoteFsr3HudlessColor(const SceneAttachment& hudless);
+void NoteFsr3HudlessColor(vk::CommandBuffer cmd, const SceneAttachment& hudless);
 void NoteDepthAttachment(const SceneAttachment& depth);
 void NoteMotionVectors(const SceneAttachment& mvec);
 
