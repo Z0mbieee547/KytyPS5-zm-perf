@@ -27,6 +27,10 @@ int ResolveGpuIndex(int gpu_index);
 
 [[nodiscard]] quint64 TotalRamBytes();
 
+// Number of efficiency-class logical CPUs on hybrid CPUs (0 on homogeneous CPUs like AMD Ryzen or non-Windows).
+[[nodiscard]] int  EfficiencyCpuCount();
+[[nodiscard]] bool HasHybridEfficiencyCpus();
+
 // "16 GB" (binary gigabytes, rounded).
 [[nodiscard]] QString Gigabytes(quint64 bytes);
 

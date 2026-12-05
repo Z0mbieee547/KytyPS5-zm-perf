@@ -146,4 +146,50 @@ QString GpuText(const Gpu& gpu) {
 	return gpu.vram_bytes == 0 ? gpu.name : gpu.name + QStringLiteral(" · ") + Gigabytes(gpu.vram_bytes);
 }
 
+int EfficiencyCpuCount() {
+	static const int count = []() -> int {
+#if defined(_WIN32)
+		ULONG len = 0;
+		::GetSystemCpuSetInformation(nullptr, 0, &len, ::GetCurrentProcess(), 0);
+		if (len == 0) return 0;
+		std::vector<uint8_t> buf(len);
+		if (::GetSystemCpuSetInformation(reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buf.data()), len, &len,
+		                                 ::GetCurrentProcess(), 0) == 0) {
+			return 0;
+		}
+		BYTE max_eff = 0;
+		BYTE min_eff = 255;
+		ULONG off    = 0;
+		while (off < len) {
+			const auto* info = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buf.data() + off);
+			if (info->Size == 0) break;
+			if (info->Type == CpuSetInformation) {
+				max_eff = std::max(max_eff, info->CpuSet.EfficiencyClass);
+				min_eff = std::min(min_eff, info->CpuSet.EfficiencyClass);
+			}
+			off += info->Size;
+		}
+		if (max_eff <= min_eff) return 0;
+		int e_cores = 0;
+		off         = 0;
+		while (off < len) {
+			const auto* info = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buf.data() + off);
+			if (info->Size == 0) break;
+			if (info->Type == CpuSetInformation && info->CpuSet.EfficiencyClass < max_eff) {
+				++e_cores;
+			}
+			off += info->Size;
+		}
+		return e_cores;
+#else
+		return 0;
+#endif
+	}();
+	return count;
+}
+
+bool HasHybridEfficiencyCpus() {
+	return EfficiencyCpuCount() >= 8;
+}
+
 } // namespace HostInfo

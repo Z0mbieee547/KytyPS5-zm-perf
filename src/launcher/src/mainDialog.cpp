@@ -101,6 +101,7 @@ constexpr char SETTINGS_MAIN_LAST_GEOMETRY[] = "geometry";
 constexpr char SETTINGS_CHECK_UPDATES[]       = "check_updates_on_startup";
 constexpr char SETTINGS_PRECOMPILE_THREADS[]  = "precompile_threads";
 constexpr char SETTINGS_PRECOMPILE_ON_START[] = "precompile_on_start";
+constexpr char SETTINGS_AUTO_TUNED[]          = "auto_tuned_v1";
 // "<compiled> <all>" per title id, from the last precompile's PRECOMPILE_* lines (Play checks: % precompiled).
 constexpr char SETTINGS_PRECOMPILE_PROGRESS[] = "PrecompileProgress";
 // One log per game run (the emulator's stderr, after a header with the command line), next to the emulator.
@@ -214,7 +215,7 @@ private:
 	void SetPlayDark(bool dark);
 	void LoadSettingsPages();
 	void ConnectSettingsPages();
-	void ApplyRecommendedSettings();
+	void ApplyRecommendedSettings(bool silent = false);
 	void UpdateCacheInfo();
 	void ChooseGameFolder();
 	void ClearCache();
@@ -239,6 +240,7 @@ private:
 	static bool                                 g_check_updates_on_startup;
 	static int                                  g_precompile_threads; // 0: the emulator's setting
 	static bool                                 g_precompile_on_start;
+	static bool                                 g_auto_tuned;
 	static QMap<QString, QPair<qint64, qint64>> g_precompile_progress; // title id -> compiled, all
 	// v0.1.6 first-start steps for a game version whose hints the package ships (hints\<title>_<version>.kyhints):
 	// 1 = the hints were imported, 2 = a precompile then finished. Play waits for 2, Precompile for 1.
@@ -300,6 +302,7 @@ QByteArray MainDialogPrivate::g_last_geometry;
 bool       MainDialogPrivate::g_check_updates_on_startup = true;
 int        MainDialogPrivate::g_precompile_threads       = 0;
 bool       MainDialogPrivate::g_precompile_on_start      = true;
+bool       MainDialogPrivate::g_auto_tuned               = false;
 QMap<QString, QPair<qint64, qint64>> MainDialogPrivate::g_precompile_progress;
 QMap<QString, int>                   MainDialogPrivate::g_shader_setup;
 QMap<QString, QString>               MainDialogPrivate::g_shader_setup_hints;
@@ -507,6 +510,9 @@ void MainDialogPrivate::Setup(MainDialog* main_dialog) {
 	m_ui->label_settings_file->setText(m_ui->widget->GetSettingsFile());
 
 	m_main_dialog->restoreGeometry(g_last_geometry);
+	if (!g_auto_tuned) {
+		ApplyRecommendedSettings(true);
+	}
 
 	Update();
 }
@@ -1162,6 +1168,7 @@ void MainDialogPrivate::LoadSettingsPages() {
 	const QSignalBlocker block_ram_cache(m_ui->graphics_ram_cache_mb);
 	const QSignalBlocker block_ssd_temp(m_ui->graphics_ssd_temp_cache_mb);
 	const QSignalBlocker block_ssd_dir(m_ui->advanced_ssd_temp_cache_dir);
+	const QSignalBlocker block_streamline_dir(m_ui->advanced_streamline_dir);
 
 	m_ui->display_resolution->clear();
 	for (const auto& resolution: EnumToList<Configuration::Resolution>()) {
@@ -1202,6 +1209,7 @@ void MainDialogPrivate::LoadSettingsPages() {
 	m_ui->graphics_ram_cache_mb->setValue(std::clamp(info->ram_shader_cache_mb, 512, 16384));
 	m_ui->graphics_ssd_temp_cache_mb->setValue(std::clamp(info->ssd_temp_cache_mb, 0, 32768));
 	m_ui->advanced_ssd_temp_cache_dir->setText(info->ssd_temp_cache_dir);
+	m_ui->advanced_streamline_dir->setText(info->streamline_dir);
 
 	m_ui->graphics_dlss_fg->setToolTip(tr(
 	    "Uses NVIDIA AI to generate extra frames between rendered frames (RTX 40/50 GPUs).\n"
@@ -1242,6 +1250,9 @@ void MainDialogPrivate::LoadSettingsPages() {
 	m_ui->advanced_ssd_temp_cache_dir->setToolTip(tr(
 	    "Optional custom folder for temporary per-session SSD cache files (KYTY_SSD_TEMP_CACHE_DIR).\n"
 	    "Leave blank to use _TempCache next to the emulator. Session folders are automatically deleted on exit."));
+	m_ui->advanced_streamline_dir->setToolTip(tr(
+	    "Optional custom folder containing NVIDIA Streamline / DLSS Frame Generation DLLs (KYTY_STREAMLINE_DIR).\n"
+	    "Leave blank to use streamline\\ next to the emulator."));
 	const auto& gpus = HostInfo::Gpus();
 	m_ui->graphics_gpu->clear();
 	const int automatic = HostInfo::ResolveGpuIndex(-1);
@@ -1324,10 +1335,28 @@ void MainDialogPrivate::ConnectSettingsPages() {
 		m_ui->advanced_ssd_temp_cache_dir->clear();
 		apply([](Configuration& info) { info.ssd_temp_cache_dir.clear(); });
 	});
-	connect(m_ui->graphics_recommended_button, &QPushButton::clicked, this, [this]() { ApplyRecommendedSettings(); });
+	connect(m_ui->advanced_streamline_dir, &QLineEdit::textEdited, this,
+	        [apply](const QString& text) { apply([dir = text.trimmed()](Configuration& info) { info.streamline_dir = dir; }); });
+	connect(m_ui->advanced_streamline_dir, &QLineEdit::editingFinished, this, [this, apply]() {
+		const QString dir = m_ui->advanced_streamline_dir->text().trimmed();
+		apply([dir](Configuration& info) { info.streamline_dir = dir; });
+	});
+	connect(m_ui->advanced_streamline_browse, &QPushButton::clicked, this, [this, apply]() {
+		const QString start_dir = m_ui->advanced_streamline_dir->text().trimmed();
+		const QString picked    = QFileDialog::getExistingDirectory(m_main_dialog, tr("Select DLSS Streamline Folder"), start_dir);
+		if (!picked.isEmpty()) {
+			m_ui->advanced_streamline_dir->setText(picked);
+			apply([picked](Configuration& info) { info.streamline_dir = picked; });
+		}
+	});
+	connect(m_ui->advanced_streamline_reset, &QPushButton::clicked, this, [this, apply]() {
+		m_ui->advanced_streamline_dir->clear();
+		apply([](Configuration& info) { info.streamline_dir.clear(); });
+	});
+	connect(m_ui->graphics_recommended_button, &QPushButton::clicked, this, [this]() { ApplyRecommendedSettings(false); });
 }
 
-void MainDialogPrivate::ApplyRecommendedSettings() {
+void MainDialogPrivate::ApplyRecommendedSettings(bool silent) {
 	auto* info = m_ui->widget->EditableConfiguration();
 	if (info == nullptr) {
 		return;
@@ -1384,7 +1413,7 @@ void MainDialogPrivate::ApplyRecommendedSettings() {
 		rec_res = Configuration::Resolution::R2560X1440;
 	}
 
-	const bool max_mode = m_ui->graphics_recommended_preset != nullptr &&
+	const bool max_mode = !silent && m_ui->graphics_recommended_preset != nullptr &&
 	                      m_ui->graphics_recommended_preset->currentData().toInt() == 1;
 
 	// VRAM budget & headroom tuned to prevent Windows WDDM VRAM paging cliffs
@@ -1438,7 +1467,10 @@ void MainDialogPrivate::ApplyRecommendedSettings() {
 		m_ui->precompile_threads->setValue(rec_threads);
 	}
 	LoadSettingsPages();
+	g_auto_tuned = true;
+	m_ui->widget->WriteSettings();
 	UpdatePlaySummary(m_ui->widget->GetSelectedItem());
+	if (silent) return;
 
 	const QString gpu_desc = gpu.name.isEmpty() ? tr("Unknown GPU") : HostInfo::GpuText(gpu);
 	const QString vram_str = rec_vram_mb == 0 ? tr("Auto") : QStringLiteral("%1 MiB").arg(rec_vram_mb);
@@ -2060,6 +2092,9 @@ QProcessEnvironment MainDialogPrivate::GameEnvironment(const Configuration& info
 	env.insert(QStringLiteral("KYTY_VRAM_HEADROOM_PCT"), QString::number(std::clamp(info.vram_headroom_pct, 5, 40)));
 	env.insert(QStringLiteral("KYTY_PERF_SHADER_REUSE_MB"), QString::number(std::clamp(info.ram_shader_cache_mb, 512, 16384)));
 	env.insert(QStringLiteral("KYTY_SSD_TEMP_CACHE_MB"), QString::number(std::clamp(info.ssd_temp_cache_mb, 0, 32768)));
+	env.insert(QStringLiteral("KYTY_SHADER_BG_ECORES"), HostInfo::HasHybridEfficiencyCpus() ? QStringLiteral("1") : QStringLiteral("0"));
+	env.insert(QStringLiteral("KYTY_PERF_DIRECT_RANGES"), QStringLiteral("1"));
+	env.insert(QStringLiteral("KYTY_SCHEDULER_POP_NO_WAIT"), QStringLiteral("0"));
 	if (const QString temp_dir = info.ssd_temp_cache_dir.trimmed(); !temp_dir.isEmpty()) {
 		env.insert(QStringLiteral("KYTY_SSD_TEMP_CACHE_DIR"), temp_dir);
 	} else {
@@ -2123,6 +2158,7 @@ void MainDialogPrivate::WriteSettings(QSettings& s) {
 	s.setValue(SETTINGS_CHECK_UPDATES, g_check_updates_on_startup);
 	s.setValue(SETTINGS_PRECOMPILE_THREADS, g_precompile_threads);
 	s.setValue(SETTINGS_PRECOMPILE_ON_START, g_precompile_on_start);
+	s.setValue(SETTINGS_AUTO_TUNED, g_auto_tuned);
 	s.remove(SETTINGS_PRECOMPILE_PROGRESS);
 	s.beginGroup(SETTINGS_PRECOMPILE_PROGRESS);
 	for (auto it = g_precompile_progress.constBegin(); it != g_precompile_progress.constEnd(); ++it) {
@@ -2151,6 +2187,7 @@ void MainDialogPrivate::ReadSettings(QSettings& s) {
 	const int saved_threads    = s.value(SETTINGS_PRECOMPILE_THREADS, 0).toInt();
 	g_precompile_threads       = saved_threads > 0 ? std::clamp(saved_threads, 1, 64) : DefaultPrecompileThreads();
 	g_precompile_on_start      = s.value(SETTINGS_PRECOMPILE_ON_START, true).toBool();
+	g_auto_tuned               = s.value(SETTINGS_AUTO_TUNED, false).toBool();
 	g_precompile_progress.clear();
 	s.beginGroup(SETTINGS_PRECOMPILE_PROGRESS);
 	for (const auto& title_id: s.childKeys()) {

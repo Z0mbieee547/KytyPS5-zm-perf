@@ -1783,6 +1783,46 @@
              </item>
             </layout>
            </item>
+           <item>
+            <widget class="QFrame" name="row_streamline_dir_divider">
+             <property name="divider" stdset="0"><bool>true</bool></property>
+            </widget>
+           </item>
+           <item>
+            <layout class="QHBoxLayout" name="rowStreamlineDir">
+             <property name="spacing"><number>24</number></property>
+             <property name="topMargin"><number>12</number></property>
+             <item alignment="Qt::AlignTop">
+              <widget class="QLabel" name="row_streamline_dir_label">
+               <property name="minimumSize"><size><width>280</width><height>0</height></size></property>
+               <property name="maximumSize"><size><width>280</width><height>16777215</height></size></property>
+               <property name="text"><string>DLSS Streamline Folder</string></property>
+               <property name="textStyle" stdset="0"><string notr="true">Body/Strong</string></property>
+              </widget>
+             </item>
+             <item>
+              <layout class="QVBoxLayout" name="rowStreamlineDirControl">
+               <property name="spacing"><number>8</number></property>
+               <item>
+                <layout class="QHBoxLayout" name="rowStreamlineDirRow">
+                 <property name="spacing"><number>8</number></property>
+                 <item><widget class="QLineEdit" name="advanced_streamline_dir"><property name="placeholderText"><string>Default (streamline)</string></property></widget></item>
+                 <item><widget class="QPushButton" name="advanced_streamline_browse"><property name="text"><string>Browse...</string></property></widget></item>
+                 <item><widget class="QPushButton" name="advanced_streamline_reset"><property name="text"><string>Reset</string></property></widget></item>
+                </layout>
+               </item>
+               <item>
+                <widget class="QLabel" name="row_streamline_dir_description">
+                 <property name="text"><string>Optional custom folder containing NVIDIA Streamline / DLSS Frame Generation DLLs (KYTY_STREAMLINE_DIR). Leave empty to use streamline\ next to the emulator.</string></property>
+                 <property name="wordWrap"><bool>true</bool></property>
+                 <property name="textStyle" stdset="0"><string notr="true">Body/Description</string></property>
+                 <property name="tone" stdset="0"><string notr="true">secondary</string></property>
+                </widget>
+               </item>
+              </layout>
+             </item>
+            </layout>
+           </item>
 <item><widget class="BrushHeading" name="advanced_section_support"><property name="text"><string>Support</string></property>
 <property name="textStyle" stdset="0"><string notr="true">Heading/Section</string></property>
 <property name="spaced" stdset="0"><bool>true</bool></property></widget></item>
