@@ -11,6 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
+#ifdef _WIN32
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h> // IWYU pragma: keep (RtlCaptureStackBackTrace, GetModuleHandleW)
@@ -119,3 +120,9 @@ void Record(uint64_t nanos) {
 }
 
 } // namespace Libs::Graphics::WaitSites
+#else
+namespace Libs::Graphics::WaitSites {
+bool Enabled() { return false; }
+void Record(uint64_t) {}
+} // namespace Libs::Graphics::WaitSites
+#endif
