@@ -1517,7 +1517,7 @@ void TextureCache::OwnerSyncImage(ImageId id, uint32_t bind) {
 						ohi = std::max(ohi, other->info.data.End());
 					}
 				}
-				ohi = std::min(ohi, olo + 0x10000000ull);
+				ohi = std::min<uint64_t>(ohi, olo + uint64_t {0x10000000});
 				std::scoped_lock lock(st.oracle.mutex);
 				st.oracle.lo = olo;
 				st.oracle.hi = ohi;

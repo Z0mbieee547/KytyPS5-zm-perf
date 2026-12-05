@@ -63,7 +63,7 @@ jobs:
         id: vcpkg
         shell: pwsh
         run: |
-          $vcpkgRoot = Split-Path (Get-Command vcpkg).Source
+          $vcpkgRoot = if ($env:VCPKG_INSTALLATION_ROOT -and (Test-Path "$($env:VCPKG_INSTALLATION_ROOT)\ports\glslang\vcpkg.json")) { $env:VCPKG_INSTALLATION_ROOT } else { Split-Path (Get-Command vcpkg).Source }
           $portHash = (Get-FileHash "$vcpkgRoot\ports\glslang\vcpkg.json" -Algorithm SHA256).Hash
           "root=$vcpkgRoot" |
             Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
