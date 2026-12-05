@@ -139,6 +139,7 @@ set(KYTY_PROJECT_NAME "Emulator" CACHE STRING "Project name suffix")
 # Strip local build-machine path prefix from __FILE__ and debug info so crash logs show relative paths (e.g. src/loader/runtimeLinker.cpp).
 if(KYTY_CLANG_CL)
 	add_compile_options("-clang:-ffile-prefix-map=${CMAKE_SOURCE_DIR}/=")
+	add_compile_definitions(_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH)
 else()
 	add_compile_options("-ffile-prefix-map=${CMAKE_SOURCE_DIR}/=")
 endif()

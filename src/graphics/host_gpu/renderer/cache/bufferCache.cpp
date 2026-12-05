@@ -1630,8 +1630,8 @@ BufferCache::CallerPlan BufferCache::PlanCallerWait(uint64_t vaddr, uint64_t siz
 	if (total > bar_max) {
 		const uint64_t start = buffer.CpuAddress();
 		const uint64_t end   = start + buffer.Size();
-		const uint64_t p_lo  = std::max(start, vaddr & ~0xfffull);
-		const uint64_t p_hi  = std::min(end, (vaddr + size + 0xfffull) & ~0xfffull);
+		const uint64_t p_lo  = std::max<uint64_t>(start, vaddr & ~uint64_t {0xfff});
+		const uint64_t p_hi  = std::min<uint64_t>(end, (vaddr + size + uint64_t {0xfff}) & ~uint64_t {0xfff});
 		if (p_lo > lo || p_hi < hi) {
 			intervals.clear();
 			newest = 0;
@@ -5330,16 +5330,16 @@ std::pair<uint64_t, uint64_t> BufferCache::ReadRange(Buffer& buffer, uint64_t va
 	const uint64_t win    = no_bar ? device_local_window : ReadWindowBytes;
 	const uint64_t start  = buffer.CpuAddress();
 	const uint64_t end    = start + buffer.Size();
-	const uint64_t lo     = std::max(start, vaddr > win ? (vaddr - win) & ~0xfffull : 0ull);
-	const uint64_t hi     = std::min(end, (vaddr + size + win + 0xfffull) & ~0xfffull);
+	const uint64_t lo     = std::max<uint64_t>(start, vaddr > win ? (vaddr - win) & ~uint64_t {0xfff} : uint64_t {0});
+	const uint64_t hi     = std::min<uint64_t>(end, (vaddr + size + win + uint64_t {0xfff}) & ~uint64_t {0xfff});
 	if (!(lo < hi && lo <= vaddr && vaddr + size <= hi)) return {vaddr, vaddr + size};
 	if (no_bar) return {lo, hi}; // no mapping reads: tuned staging window
 	const auto ready = m_buffer_ready_tick.find(reinterpret_cast<uint64_t>(static_cast<VkBuffer>(buffer.Handle())));
 	if (ready == m_buffer_ready_tick.end()) return {lo, hi};
 	const auto servable = [&](uint64_t a, uint64_t b) { return BarServable(buffer, a, b - a, ready->second); };
 	if (servable(lo, hi)) return {lo, hi};
-	const uint64_t p_lo = std::max(start, vaddr & ~0xfffull);
-	const uint64_t p_hi = std::min(end, (vaddr + size + 0xfffull) & ~0xfffull);
+	const uint64_t p_lo = std::max<uint64_t>(start, vaddr & ~uint64_t {0xfff});
+	const uint64_t p_hi = std::min<uint64_t>(end, (vaddr + size + uint64_t {0xfff}) & ~uint64_t {0xfff});
 	return servable(p_lo, p_hi) ? std::pair {p_lo, p_hi} : std::pair {lo, hi};
 }
 
