@@ -175,7 +175,7 @@ struct GraphicContext {
 	// KYTY_VRAM_BUDGET: target = min(KYTY_VRAM_BUDGET_MB cap, driver budget - 1 GiB) for the device-local heaps, read
 	// now (the driver budget moves with other processes; 0 when it reports none), and effective = the driver-reported
 	// usage minus the free space inside VMA blocks (what eviction can lower).
-	void GetVramBudgetState(uint64_t& target, uint64_t& effective) const;
+	void GetVramBudgetState(uint64_t& target, uint64_t& effective, bool force_refresh = false) const;
 	[[nodiscard]] uint64_t GetTotalMemoryBudget() const;
 
 	struct HeapUsage {
