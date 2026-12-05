@@ -347,6 +347,40 @@ bool GraphicContext::CreateAllocator() {
 			}
 		}
 	}
+
+	const char* small_img_pool_env = std::getenv("KYTY_VMA_SMALL_IMAGE_POOL");
+	if (small_img_pool_env == nullptr || small_img_pool_env[0] != '0') {
+		VkImageCreateInfo probe_img {};
+		probe_img.sType         = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+		probe_img.imageType     = VK_IMAGE_TYPE_2D;
+		probe_img.format        = VK_FORMAT_R8G8B8A8_UNORM;
+		probe_img.extent        = {64, 64, 1};
+		probe_img.mipLevels     = 1;
+		probe_img.arrayLayers   = 1;
+		probe_img.samples       = VK_SAMPLE_COUNT_1_BIT;
+		probe_img.tiling        = VK_IMAGE_TILING_OPTIMAL;
+		probe_img.usage         = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+		                          VK_IMAGE_USAGE_SAMPLED_BIT;
+		probe_img.sharingMode   = VK_SHARING_MODE_EXCLUSIVE;
+		probe_img.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+		VmaAllocationCreateInfo probe_alloc {};
+		probe_alloc.usage         = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+		probe_alloc.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+		uint32_t mem_type_idx     = 0;
+		if (vmaFindMemoryTypeIndexForImageInfo(allocator, &probe_img, &probe_alloc, &mem_type_idx) == VK_SUCCESS) {
+			VmaPoolCreateInfo pool_info {};
+			pool_info.memoryTypeIndex = mem_type_idx;
+			pool_info.blockSize       = 16ull * 1024ull * 1024ull;
+			pool_info.priority        = memory_priority_ext_enabled ? 0.5f : 0.0f;
+			if (vmaCreatePool(allocator, &pool_info, &small_image_pool) == VK_SUCCESS) {
+				small_image_pool_memory_type = mem_type_idx;
+				LOGF("VMA dedicated small-image pool created (memType=%u, blockSize=16MiB, priority=%.1f)\n",
+				     mem_type_idx, pool_info.priority);
+				std::fprintf(stderr, "VMA_SMALL_IMAGE_POOL created (memType=%u, blockSize=16MiB, maxImage=128KiB, priority=%.1f)\n",
+				             mem_type_idx, pool_info.priority);
+			}
+		}
+	}
 	return true;
 }
 
@@ -366,6 +400,11 @@ void GraphicContext::DestroyAllocator() {
 		}
 		g_recycled_views.clear();
 		g_recyclable.clear();
+	}
+	if (small_image_pool != nullptr) {
+		vmaDestroyPool(allocator, small_image_pool);
+		small_image_pool             = nullptr;
+		small_image_pool_memory_type = 0;
 	}
 	if (device_buffer_pool != nullptr) {
 		vmaDestroyPool(allocator, device_buffer_pool);
@@ -577,9 +616,68 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 		}
 	}
 	if (!reused) {
-		const auto result = static_cast<vk::Result>(
-		    vmaCreateImage(allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info), &alloc_info,
-		                   &native_image, &image.allocation, nullptr));
+		constexpr VkDeviceSize kSmallImageMaxBytes = 128ull * 1024ull;
+		bool                   use_small_pool      = false;
+		constexpr auto kNonStreamingUsage = vk::ImageUsageFlagBits::eColorAttachment |
+		                                    vk::ImageUsageFlagBits::eDepthStencilAttachment |
+		                                    vk::ImageUsageFlagBits::eStorage |
+		                                    vk::ImageUsageFlagBits::eTransientAttachment |
+		                                    vk::ImageUsageFlagBits::eInputAttachment;
+		if (small_image_pool != nullptr && relocation == nullptr &&
+		    image_info.tiling == vk::ImageTiling::eOptimal &&
+		    (image_info.usage & vk::ImageUsageFlagBits::eSampled) && !(image_info.usage & kNonStreamingUsage) &&
+		    !(image_info.flags & (vk::ImageCreateFlagBits::eAlias | vk::ImageCreateFlagBits::eSparseBinding |
+		                          vk::ImageCreateFlagBits::eDisjoint)) &&
+		    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceImageMemoryRequirements != nullptr) {
+			bool has_external_memory = false;
+			for (const auto* next = static_cast<const VkBaseInStructure*>(image_info.pNext); next != nullptr;
+			     next             = next->pNext) {
+				if (next->sType == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO) {
+					has_external_memory = true;
+					break;
+				}
+			}
+			if (!has_external_memory && image_info.extent.width <= 16384u && image_info.extent.height <= 16384u &&
+			    image_info.extent.depth <= 2048u && image_info.arrayLayers <= 2048u) {
+				// Fast upper-bound texel rejection: even 4bpp (BC1/BC4) exceeds 128 KiB above 262,144 texels.
+				const uint64_t base_texels = static_cast<uint64_t>(image_info.extent.width) *
+				                             static_cast<uint64_t>(image_info.extent.height) *
+				                             static_cast<uint64_t>(image_info.extent.depth) *
+				                             static_cast<uint64_t>(image_info.arrayLayers);
+				if (base_texels <= 262144ull) {
+					VkDeviceImageMemoryRequirements dev_req {};
+					dev_req.sType       = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS;
+					dev_req.pCreateInfo = static_cast<const vk::ImageCreateInfo::NativeType*>(image_info);
+					VkMemoryDedicatedRequirements dedicated_req {};
+					dedicated_req.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS;
+					VkMemoryRequirements2 mem_req2 {};
+					mem_req2.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+					mem_req2.pNext = &dedicated_req;
+					VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceImageMemoryRequirements(device, &dev_req, &mem_req2);
+					const VkMemoryRequirements& req = mem_req2.memoryRequirements;
+					if (!dedicated_req.requiresDedicatedAllocation && !dedicated_req.prefersDedicatedAllocation &&
+					    req.size > 0 && req.size <= kSmallImageMaxBytes &&
+					    (req.memoryTypeBits & (1u << small_image_pool_memory_type)) != 0u) {
+						use_small_pool = true;
+					}
+				}
+			}
+		}
+		vk::Result result = vk::Result::eErrorUnknown;
+		if (use_small_pool) {
+			VmaAllocationCreateInfo pool_alloc {};
+			pool_alloc.flags    = alloc_info.flags;
+			pool_alloc.pool     = small_image_pool;
+			pool_alloc.priority = alloc_info.priority;
+			result              = static_cast<vk::Result>(
+			    vmaCreateImage(allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info), &pool_alloc,
+			                   &native_image, &image.allocation, nullptr));
+		}
+		if (result != vk::Result::eSuccess) {
+			result = static_cast<vk::Result>(
+			    vmaCreateImage(allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info), &alloc_info,
+			                   &native_image, &image.allocation, nullptr));
+		}
 		if (result != vk::Result::eSuccess) {
 			image.image = native_image;
 			if (relocation == nullptr) LogMemoryBudget(); // a relocation without room is expected (counted no_room)

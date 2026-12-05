@@ -61,6 +61,8 @@ struct GraphicContext {
 	bool                               memory_budget_ext_enabled             = false;
 	bool                               memory_priority_ext_enabled           = false;
 	VmaPool                            device_buffer_pool                    = nullptr;
+	VmaPool                            small_image_pool                      = nullptr;
+	uint32_t                           small_image_pool_memory_type          = 0;
 	// KYTY_TRACE_PIPELINE_STATS: VK_KHR_pipeline_executable_properties is enabled.
 	bool                               pipeline_stats_enabled                = false;
 	bool                               compute_subgroup_size_control_enabled = false;
