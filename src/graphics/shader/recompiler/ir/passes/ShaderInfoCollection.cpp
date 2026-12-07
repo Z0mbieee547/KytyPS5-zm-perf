@@ -566,10 +566,8 @@ void Visit(Program& program, ShaderStageInputInfo input_info, InputUsage& inputs
 		case ValueOpcode::SubgroupUMaxU32:
 		case ValueOpcode::SubgroupOrU32:
 		case ValueOpcode::WaterfallRecord0Census: info.subgroup_arithmetic = true; break; // (the census: IAdd reduce, elect)
-		case ValueOpcode::ReadFirstLane:
-			if (program.wave32_own_bits_alike.contains(&inst)) break;
-			[[fallthrough]];
 		case ValueOpcode::DppMoveU32:
+		case ValueOpcode::ReadFirstLane:
 		case ValueOpcode::ReadLane: {
 			info.subgroup_ballot  = true;
 			info.subgroup_shuffle = true;

@@ -1,5 +1,4 @@
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
-#include "graphics/shader/recompiler/ir/passes/Wave32OwnBits.h"
 
 #include "common/assert.h"
 #include "common/shaderEnv.h"
@@ -328,53 +327,8 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 	const bool wave32_eligible = wave32_optin && !program.info.subgroup_ballot &&
 	                             !program.info.subgroup_barrier &&
 	                             (input_info.compute == nullptr || !input_info.compute->lds_storage);
-	bool wave32_own_bits_eligible = false;
-	if (IR::Wave32OwnBitsEnabled() && !program.wave32_own_bits_ors.empty() &&
-	    !program.info.subgroup_ballot && !program.info.subgroup_barrier &&
-	    (input_info.compute == nullptr || !input_info.compute->lds_storage)) {
-		bool all_safe = true;
-		for (const auto* block: program.blocks) {
-			for (const auto& inst: *block) {
-				switch (inst.GetOpcode()) {
-					case IR::ValueOpcode::SubgroupOrU32:
-						if (!program.wave32_own_bits_ors.contains(&inst)) all_safe = false;
-						break;
-					case IR::ValueOpcode::ReadFirstLane:
-						if (!program.wave32_own_bits_alike.contains(&inst)) all_safe = false;
-						break;
-					case IR::ValueOpcode::SubgroupUMinU32:
-					case IR::ValueOpcode::SubgroupUMaxU32:
-					case IR::ValueOpcode::Ballot:
-					case IR::ValueOpcode::LiveMask:
-					case IR::ValueOpcode::ReadLane:
-					case IR::ValueOpcode::WriteLane:
-					case IR::ValueOpcode::DppMoveU32:
-					case IR::ValueOpcode::DppUpdateU32:
-					case IR::ValueOpcode::SwizzleU32:
-					case IR::ValueOpcode::Permlane16U32:
-					case IR::ValueOpcode::PermuteU32:
-					case IR::ValueOpcode::BpermuteU32:
-					case IR::ValueOpcode::DataAppend:
-					case IR::ValueOpcode::DataConsume:
-						all_safe = false;
-						break;
-					default: break;
-				}
-				if (!all_safe) break;
-			}
-			if (!all_safe) break;
-		}
-		wave32_own_bits_eligible = all_safe;
-	}
 	state.guardless = program.stage == ShaderType::Compute; // RobustBuffer (spirvEmitterMemory.cpp)
 	if (state.lane_count == 2u && program.stage == ShaderType::Compute && !pair_off &&
-	    !listed && !program.pair_by_rule && wave32_own_bits_eligible &&
-	    threads % 64u == 0u && threads <= 512u && !state.program.info.compute_derivatives &&
-	    !program.dispatcher_fallback) {
-		// Native Wave32 without cross-wave LDS/barrier emulation.
-		state.lane_count = 1u;
-		state.wave_pair  = false;
-	} else if (state.lane_count == 2u && program.stage == ShaderType::Compute && !pair_off &&
 	    (listed || program.pair_by_rule || wave32_eligible)) {
 		// Whole guest waves only; operations that address any lane of the wave (permute,
 		// append/consume) and quad derivatives keep the two-lanes-per-invocation translation.
