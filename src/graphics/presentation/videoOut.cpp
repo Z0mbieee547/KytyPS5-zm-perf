@@ -1951,18 +1951,36 @@ KYTY_SYSV_ABI int VideoOutGetOutputStatus(int handle, VideoOutOutputStatus* stat
 	int32_t attribute = 0;
 	const bool hdr_allowed = !Loader::SystemContentParamSfoGetInt("ATTRIBUTE", &attribute) ||
 	                         (attribute & 0x20000000) != 0;
-	// KYTY_VIDEOOUT_1080P=1: the primary output reports a 1080p display, as a PS5 connected to a Full HD TV; the game
-	// then picks its own 1080p output mode (fewer pixels to render). Read once, logged once.
-	static const bool report_1080p = [] {
+	// KYTY_VIDEOOUT_RESOLUTION=1080p|1440p|4k (or legacy KYTY_VIDEOOUT_1080P=1): overrides the PS5 display
+	// resolution reported to the game (1 = 1080p, 2 = 4K, 3 = WQHD 1440p). Read once, logged once.
+	static const uint32_t override_res = []() -> uint32_t {
+		if (const char* v = std::getenv("KYTY_VIDEOOUT_RESOLUTION"); v != nullptr && v[0] != '\0') {
+			std::string m(v);
+			for (char& c: m) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+			if (m == "1080p" || m == "1080") {
+				std::fprintf(stderr, "VIDEOOUT_RESOLUTION=1080p: reporting 1080p display to game\n");
+				return 1u;
+			}
+			if (m == "1440p" || m == "1440" || m == "wqhd") {
+				std::fprintf(stderr, "VIDEOOUT_RESOLUTION=1440p: reporting WQHD (1440p) display to game\n");
+				return 3u;
+			}
+			if (m == "4k" || m == "2160p" || m == "2160") {
+				std::fprintf(stderr, "VIDEOOUT_RESOLUTION=4k: reporting 4K display to game\n");
+				return 2u;
+			}
+		}
 		const char* value = std::getenv("KYTY_VIDEOOUT_1080P");
-		const bool  on    = value != nullptr && value[0] == '1';
-		if (on) std::fprintf(stderr, "VIDEOOUT_1080P enabled: the game is told a 1080p display is connected\n");
-		return on;
+		if (value != nullptr && value[0] == '1') {
+			std::fprintf(stderr, "VIDEOOUT_1080P enabled: the game is told a 1080p display is connected\n");
+			return 1u;
+		}
+		return 0u;
 	}();
 	ctx->mutex.Lock();
-	// Primary output reports 4K unless param.json Video-out Info enables resolution detection.
+	// Primary output reports 4K unless overridden or param.json Video-out Info enables resolution detection.
 	status->resolution =
-	    report_1080p ? 1u : ((attribute3 & 4) != 0 && ctx->width < 3840 && ctx->height < 2160 ? 1u : 2u);
+	    override_res != 0u ? override_res : ((attribute3 & 4) != 0 && ctx->width < 3840 && ctx->height < 2160 ? 1u : 2u);
 	status->dynamicRange = hdr_allowed && DriverState().IsHdrSupported() ? 2u : 1u;
 	status->refreshRate =
 	    (ctx->output_mode == VIDEO_OUT_OUTPUT_MODE_119_88HZ || Config::GetVblankFrequency() >= 119
@@ -1980,6 +1998,11 @@ KYTY_SYSV_ABI int VideoOutGetOutputStatus(int handle, VideoOutOutputStatus* stat
 KYTY_SYSV_ABI int VideoOutAllowOutputResolutionWqhdDetection(int handle) {
 	if (!DriverState().IsOpened(handle)) {
 		return VIDEO_OUT_ERROR_INVALID_HANDLE;
+	}
+	static bool logged = false;
+	if (!logged) {
+		logged = true;
+		std::fprintf(stderr, "VIDEOOUT_WQHD: game called sceVideoOutAllowOutputResolutionWqhdDetection\n");
 	}
 	return OK;
 }

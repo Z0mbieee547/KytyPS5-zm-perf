@@ -678,7 +678,8 @@ void MainDialogPrivate::BuildModsPage() {
 	}
 	for (const auto& value: mods) {
 		const auto mod = value.toObject();
-		if (mod.value(QStringLiteral("group")).toString() == QLatin1String("ladder")) continue;
+		const auto grp = mod.value(QStringLiteral("group")).toString();
+		if (grp == QLatin1String("ladder") || grp == QLatin1String("render_resolution")) continue;
 		const auto name   = mod.value(QStringLiteral("name")).toString();
 		auto*      toggle = new QCheckBox;
 		toggle->setProperty("toggle", true);
@@ -706,9 +707,17 @@ void MainDialogPrivate::SaveModsPlan() {
 		const auto mod  = value.toObject();
 		const auto name = mod.value(QStringLiteral("name")).toString();
 		catalog_names.insert(name);
-		const bool on = m_mod_toggles.contains(name)
-		                    ? m_mod_toggles.value(name)->isChecked()
-		                    : m_mods_ladder != nullptr && m_mods_ladder->currentData().toString() == name;
+		const auto grp = mod.value(QStringLiteral("group")).toString();
+		bool       on  = false;
+		if (grp == QLatin1String("render_resolution")) {
+			const auto* cfg = m_ui->widget->EditableConfiguration();
+			const auto  rk  = (cfg != nullptr && !cfg->render_resolution.isEmpty()) ? cfg->render_resolution : QStringLiteral("1080p");
+			on              = (mod.value(QStringLiteral("render_key")).toString() == rk);
+		} else if (m_mod_toggles.contains(name)) {
+			on = m_mod_toggles.value(name)->isChecked();
+		} else {
+			on = (m_mods_ladder != nullptr && m_mods_ladder->currentData().toString() == name);
+		}
 		if (on) {
 			QJsonObject entry {{QStringLiteral("name"), name}, {QStringLiteral("enabled"), true}};
 			if (mod.contains(QStringLiteral("memory"))) entry.insert(QStringLiteral("memory"), mod.value(QStringLiteral("memory")));
@@ -1151,6 +1160,9 @@ void MainDialogPrivate::LoadSettingsPages() {
 	m_ui->graphics_eyebrow->setText(eyebrow.toUpper());
 
 	const QSignalBlocker block_resolution(m_ui->display_resolution);
+	const QSignalBlocker block_render_res(m_ui->display_render_resolution);
+	const QSignalBlocker block_dlss_sr(m_ui->display_dlss_sr);
+	const QSignalBlocker block_dlss_sr_mode(m_ui->display_dlss_sr_mode);
 	const QSignalBlocker block_fullscreen(m_ui->display_fullscreen);
 	const QSignalBlocker block_present(m_ui->display_present);
 	const QSignalBlocker block_overlay(m_ui->display_overlay);
@@ -1175,6 +1187,22 @@ void MainDialogPrivate::LoadSettingsPages() {
 		m_ui->display_resolution->addItem(QString(resolution).replace(QLatin1Char('x'), QChar(0x00D7)), resolution);
 	}
 	m_ui->display_resolution->setCurrentIndex(m_ui->display_resolution->findData(EnumToText(info->screen_resolution)));
+	m_ui->display_render_resolution->clear();
+	m_ui->display_render_resolution->addItem(tr("Dynamic (Game Default)"), QStringLiteral("dynamic"));
+	m_ui->display_render_resolution->addItem(tr("1080p (1920\u00d71080)"), QStringLiteral("1080p"));
+	m_ui->display_render_resolution->addItem(tr("900p (1600\u00d7900)"), QStringLiteral("900p"));
+	m_ui->display_render_resolution->addItem(tr("720p (1280\u00d7720)"), QStringLiteral("720p"));
+	const int rr_idx = m_ui->display_render_resolution->findData(info->render_resolution);
+	m_ui->display_render_resolution->setCurrentIndex(rr_idx >= 0 ? rr_idx : 1);
+	m_ui->display_dlss_sr->setChecked(info->dlss_sr_enabled);
+	m_ui->display_dlss_sr_mode->clear();
+	m_ui->display_dlss_sr_mode->addItem(tr("Quality"), QStringLiteral("quality"));
+	m_ui->display_dlss_sr_mode->addItem(tr("Balanced"), QStringLiteral("balanced"));
+	m_ui->display_dlss_sr_mode->addItem(tr("Performance"), QStringLiteral("performance"));
+	m_ui->display_dlss_sr_mode->addItem(tr("DLAA (Native AA)"), QStringLiteral("dlaa"));
+	const int sr_idx = m_ui->display_dlss_sr_mode->findData(info->dlss_sr_mode);
+	m_ui->display_dlss_sr_mode->setCurrentIndex(sr_idx >= 0 ? sr_idx : 0);
+	m_ui->display_dlss_sr_mode->setEnabled(info->dlss_sr_enabled);
 	m_ui->display_fullscreen->setChecked(info->fullscreen_enabled);
 	m_ui->display_present->clear();
 	m_ui->display_present->addItems(EnumToList<Configuration::PresentMode>());
@@ -1276,6 +1304,21 @@ void MainDialogPrivate::ConnectSettingsPages() {
 		apply([this](Configuration& info) {
 			info.screen_resolution =
 			    TextToEnum<Configuration::Resolution>(m_ui->display_resolution->currentData().toString());
+		});
+	});
+	connect(m_ui->display_render_resolution, &QComboBox::activated, this, [this, apply](int) {
+		apply([this](Configuration& info) {
+			info.render_resolution = m_ui->display_render_resolution->currentData().toString();
+		});
+		SaveModsPlan();
+	});
+	connect(m_ui->display_dlss_sr, &QCheckBox::toggled, this, [this, apply](bool checked) {
+		m_ui->display_dlss_sr_mode->setEnabled(checked);
+		apply([checked](Configuration& info) { info.dlss_sr_enabled = checked; });
+	});
+	connect(m_ui->display_dlss_sr_mode, &QComboBox::activated, this, [this, apply](int) {
+		apply([this](Configuration& info) {
+			info.dlss_sr_mode = m_ui->display_dlss_sr_mode->currentData().toString();
 		});
 	});
 	connect(m_ui->display_fullscreen, &QCheckBox::toggled, this,
@@ -2066,6 +2109,30 @@ QProcessEnvironment MainDialogPrivate::GameEnvironment(const Configuration& info
 		if (!info.streamline_dir.trimmed().isEmpty()) {
 			env.insert(QStringLiteral("KYTY_STREAMLINE_DIR"), info.streamline_dir.trimmed());
 		}
+	}
+	if (info.dlss_sr_enabled) {
+		env.insert(QStringLiteral("KYTY_DLSS_SR"), QStringLiteral("1"));
+		env.insert(QStringLiteral("KYTY_DLSS_SR_MODE"),
+		           info.dlss_sr_mode.isEmpty() ? QStringLiteral("quality") : info.dlss_sr_mode);
+		if (!info.streamline_dir.trimmed().isEmpty()) {
+			env.insert(QStringLiteral("KYTY_STREAMLINE_DIR"), info.streamline_dir.trimmed());
+		}
+		switch (info.screen_resolution) {
+			case Configuration::Resolution::R1280X720:
+			case Configuration::Resolution::R1920X1080:
+				env.insert(QStringLiteral("KYTY_VIDEOOUT_RESOLUTION"), QStringLiteral("1080p"));
+				break;
+			case Configuration::Resolution::R2560X1440:
+				env.insert(QStringLiteral("KYTY_VIDEOOUT_RESOLUTION"), QStringLiteral("1440p"));
+				break;
+			case Configuration::Resolution::R3840X2160:
+				env.insert(QStringLiteral("KYTY_VIDEOOUT_RESOLUTION"), QStringLiteral("4k"));
+				break;
+		}
+	} else {
+		env.remove(QStringLiteral("KYTY_DLSS_SR"));
+		env.remove(QStringLiteral("KYTY_DLSS_SR_MODE"));
+		env.remove(QStringLiteral("KYTY_VIDEOOUT_RESOLUTION"));
 	}
 	if (info.wave32_compute_enabled) {
 		env.insert(QStringLiteral("KYTY_WAVE32_COMPUTE"), QStringLiteral("1"));

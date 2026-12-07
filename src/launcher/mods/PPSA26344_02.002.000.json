@@ -13,7 +13,9 @@
             "name": "Render 1080p (dynamic-resolution index locked at 15 = 1920x1080, also in cutscenes)",
             "title": "Render at 1080p",
             "gain": "+25-40% FPS",
-            "description": "Locks the dynamic-resolution index at 15 (1920x1080), including in cutscenes (which otherwise run up to 4K)."
+            "description": "Locks the dynamic-resolution index at 15 (1920x1080), including in cutscenes (which otherwise run up to 4K).",
+            "group": "render_resolution",
+            "render_key": "1080p"
         },
         {
             "enabled": false,
@@ -32,7 +34,9 @@
             "name": "Render 900p (1600x900 via DRS index 15 + table entry 0x01bf8208; disable 1080p mod first)",
             "title": "Render at 900p",
             "gain": "+35-50% FPS",
-            "description": "Renders at 1600x900 via DRS index 15 + table entry 0x01bf8208. Turn off Render at 1080p first."
+            "description": "Renders at 1600x900 via DRS index 15 + table entry 0x01bf8208. Turn off Render at 1080p first.",
+            "group": "render_resolution",
+            "render_key": "900p"
         },
         {
             "enabled": false,
@@ -51,7 +55,9 @@
             "name": "Render 720p (1280x720 via DRS index 15 + table entry 0x01bf8208; disable 1080p mod first)",
             "title": "Render at 720p",
             "gain": "+50-75% FPS",
-            "description": "Renders at 1280x720 via DRS index 15 + table entry 0x01bf8208. Turn off Render at 1080p first."
+            "description": "Renders at 1280x720 via DRS index 15 + table entry 0x01bf8208. Turn off Render at 1080p first.",
+            "group": "render_resolution",
+            "render_key": "720p"
         },
         {
             "enabled": false,
