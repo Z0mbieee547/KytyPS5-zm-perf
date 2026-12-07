@@ -63,6 +63,7 @@ inline constexpr const char* Names[] = {
     // pipelineCache.cpp: the driver cache's signature (the warm list file is dropped with it).
     "KYTY_PIPELINE_CACHE_ANY_REVISION",
     "KYTY_RECORD_KEYED_VERIFY",
+    "KYTY_RT_SKIP_AABBS",
     "KYTY_SAMPLE_DYNAMIC_OFFSETS",
     "KYTY_SAMPLE_OFFSETS_ONLY",
     "KYTY_SHADER_LOOP_LIMIT",
