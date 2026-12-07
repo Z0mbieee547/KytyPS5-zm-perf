@@ -1,5 +1,6 @@
 #include "common/envRead.h"
 #include "graphics/presentation/streamlineDlss.h"
+#include "graphics/host_gpu/renderer/commandRecorder.h"
 
 
 #include <algorithm>
@@ -380,6 +381,7 @@ struct State {
 	bool                 sr_logged_inputs         = false;
 	bool                 sr_logged_err            = false;
 	bool                 sr_logged_dlaa_drs       = false;
+	bool                 sr_prep_fresh            = false;
 };
 
 State g_sl;
@@ -707,6 +709,7 @@ void DestroySnapImage(State::SnapImage& s) {
 		if (g_sl.last_mvec.image == s.img.image) { g_sl.last_mvec = {}; g_sl.fsr3_fresh = false; }
 	}
 	if ((s.view != nullptr || s.img.image != nullptr) && g_sl.gfx_ctx->device != nullptr) {
+		CommandRecorder::DrainBeforeDestroy();
 		g_sl.gfx_ctx->queue_mutex.Lock();
 		(void)g_sl.gfx_ctx->device.waitIdle();
 		g_sl.gfx_ctx->queue_mutex.Unlock();
@@ -808,7 +811,8 @@ void NoteFsr3PrepareInputs(vk::CommandBuffer cmd, const SceneAttachment& depth, 
 	if (rec_m.image != nullptr && rec_m.view != nullptr) g_sl.last_mvec = rec_m;
 	if (color_in.image != nullptr && color_in.view != nullptr) g_sl.last_color_in = color_in;
 	if (cb.valid) g_sl.last_fsr3 = cb;
-	g_sl.fsr3_fresh = true;
+	g_sl.fsr3_fresh    = true;
+	g_sl.sr_prep_fresh = true;
 }
 
 bool TryEvaluateDlssSr(vk::CommandBuffer cmd, const SceneAttachment& color_out,
@@ -819,11 +823,15 @@ bool TryEvaluateDlssSr(vk::CommandBuffer cmd, const SceneAttachment& color_out,
 
 	SceneAttachment depth {}, mvec {}, color_in {};
 	Fsr3Constants   cb {};
+	bool prep_fresh = false;
 	{
 		std::scoped_lock lock(g_sl.inputs_mutex);
+		prep_fresh = g_sl.sr_prep_fresh;
+		g_sl.sr_prep_fresh = false;
 		depth = g_sl.last_depth; mvec = g_sl.last_mvec;
 		color_in = g_sl.last_color_in; cb = g_sl.last_fsr3;
 	}
+	if (!prep_fresh) return false;
 	if (color_in.image == nullptr || color_in.view == nullptr) color_in = color_in_fallback;
 	if (cb_override != nullptr && cb_override->valid) cb = *cb_override;
 	if (!cb.valid || cb.render_w == 0u || cb.render_h == 0u || cb.upscale_w == 0u || cb.upscale_h == 0u ||
@@ -862,6 +870,7 @@ bool TryEvaluateDlssSr(vk::CommandBuffer cmd, const SceneAttachment& color_out,
 		    (g_sl.last_sr_opts.outputWidth != opts.outputWidth || g_sl.last_sr_opts.outputHeight != opts.outputHeight)) {
 			resized = true;
 			if (g_sl.gfx_ctx != nullptr && g_sl.gfx_ctx->device != nullptr) {
+				CommandRecorder::DrainBeforeDestroy();
 				g_sl.gfx_ctx->queue_mutex.Lock();
 				(void)g_sl.gfx_ctx->device.waitIdle();
 				g_sl.gfx_ctx->queue_mutex.Unlock();
@@ -918,6 +927,8 @@ bool TryEvaluateDlssSr(vk::CommandBuffer cmd, const SceneAttachment& color_out,
 	pre_b.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
 	cmd.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer, {}, 1, &pre_b, 0, nullptr, 0, nullptr);
 
+	// Flush CommandRecorder worker before slEvaluateFeature writes directly to VkCommandBuffer.
+	CommandRecorder::DrainBeforeDestroy();
 	const int32_t eval_res = g_sl.slEvaluateFeature(kFeatureDlss, token, eval_inputs.data(), 1u + tag_count, static_cast<VkCommandBuffer>(cmd));
 
 	vk::MemoryBarrier post_b {};
@@ -1134,6 +1145,7 @@ void ShutdownBeforeSwapchain() {
 		(void)g_sl.slDLSSGSetOptions(&vp, &off);
 	}
 	if (g_sl.gfx_ctx != nullptr && g_sl.gfx_ctx->device != nullptr) {
+		CommandRecorder::DrainBeforeDestroy();
 		g_sl.gfx_ctx->queue_mutex.Lock();
 		(void)g_sl.gfx_ctx->device.waitIdle();
 		g_sl.gfx_ctx->queue_mutex.Unlock();
