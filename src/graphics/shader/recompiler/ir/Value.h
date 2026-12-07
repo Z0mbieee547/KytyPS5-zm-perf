@@ -149,6 +149,8 @@ public:
 	void AddPhiOperand(Block* predecessor, Value value);
 	void ReplaceUsesWith(Value replacement, bool preserve = true);
 	void Invalidate();
+	void DropDeadArgsForDce();
+	[[nodiscard]] std::vector<Use>& MutableUses() { return uses; }
 	// Drops the arguments without updating their use lists, for teardown that destroys both sides.
 	void DropArgs();
 

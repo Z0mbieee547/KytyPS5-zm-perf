@@ -107,47 +107,59 @@ bool BitOfAllOnes(Value bit) {
 // of such; a disjunction with one; a select whose condition is one and whose first arm is, or whose arms both are; a
 // phi whose operands all are (EXEC set to all ones on every path into a merge, as 32acc45f's S_MOV_B64 exec, -1 before
 // and inside an if; a loop's back edge carrying the phi itself keeps the entry value).
-bool TrueOnEveryLane(Value value, uint32_t depth = 0) {
+bool TrueOnEveryLaneMemo(Value value, uint32_t depth, std::unordered_map<const Inst*, std::array<uint8_t, 2>>& memo) {
 	if (depth > 16u) return false;
 	value = value.Resolve();
 	if (value.IsImmediate()) return value.GetType() == Type::U1 && value.U1();
 	const auto* inst = value.TryInstruction();
 	if (inst == nullptr) return false;
+	auto& slot = memo[inst];
+	if (slot[1] != 0u && depth <= static_cast<uint32_t>(slot[1] - 1u)) return true;
+	if (slot[0] != 0u && depth >= static_cast<uint32_t>(slot[0] - 1u)) return false;
+	const auto rec = [&](Value v) { return TrueOnEveryLaneMemo(v, depth + 1u, memo); };
+	bool res = false;
 	switch (inst->GetOpcode()) {
 		case ValueOpcode::Phi: {
 			bool any = false;
+			res = true;
 			for (size_t arg = 0; arg < inst->NumArgs(); ++arg) {
 				const auto operand = inst->Arg(arg).Resolve();
 				if (operand == value) continue;
-				if (!TrueOnEveryLane(operand, depth + 1u)) return false;
+				if (!rec(operand)) { res = false; break; }
 				any = true;
 			}
-			return any;
+			res = res && any;
+			break;
 		}
-		case ValueOpcode::LogicalAnd:
-			return inst->NumArgs() == 2u && TrueOnEveryLane(inst->Arg(0), depth + 1u) &&
-			       TrueOnEveryLane(inst->Arg(1), depth + 1u);
-		case ValueOpcode::LogicalOr:
-			return inst->NumArgs() == 2u &&
-			       (TrueOnEveryLane(inst->Arg(0), depth + 1u) || TrueOnEveryLane(inst->Arg(1), depth + 1u));
+		case ValueOpcode::LogicalAnd: res = inst->NumArgs() == 2u && rec(inst->Arg(0)) && rec(inst->Arg(1)); break;
+		case ValueOpcode::LogicalOr: res = inst->NumArgs() == 2u && (rec(inst->Arg(0)) || rec(inst->Arg(1))); break;
 		case ValueOpcode::SelectU1:
-			if (inst->NumArgs() != 3u) return false;
-			if (TrueOnEveryLane(inst->Arg(0), depth + 1u)) return TrueOnEveryLane(inst->Arg(1), depth + 1u);
-			return TrueOnEveryLane(inst->Arg(1), depth + 1u) && TrueOnEveryLane(inst->Arg(2), depth + 1u);
+			if (inst->NumArgs() == 3u) res = rec(inst->Arg(0)) ? rec(inst->Arg(1)) : (rec(inst->Arg(1)) && rec(inst->Arg(2)));
+			break;
 		case ValueOpcode::INotEqual32:
 		case ValueOpcode::IEqual32: {
-			if (inst->NumArgs() != 2u) return false;
-			const uint32_t wanted = inst->GetOpcode() == ValueOpcode::INotEqual32 ? 0u : 1u; // bit != 0, bit == 1
-			for (uint32_t side = 0; side < 2u; ++side) {
-				const auto constant = inst->Arg(side).Resolve();
-				if (constant.IsImmediate() && constant.GetType() == Type::U32 && constant.U32() == wanted &&
-				    BitOfAllOnes(inst->Arg(side ^ 1u)))
-					return true;
+			if (inst->NumArgs() == 2u) {
+				const uint32_t wanted = inst->GetOpcode() == ValueOpcode::INotEqual32 ? 0u : 1u;
+				for (uint32_t side = 0; side < 2u; ++side) {
+					const auto constant = inst->Arg(side).Resolve();
+					if (constant.IsImmediate() && constant.GetType() == Type::U32 && constant.U32() == wanted &&
+					    BitOfAllOnes(inst->Arg(side ^ 1u))) { res = true; break; }
+				}
 			}
-			return false;
+			break;
 		}
-		default: return false;
+		default: break;
 	}
+	auto& out = memo[inst];
+	const auto d1 = static_cast<uint8_t>(depth + 1u);
+	if (res) { if (out[1] == 0u || d1 > out[1]) out[1] = d1; }
+	else     { if (out[0] == 0u || d1 < out[0]) out[0] = d1; }
+	return res;
+}
+
+bool TrueOnEveryLane(Value value, uint32_t depth = 0) {
+	std::unordered_map<const Inst*, std::array<uint8_t, 2>> memo;
+	return TrueOnEveryLaneMemo(value, depth, memo);
 }
 
 // Value bounds: the largest value `value` can take when every value it can take is a shader constant
@@ -537,7 +549,7 @@ private:
 	std::vector<Node> m_nodes {{}, {}};
 	std::vector<std::pair<Value, uint32_t>> m_literals;
 	// Ordered: Evaluate keeps an iterator into its map across the recursive evaluation of the operands.
-	std::array<std::map<const Inst*, uint32_t>, 2> m_values;
+	std::array<std::unordered_map<const Inst*, uint32_t>, 2> m_values;
 	std::unordered_map<std::array<uint32_t, 3>, uint32_t, ProofTripleHash> m_nodes_by_key;
 	std::unordered_map<std::array<uint32_t, 3>, uint32_t, ProofTripleHash> m_choices;
 	std::unordered_map<std::tuple<ValueOpcode, uint64_t, uint32_t, uint32_t>, uint32_t, ProofPredicateHash> m_predicates;
@@ -1715,38 +1727,48 @@ private:
 		if (dominator == block) return true;
 		const auto& blocks = m_program.blocks;
 		if (blocks.empty()) return false;
-		if (m_dominators.size() != blocks.size()) {
-			std::unordered_map<const Block*, size_t> index;
-			for (size_t i = 0; i < blocks.size(); ++i) index.emplace(blocks[i], i);
+		if (m_dominator_blocks != blocks.size()) {
 			const size_t n = blocks.size();
-			m_dominators.assign(n, std::vector<uint8_t>(n, 1u));
-			m_dominators[0].assign(n, 0u);
-			m_dominators[0][0] = 1u;
+			const size_t words = (n + 63u) / 64u;
+			const uint64_t tail = (n % 64u) == 0u ? ~uint64_t {0} : ((uint64_t {1} << (n % 64u)) - 1u);
+			m_dominator_index.clear();
+			m_dominator_index.reserve(n);
+			for (size_t i = 0; i < n; ++i) m_dominator_index.emplace(blocks[i], i);
+			m_dominators.assign(n * words, ~uint64_t {0});
+			for (size_t i = 0; i < n; ++i) m_dominators[i * words + (words - 1u)] = tail;
+			std::fill_n(m_dominators.data(), words, uint64_t {0});
+			m_dominators[0] = 1u;
+			std::vector<uint64_t> next(words);
 			for (bool changed = true; changed;) {
 				changed = false;
 				for (size_t i = 1; i < n; ++i) {
-					std::vector<uint8_t> next(n, 1u);
+					std::fill(next.begin(), next.end(), ~uint64_t {0});
+					next[words - 1u] = tail;
 					bool any = false;
 					for (const auto* pred: blocks[i]->ImmPredecessors()) {
-						const auto it = index.find(pred);
-						if (it == index.end()) continue;
+						const auto it = m_dominator_index.find(pred);
+						if (it == m_dominator_index.end()) continue;
 						any = true;
-						for (size_t k = 0; k < n; ++k) next[k] &= m_dominators[it->second][k];
+						const uint64_t* prow = m_dominators.data() + it->second * words;
+						for (size_t w = 0; w < words; ++w) next[w] &= prow[w];
 					}
-					if (!any) next.assign(n, 0u);
-					next[i] = 1u;
-					if (next != m_dominators[i]) {
-						m_dominators[i] = std::move(next);
-						changed = true;
+					if (!any) std::fill(next.begin(), next.end(), uint64_t {0});
+					next[i >> 6u] |= uint64_t {1} << (i & 63u);
+					uint64_t* row = m_dominators.data() + i * words;
+					bool diff = false;
+					for (size_t w = 0; w < words; ++w) {
+						if (row[w] != next[w]) { row[w] = next[w]; diff = true; }
 					}
+					if (diff) changed = true;
 				}
 			}
-			m_dominator_index = std::move(index);
+			m_dominator_blocks = n;
+			m_dominator_words = words;
 		}
 		const auto a = m_dominator_index.find(dominator);
 		const auto b = m_dominator_index.find(block);
 		return a != m_dominator_index.end() && b != m_dominator_index.end() &&
-		       m_dominators[b->second][a->second] != 0u;
+		       ((m_dominators[b->second * m_dominator_words + (a->second >> 6u)] >> (a->second & 63u)) & 1u) != 0u;
 	}
 
 	bool R128ImageHandle(const Inst& handle) const {
@@ -2359,12 +2381,16 @@ private:
 			if (!GuardedOnEntry(use != nullptr ? use : increment_block, stops, [&](const EdgePredicate& edge) {
 				return edge.positive && Implies(edge.condition, Value(use_of_key.user));
 			})) continue;
-			LoopBoundProof proof(m_program, *phi, *compare);
-			// The image bound and the increment guard are separate obligations: a
-			// skipped image alone does not prevent signed induction wraparound.
-			if (GuardedOnEntry(increment_block, stops, [&](const EdgePredicate& edge) {
-				return proof.Excludes(edge.condition, edge.positive);
-			})) return compare;
+			const auto cache_key = std::tuple<const Inst*, const Inst*, const Block*> {phi, compare, increment_block};
+			auto it = m_loop_bound_proven.find(cache_key);
+			if (it == m_loop_bound_proven.end()) {
+				LoopBoundProof proof(m_program, *phi, *compare);
+				const bool ok = GuardedOnEntry(increment_block, stops, [&](const EdgePredicate& edge) {
+					return proof.Excludes(edge.condition, edge.positive);
+				});
+				it = m_loop_bound_proven.emplace(cache_key, ok).first;
+			}
+			if (it->second) return compare;
 		}
 		return {};
 	}
@@ -2989,38 +3015,54 @@ private:
 	// access's EXEC). A select on exactly that mask, or on a condition true on every lane, gives its new value there (a
 	// predicated VGPR write); otherwise both arms count. Then only fixed-width forms are bounded (and, or, shifts by
 	// constants, bit-field extracts of constant width); UINT32_MAX otherwise. The offset is at most these bits.
-	uint32_t VectorOffsetBits(Value value, Value active, uint32_t depth = 0) const {
+	uint32_t VectorOffsetBitsMemo(Value value, Value active, uint32_t depth,
+	                              std::unordered_map<const Inst*, std::array<uint32_t, 2>>& memo) const {
 		if (depth > 32u) return UINT32_MAX;
 		value = value.Resolve();
 		if (value.IsImmediate()) return value.GetType() == Type::U32 ? value.U32() : UINT32_MAX;
 		const auto* inst = value.TryInstruction();
 		if (inst == nullptr) return UINT32_MAX;
-		const auto arg = [&](size_t index) { return VectorOffsetBits(inst->Arg(index), active, depth + 1u); };
+		if (const auto it = memo.find(inst); it != memo.end()) {
+			const uint32_t cd = it->second[0], cv = it->second[1];
+			if (cv != UINT32_MAX ? (depth <= cd) : (depth >= cd)) return cv;
+		}
+		const auto arg = [&](size_t index) { return VectorOffsetBitsMemo(inst->Arg(index), active, depth + 1u, memo); };
+		uint32_t res = UINT32_MAX;
 		switch (inst->GetOpcode()) {
-			case ValueOpcode::SelectU32: {
-				if (inst->NumArgs() != 3u) return UINT32_MAX;
-				const auto condition = inst->Arg(0).Resolve();
-				if ((!active.IsEmpty() && condition == active.Resolve()) || TrueOnEveryLane(condition)) return arg(1);
-				return arg(1) | arg(2);
-			}
-			case ValueOpcode::BitwiseAnd32: return inst->NumArgs() == 2u ? arg(0) & arg(1) : UINT32_MAX;
-			case ValueOpcode::BitwiseOr32: return inst->NumArgs() == 2u ? arg(0) | arg(1) : UINT32_MAX;
+			case ValueOpcode::SelectU32:
+				if (inst->NumArgs() == 3u) {
+					const auto condition = inst->Arg(0).Resolve();
+					res = ((!active.IsEmpty() && condition == active.Resolve()) || TrueOnEveryLane(condition))
+					          ? arg(1) : (arg(1) | arg(2));
+				}
+				break;
+			case ValueOpcode::BitwiseAnd32: res = inst->NumArgs() == 2u ? (arg(0) & arg(1)) : UINT32_MAX; break;
+			case ValueOpcode::BitwiseOr32: res = inst->NumArgs() == 2u ? (arg(0) | arg(1)) : UINT32_MAX; break;
 			case ValueOpcode::ShiftLeftLogical32:
 			case ValueOpcode::ShiftRightLogical32: {
 				const auto shift = inst->NumArgs() == 2u ? inst->Arg(1).Resolve() : Value {};
-				if (!shift.IsImmediate() || shift.GetType() != Type::U32) return UINT32_MAX;
-				const auto bits = arg(0);
-				return inst->GetOpcode() == ValueOpcode::ShiftLeftLogical32 ? bits << (shift.U32() & 31u)
-				                                                            : bits >> (shift.U32() & 31u);
+				if (shift.IsImmediate() && shift.GetType() == Type::U32) {
+					const auto bits = arg(0);
+					res = inst->GetOpcode() == ValueOpcode::ShiftLeftLogical32 ? (bits << (shift.U32() & 31u))
+					                                                           : (bits >> (shift.U32() & 31u));
+				}
+				break;
 			}
 			case ValueOpcode::BitFieldUExtract: {
 				const auto count = inst->NumArgs() == 3u ? inst->Arg(2).Resolve() : Value {};
-				return count.IsImmediate() && count.GetType() == Type::U32 && count.U32() < 32u
-				           ? (1u << count.U32()) - 1u
-				           : UINT32_MAX;
+				res = count.IsImmediate() && count.GetType() == Type::U32 && count.U32() < 32u
+				          ? (1u << count.U32()) - 1u : UINT32_MAX;
+				break;
 			}
-			default: return UINT32_MAX;
+			default: break;
 		}
+		memo[inst] = {depth, res};
+		return res;
+	}
+
+	uint32_t VectorOffsetBits(Value value, Value active, uint32_t depth = 0) const {
+		std::unordered_map<const Inst*, std::array<uint32_t, 2>> memo;
+		return VectorOffsetBitsMemo(value, active, depth, memo);
 	}
 
 	// Record-keyed V#s: the bytes one BDA access through a record-keyed V# can touch before its index term,
@@ -3286,13 +3328,9 @@ private:
 		plan.range_only = true;
 		if (!MatchDescriptorTable(handle, descriptor, plan, table_source, key, table_offset, table_stride,
 		                          table_immediate)) {
-			// Path proofs: a V# the path picks among fixed reads is the one read its accesses can
-			// see: a direct candidate source, read at every materialization.
 			DescriptorSource candidate;
 			bool             composed = false;
 			if (!MatchProvenDescriptor(handle, candidate)) {
-				// Composed V#s: a V# the shader composes from uniform values is the one V# its accesses
-				// use: a direct candidate source as well.
 				candidate = {};
 				if (!MatchComposedDescriptor(descriptor, candidate)) return false;
 				composed = true;
@@ -4297,7 +4335,10 @@ private:
 	std::vector<HandlePatch>                   m_handle_patches;
 	std::vector<MemoryPatch>                   m_memory_patches;
 	bool                                       m_keep_table_reads = false;
-	mutable std::vector<std::vector<uint8_t>>  m_dominators;
+	mutable std::vector<uint64_t>              m_dominators;
+	mutable size_t                             m_dominator_blocks = 0;
+	mutable size_t                             m_dominator_words  = 0;
+	mutable std::map<std::tuple<const Inst*, const Inst*, const Block*>, bool> m_loop_bound_proven;
 	mutable std::unordered_map<const Block*, size_t> m_dominator_index;
 	std::vector<IndirectDescriptorPlan>             m_indirect_descriptors;
 	std::map<const Inst*, Value>              m_descriptor_values;
