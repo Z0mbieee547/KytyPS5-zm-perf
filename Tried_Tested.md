@@ -1,0 +1,178 @@
+# Tried & Tested Engineering Ledger (KytyPS5-zm-perf)
+
+> **MANDATORY RULE FOR ALL SESSIONS:** Read this file before proposing or implementing any optimization or fix. Cross-reference the subsystem tag and target function(s) to see if a similar method was already tried, what references it affected, why it succeeded or failed, and what would have to be different for a new approach to succeed. Append or update an entry after every tested or reverted change.
+
+## Golden Baseline Reference
+- **Current Stable Commit:** `3f1dddfb` (`stable-2026-12-05-v6.1`, identical source tree to `82b44907`)
+- **Reference Hardware:** Intel Core Ultra 7 270K Plus (8P + 16E, 24 threads) | 32 GB RAM | NVIDIA GeForce RTX 5070 12 GB | Windows 11 | NVMe SSD
+- **Reference Benchmark (`154817.log`):** `73` frames >100 ms (`2.5%`), `0` `ErrorDeviceLost`, `0` `FATAL_FRAMES`, `0` `FAULT_PAGE`, clean DLSS 2x Frame Generation (~48-51 FPS native / ~97-102 FPS 2x FG in village).
+- **Subsystem Tags:** `[VMA]` `[VRAM]` `[BARRIER]` `[PIPELINE]` `[SPIRV]` `[WAVE32]` `[DLSS-FG]` `[SCHEDULER]` `[HOST-MEM]` `[SSD-CACHE]` `[THREADS]` `[KERNEL]` `[PGO]`
+
+## Entry Template (Copy for Every New Experiment)
+```markdown
+### [TAG] Short Name - `KEPT` | `OPT-IN` | `REVERTED` | `DO NOT RE-TRY`
+- **Source / Commits:** Applied `<sha>` (from `<repo/PR>`) | Reverted `<sha>` (if reverted)
+- **Functions & Files:** `File.cpp::FuncName()`
+- **All References Checked:** `CallerA.cpp:line`, `HookB.cpp:line`, key structs/invariants
+- **Build / Cache Impact:** None | Invalidates SPIR-V cache | Requires clean ThinLTO relink (`CMakeFiles\kyty_emulator.dir`)
+- **Result (`kyty-YYYYMMDD-HHMMSS.log`):** Concrete FPS, >100 ms stalls, VRAM/RAM peak, visuals/crashes
+- **Root Cause:** 1-2 sentences on why it worked or failed
+- **Retry Condition:** What would have to change for a future attempt to behave differently
+```
+
+---
+
+## Verified Kept Optimizations (`KEPT` / `OPT-IN`)
+
+### [VMA] 64 MiB VMA Large-Heap Blocks - `KEPT`
+- **Source / Commits:** `b9048d4f` (adapted from `Senaxx/KytyPS5` `ec6c3f18`)
+- **Functions & Files:** `GraphicContext::CreateAllocator()` (`src/graphics/host_gpu/vma.cpp`)
+- **All References Checked:** Single `vmaCreateAllocator` call site; `device_buffer_pool` and `requiredFlags` left untouched.
+- **Build / Cache Impact:** None.
+- **Result:** Reduced 12 GB VRAM fragmentation during heavy -> light -> heavy area transitions; zero regressions.
+- **Root Cause:** VMA's default 256 MiB blocks trapped 0.6-3.15 GB of unused holes when textures evicted; 64 MiB blocks free back to Windows much faster.
+- **Retry Condition:** N/A (active in baseline).
+
+### [PIPELINE] NVIDIA Fast-First Compute Compilation (`KYTY_PIPELINE_FAST_FIRST_COMPUTE=1`) - `KEPT`
+- **Source / Commits:** `a700b273` (adapted from `Jetsku/KytyPS5` `55f68357`)
+- **Functions & Files:** `CreatePipelineInternal` (`shaders.cpp`), `CreateComputeOptimizedPipelineBackground` (`shaders.cpp`), `PipelineHousekeeping` (`pipelineCache.cpp`), `pipelineFastFirst.h`
+- **All References Checked:** `m_compute_fast[256]` (`pipelineCache.h`) kept safe by swapping ONLY `found.pipeline` (`vk::Pipeline`) in place; 3 `GetComputePipeline` callers (`renderCompute.cpp`, `twinDispatch.cpp`); 60 s retire list; `Stop()` joined before `~PipelineCache()` destroys modules.
+- **Build / Cache Impact:** None.
+- **Result:** Eliminated 5-51 second cold compute freezes in unexplored areas with identical steady-state FPS.
+- **Root Cause:** Building with `eDisableOptimization` unblocks the GPU thread immediately while 2 E-core workers compile and hot-swap the optimized pipeline.
+- **Retry Condition:** N/A (active in baseline).
+### [SSD-CACHE] Capped Session-Only Temp SSD Cache + Mmap Pipeline Saves + Wear Fuse - `KEPT`
+- **Source / Commits:** `ae5b80c8`, `669cb7ee`, `acced81f`, `339c4e19` (mmap save inspired by `Senaxx/KytyPS5` `39073460`)
+- **Functions & Files:** `src/common/tempSsdCache.h/.cpp`, `SaveIfDue` / `Save` (`pipelineCache.cpp`), `ShaderPrecompiler::StoreReuse` (`shaderPrecompile.cpp`)
+- **All References Checked:** `getPipelineCacheData` (1 site), `m_save_thread.join()` before `TempSsdCache::Shutdown()`, `g_session_created` guard (`339c4e19`), 3-attempt `eIncomplete` cap, cumulative write fuse + error circuit-breaker.
+- **Build / Cache Impact:** None (same `KytyPC2` format).
+- **Result:** Eliminated ~2 GB heap RAM spikes during `PPSA26344.bin` saves and cleanly deletes `_TempCache\session-<pid>` on exit.
+- **Root Cause:** Mapping a `.tmp` file directly avoids allocating a ~2 GB `std::vector` on 32 GB RAM PCs.
+- **Retry Condition:** N/A (active in baseline).
+
+### [SPIRV] Entry-Block Static Sampler Caching (`KYTY_SPIRV_CACHE_STATIC_SAMPLERS=1`) - `KEPT`
+- **Source / Commits:** `f5bad747` (adapted from `ProjectLeonida/mandy` PR #2862 `bc332322`)
+- **Functions & Files:** `LoadSamplerDescriptor` (`src/graphics/shader/recompiler/backend/spirv/spirvEmitterAnalysis.cpp`)
+- **All References Checked:** 3 call sites (`spirvEmitterImage.cpp`); dynamic `LoadSamplerDescriptorAt` left untouched with `DecorationNonUniform`.
+- **Build / Cache Impact:** Alters SPIR-V hashes once (requires warm rebuild when toggled).
+- **Result:** Smaller SPIR-V and smoother camera-pan frametimes once warm; 0 visual glitches.
+- **Root Cause:** Avoids re-emitting `OpAccessChain` + `OpLoad` on immutable static samplers at every sample instruction.
+- **Retry Condition:** N/A (active in baseline).
+
+### [SPIRV] Dominated Read-Only Buffer Load Reuse (`KYTY_PERF_IR_DOM_LOADS`) - `OPT-IN`
+- **Source / Commits:** `d4405b3d` (adapted from `lobomfz/VIctory-xmem` `fd19a206`)
+- **Functions & Files:** `src/graphics/shader/recompiler/ir/passes/DominatedLoadReuse.cpp`
+- **All References Checked:** Registered in `ShaderRecompiler.cpp`, included in `shaderEnv.h`; excludes writable/UAV/BDA-aliased buffers and invalidates on store/atomic/barrier/loop back-edges.
+- **Build / Cache Impact:** Separate cache key via `shaderEnv.h`.
+- **Result:** Clean visuals when enabled; reduces redundant read-only SRV loads across branches.
+- **Root Cause:** Safe CSE for read-only memory loads (hundreds of cycles), unlike cheap integer ALU.
+- **Retry Condition:** Do NOT extend to `IAdd32`/`IMul32`/`BitfieldExtract` (increases VGPR live ranges on RTX 5070).
+
+### [BARRIER] Narrowed & Batched Buffer Upload/Download Barriers (`KYTY_PERF_NARROW_BARRIERS=1`) - `KEPT`
+- **Source / Commits:** `22280b44` (inspired by `ReVIctory` `3e5cb1d4` / `docs/card-time.md`)
+- **Functions & Files:** `src/graphics/host_gpu/renderer/cache/bufferCache.cpp`
+- **All References Checked:** Preserved `native.pipelineBarrier(...)` so `Wrap_vkCmdPipelineBarrier` (`textureMove.cpp`) and `Hook_vkCmdPipelineBarrier` (`commandRecorder.cpp`) stay intact.
+- **Build / Cache Impact:** None.
+- **Result:** Reduced GPU pipeline bubbles on buffer uploads/downloads with 0 visual regressions.
+- **Root Cause:** Avoids draining all graphics+compute stages (`eAllCommands`) when only transfer/shader stages are involved.
+- **Retry Condition:** N/A (active in baseline).
+
+### [KERNEL] Thread-Local Last-Mapping Cache in `ProtectMappedUnlocked` - `KEPT`
+- **Source / Commits:** `a1df7cbd` (adapted from `yumlevi/KytyPS5` `dc06d9f0`)
+- **Functions & Files:** `ProtectMappedUnlocked` (`src/kernel/memoryAddressSpace.inc`)
+- **All References Checked:** `m_mapped_generation` incremented at both `m_mapped` mutation sites (`emplace`, `erase`) under exclusive `m_mutex`.
+- **Build / Cache Impact:** None.
+- **Result:** Skips `std::map::upper_bound` tree walks on ~45% of `VirtualProtect` calls with zero behavioral change.
+- **Root Cause:** Repeated protections inside the same guest mapping hit the thread-local cache directly.
+- **Retry Condition:** N/A (active in baseline).
+
+### [THREADS] Pin Background Shader Workers to E-Cores (`KYTY_SHADER_BG_ECORES=1`) - `KEPT`
+- **Source / Commits:** `91a58ed0`, `ad0e7901` (adapted from `yumlevi/KytyPS5` `fc5a38ae`)
+- **Functions & Files:** `PinCurrentThreadToEfficiencyCpus` (`src/common/threads.cpp`), `FastFirstComputeWorkers::WorkerLoop` (`pipelineCache.cpp`), `ShaderPrecompiler`
+- **All References Checked:** Gated on hybrid CPUs with `>= 8` E-cores (`HasHybridEfficiencyCpus`), leaving non-hybrid CPUs and `--precompile-only` untouched.
+- **Build / Cache Impact:** None.
+- **Result:** Keeps background shader compiles off P-cores during gameplay.
+- **Root Cause:** Prevents background driver compiles from preempting game/GPU/resolve threads on hybrid Intel CPUs.
+- **Retry Condition:** N/A (active in baseline).
+---
+
+## Reverted & Do-Not-Re-Try Experiments (`REVERTED` / `DO NOT RE-TRY`)
+
+### [VMA] Dedicated 16 MiB Small-Texture VMA Pool (`KYTY_VMA_SMALL_IMAGE_POOL`) - `REVERTED`
+- **Source / Commits:** Applied `eb054664` (from `gamingwithhomie/larp` `texheap.rs`) | Reverted `3f1dddfb`
+- **Functions & Files:** `GraphicContext::CreateAllocator()` (`vma.cpp`), `vmaCreateImage` (`vma.cpp`), `graphicContext.h`
+- **All References Checked:** `device_buffer_pool`, `vmaCreateImage`, `vmaDestroyImage`, `GraphicContext` struct layout.
+- **Build / Cache Impact:** Changed `graphicContext.h` struct layout - **required clean ThinLTO relink** (deleting `CMakeFiles\kyty_emulator.dir`) on revert.
+- **Result:** Doubled gameplay `>100 ms` stalls (`73` -> `152-165`, `2.5%` -> `4.3%-6.0%`).
+- **Root Cause:** Carving a separate 16 MiB pool out of 12 GB VRAM reduced shared contiguous VRAM headroom, forcing more frequent eviction storms during area transitions.
+- **Retry Condition:** Only reconsider on 16+ GB VRAM GPUs or if `TextureCache` eviction tracks per-pool pressure separately.
+
+### [VRAM] 30 ms Cached `GetVramBudgetState` (`KYTY_VRAM_BUDGET_CACHE_MS`) - `REVERTED`
+- **Source / Commits:** Applied `04befb90` (from `gamingwithhomie/larp` `cardmem.rs`) | Reverted `3f1dddfb`
+- **Functions & Files:** `GraphicContext::GetVramBudgetState` (`src/graphics/host_gpu/vma.cpp`)
+- **All References Checked:** `bufferCache.cpp`, `textureCache.cpp`.
+- **Build / Cache Impact:** None.
+- **Result:** Contributed to `>100 ms` stall doubling (`73` -> `152-165`, `2.5%` -> `4.3%-6.0%`).
+- **Root Cause:** Stale 30 ms budget readings allowed `MakeRoomForImage` to overshoot the 12 GB VRAM budget during rapid streaming bursts before eviction reacted.
+- **Retry Condition:** Only safe if every allocation increments an exact local byte delta against the cached budget.
+
+### [PIPELINE] Aggressive `KYTY_PIPELINE_IDLE_FRAMES=3600` Eviction - `REVERTED`
+- **Source / Commits:** Applied `75a9502d` (from `gamingwithhomie/larp` `pipeline/make.rs`) | Reverted `3f1dddfb`
+- **Functions & Files:** `PipelineCache::EvictIdlePipelines` (`src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp`)
+- **All References Checked:** `m_compute_fast[256]`, `m_fast_first_compute->IsPending()`, `scheduler.DeferOperation`.
+- **Build / Cache Impact:** None.
+- **Result:** Reverted together with `eb054664` / `04befb90` to restore clean `82b44907` baseline (`73` stalls / `2.5%`).
+- **Root Cause:** Re-creating evicted pipelines every ~1-2 minutes during back-and-forth area movement added avoidable recreate overhead when VRAM was already fine at `9000` frames.
+- **Retry Condition:** Re-test in isolation ONLY if a 30+ minute session shows pipeline memory growth exceeding 1 GB.
+
+### [DLSS-FG] FSR3 `snap_hudless[3]` + `mvecScale` Normalization - `DO NOT RE-TRY`
+- **Source / Commits:** Applied `25adf3f4` | Reverted `82b44907`
+- **Functions & Files:** `StreamlineDlss` / `TryCaptureFsr3ForStreamline` (`renderCompute.cpp`)
+- **All References Checked:** DLSS-G resource tagging, `snap_hudless`, swapchain dimensions.
+- **Build / Cache Impact:** None.
+- **Result:** `waitCPUFence` timeout -> `ErrorDeviceLost`.
+- **Root Cause:** `fsr3=3840x2160 != swapchain=2560x1440` (`distinct=0`), wasting ~192 MiB VRAM and 4K GPU copies every frame until the GPU hung.
+- **Retry Condition:** Only revisit if FSR3 output and swapchain dimensions match 1:1 with zero extra 4K staging copies.
+
+### [HOST-MEM] `HOST_CACHED` (`memoryTypes[3]`) on All `eHostAllocationEXT` Imports - `DO NOT RE-TRY`
+- **Source / Commits:** Reverted `37f05d9c` (inspired by `xcl-dev/xcl` PR #2844)
+- **Functions & Files:** `Buffer::ImportGuestMemory` (`streamBuffer.cpp`), `Buffer(..., GuestDirectTag)` (`streamBuffer.cpp`)
+- **All References Checked:** `bufferCache.cpp`, `m_coherent = true`, `commandScheduler.cpp` (no `eHostWrite` barrier).
+- **Build / Cache Impact:** None.
+- **Result (`kyty-20261202-130610.log`):** `HOST_IMPORT_MEMTYPE types=0xc chosen=3 flags=0xe` - graphical flashes, red character models, and missing surfaces when moving heavy -> light area.
+- **Root Cause:** NVIDIA GPU L2 cached BDA fallback model/material chunks across CPU overwrites with no `eHostWrite` invalidation, serving stale geometry bytes.
+- **Retry Condition:** Never enable `HOST_CACHED` on BDA fallback chunks (`ImportGuestMemory`).
+
+### [SCHEDULER] Non-Sleeping `TryPopPendingOperations` Default ON (`KYTY_SCHEDULER_POP_NO_WAIT=1`) - `DEFAULT OFF`
+- **Source / Commits:** Added `3613f692` (from `yumlevi/KytyPS5` `965d724c`) | Defaulted OFF in `b9048d4f`
+- **Functions & Files:** `CommandScheduler::TryPopPendingOperations` (`commandScheduler.cpp`), 5 draw/dispatch callers (`renderCompute.cpp`, `renderDraw.cpp`).
+- **All References Checked:** 4 blocking sync callers (`commandScheduler.cpp`, `faultManager.cpp`, `rayTracingSlots.cpp`) kept blocking.
+- **Build / Cache Impact:** None.
+- **Result (`kyty-20261202-214447.log` -> `220352.log`):** Delaying deferred frees while VRAM was near budget worsened heavy-area memory pressure; defaulting `KYTY_SCHEDULER_POP_NO_WAIT=0` restored smooth play.
+- **Retry Condition:** Only re-test ON on 16+ GB VRAM cards with > 3 GB VRAM headroom.
+
+### [HOST-MEM] `KYTY_ASYNC_HOST_COPY=1` Default ON - `DO NOT RE-TRY`
+- **Source / Commits:** Defaulted OFF in `6630d5b3`
+- **Functions & Files:** `BufferCache` async host copy path
+- **All References Checked:** Vertex/instance buffer reads during command recording.
+- **Build / Cache Impact:** None.
+- **Result:** Stretched-polygon vertex races and `0xc0000374` heap corruption crashes.
+- **Root Cause:** Guest CPU overwrote staging/vertex memory concurrently with async host copy threads.
+- **Retry Condition:** Never enable without immutable guest-page snapshotting.
+
+### [VMA] 64 KiB VMA Buffer Pool (`KYTY_BUFFER_POOL_AHEAD`) & Deferred Texture Upload Pacing (`KYTY_TEXTURE_UPLOAD_BUDGET_MB`) - `DO NOT RE-TRY`
+- **Source / Commits:** Reverted `f3c9869c`, `a7604fb3`, `41990cb9` back to `bc8e6bc9`
+- **Functions & Files:** `BufferCache` VMA pool suballocation & `TextureCache` mip upload pacing
+- **All References Checked:** Bindless texture views, guest streaming ring reuse, vertex/instance/BDA subranges.
+- **Build / Cache Impact:** None.
+- **Result:** Broken model/world loading, NaN bloom spikes, and corrupted/clamped bindless views.
+- **Root Cause:** Recycled unzeroed 64 KiB VMA blocks left stale bytes in unwritten BDA/vertex subranges; deferring mip uploads read guest staging memory after the game's streaming ring reused/unmapped it.
+- **Retry Condition:** Only possible if recycled buffer suballocations are zeroed and texture staging bytes are copied into private host memory before deferring.
+
+### [SPIRV] Hardware `DenormFlushToZero`, Forced Early-Z (`8f2b10b`), Global ReBAR (`b68eed28`), Hot-Page `VirtualProtect` Skip (`c63adc3`), Hard P-Core Pinning, `KernelWaitEqueue` `LOGF` Removal (`61db2f8`) - `DO NOT RE-TRY`
+- **Source / Commits:** `spirvEmitterAluHelpers.cpp`, `SESSION_HANDOFF.md` (`8f2b10b`, `b68eed28`, `c63adc3`, `61db2f8`)
+- **Functions & Files:** `SpirvEmitter`, `vma.cpp` / `streamBuffer.cpp`, `memoryAddressSpace.inc`, `threads.cpp`, `KernelWaitEqueue`
+- **All References Checked:** Fragment/compute SPIR-V emission, VMA memory types, guest page-fault guards.
+- **Build / Cache Impact:** Varies.
+- **Result:** Black kimono/hat/saddle (`DenormFlushToZero`), visual artifacts (Early-Z), worse perf (global ReBAR, hard P-core pinning), or stale-memory corruption (`VirtualProtect` skip).
+- **Retry Condition:** Only reconsider Early-Z if strictly gated on PS5 `DEPTH_BEFORE_SHADER`; only reconsider game-thread P-core hints using soft `SetThreadSelectedCpuSets` excluding the 4 reserved GPU cores.
