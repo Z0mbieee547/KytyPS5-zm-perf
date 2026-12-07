@@ -3,7 +3,7 @@
 > **MANDATORY RULE FOR ALL SESSIONS:** Read this file before proposing or implementing any optimization or fix. Cross-reference the subsystem tag and target function(s) to see if a similar method was already tried, what references it affected, why it succeeded or failed, and what would have to be different for a new approach to succeed. Append or update an entry after every tested or reverted change.
 
 ## Golden Baseline Reference
-- **Current Stable Commit:** `stable-2026-12-07-v7` (code `c5f3086d`; prior baseline `3f1dddfb` / `stable-2026-12-05-v6.1`)
+- **Current Stable Commit:** `stable-2026-12-07-v8` (code `3aacd7dd`; prior baseline `stable-2026-12-07-v7` / `c5f3086d`)
 - **Reference Hardware:** Intel Core Ultra 7 270K Plus (8P + 16E, 24 threads) | 32 GB RAM | NVIDIA GeForce RTX 5070 12 GB | Windows 11 | NVMe SSD
 - **Reference Benchmark (`kyty-20261207-010303.log`):** `3,360` app frames / `5,157` presented (2x DLSS FG), `77` frames >100 ms (`2.29%`, vs `2.5%` on `154817.log`), `0` `ErrorDeviceLost`, `0` `FATAL_FRAMES`, `0` `FAULT_PAGE`, `0` `STALL_WATCHDOG` false positives.
 - **Subsystem Tags:** `[VMA]` `[VRAM]` `[BARRIER]` `[PIPELINE]` `[SPIRV]` `[WAVE32]` `[DLSS-FG]` `[SCHEDULER]` `[HOST-MEM]` `[SSD-CACHE]` `[THREADS]` `[KERNEL]` `[PGO]`
@@ -156,6 +156,17 @@
   - Run 2 (`010303.log`, 2m44s, warm cache): `3,360` app frames / `5,157` presented (2x DLSS FG), `77` >100 ms frames (`2.29%` vs `2.5%` golden baseline -> 0 FPS overhead), `0` `STALL_WATCHDOG` false positives, `0` `ErrorDeviceLost` / `FATAL_FRAMES` / `FAULT_PAGE`, clean exit.
 - **Root Cause / Design:** `ContendedUniqueLock` and `TrackingSpinLock` only write thread-local `alignas(64)` atomic wait slots after `try_lock()` / CAS fails (zero atomic writes on uncontended hot paths); `NoteComputeShader`/`NotePixelShader` use relaxed atomic stores with no locks or allocations.
 - **Retry Condition:** Optional polish if desired: gate arming on `last_cs != 0 || last_ps != 0` (first actual 3D dispatch/draw) so >15 s cold shader precompile on splash `frame=1` never logs a benign precompile stall.
+
+### [SPIRV] Cold CPU Shader Translation Speedup: Flat Bitset Dominators, Dense IR Passes, Batched DCE & `LoopBoundProof` Memoization - `KEPT`
+- **Source / Commits:** `3aacd7dd` (adapted from `gamingwithhomie/larp` `2d63cd79` PR #1769)
+- **Functions & Files:** `ComputeDominators` / `NaturalLoopBody` / `TarjanVisit` (`ShaderCFG.cpp`), `Validate` (`Program.cpp`), `DropDeadArgsForDce` / `EliminateDeadCode` (`Value.h/.cpp`, `DeadCodeElimination.cpp`), `RewriteToSsa` (`SsaRewrite.cpp`), `FoldWorklist` / `ConstantPropagationPass` (`ConstantPropagation.cpp`), `ExecSelectElider` (`ReadLaneElimination.cpp`), `EliminateDominatedLoads` (`DominatedLoadReuse.cpp`), `BlockDominates` / `BoundedLoop` / `TrueOnEveryLane` / `VectorOffsetBits` (`ResourceTracking.cpp`), `RuntimeValidator::Validate` (`SrtWalker.cpp`)
+- **All References Checked:** Audited all `BasicBlock::dominators`, `Graph::Dominates`, `Inst::Uses()`, `Block::Definition()`, and `Inst::Definition(0)` callers across `src/` and `tests/`; zero struct layout changes; 14/14 CTest passed (`shader_cfg` 174/174 in `1.87 s`).
+- **Build / Cache Impact:** Clean ThinLTO+PGO relink (`CMakeFiles\kyty_emulator.dir` + `lto_cache` wiped). `KYTY_SHADER_REVISION` unchanged (`bc38662a0c402095b36dc8ff405e733d15579ae2`); 100% bit-identical SPIR-V SHA-256 verified across 8/8 heaviest real Ghost of Yotei compute shaders.
+- **Result (8 heavy CS benchmark + `kyty-20261207-015750.log`):**
+  - 8 heaviest real CS shaders (`PPSA26344.classes1.cs.journal`): **`6,459.2 ms -> 1,758.6 ms` (-72.8%, 3.67x faster)**, 8/8 bit-identical SHA-256. Worst shader `0xb90c32d67045cb73` (`533` blocks, `932,685` SPIR-V words): **`5,114.0 ms -> 597.7 ms` (-88.3%, 8.6x faster)**; other 7 heavy shaders: **-10.6% to -16.9%** each (`220.6 -> 183.3 ms`, `189.8 -> 168.7 ms`, etc.). `shader_cfg_tests`: `2,192 ms -> 1,803 ms` (-17.7%).
+  - Warm gameplay (`kyty-20261207-015750.log`): `SHADER_REUSE_DISK` loaded `13,433` entries / `10,913` plans (`0` cache invalidation), `4,790/4,790` precompiled in driver cache, `3,960` app frames / `6,160` presented (2x DLSS FG), `0` `ErrorDeviceLost` / `FATAL_FRAMES` / `FAULT_PAGE`, clean exit.
+- **Root Cause / Design:** Eliminated per-iteration vector allocations in dominators, `O(N^2)` `RemoveUse` linear erases during DCE, hash-map pointer lookups in hot IR passes, and repeated ~100 ms `LoopBoundProof` BDD rebuilds per `(phi, compare, increment_block)` in `BoundedLoop`.
+- **Retry Condition:** Kept unconditionally; SPIR-V output is bit-identical.
 ---
 
 ## Reverted & Do-Not-Re-Try Experiments (`REVERTED` / `DO NOT RE-TRY`)
