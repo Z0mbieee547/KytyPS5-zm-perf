@@ -423,6 +423,11 @@ void Refresh(Snapshot& shown, const GraphicContext& graphics, Clock::time_point 
 
 void DlssOverlayRows(const Snapshot& shown) {
 	const auto dlss = StreamlineDlss::GetOverlayStats();
+	if (!dlss.active && !dlss.sr_active) return;
+	if (dlss.sr_active) {
+		const char* sr_state = dlss.sr_evals > 0u ? "Active" : "Waiting";
+		Row("DLSS Super Res", Fmt("%s  (%s)", dlss.sr_mode, sr_state), dlss.sr_evals > 0u ? GOOD : MEDIUM);
+	}
 	if (!dlss.active) return;
 	const double fg_fps = dlss.fg_fps > 0.1 ? dlss.fg_fps : (shown.fps * static_cast<double>(dlss.presented_last));
 	const char*  state  = dlss.presented_last > 1u ? "Active" : (dlss.has_depth && dlss.has_mvec ? "Armed" : "Waiting");

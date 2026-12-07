@@ -970,7 +970,7 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 		                           vk::DependencyFlagBits::eByRegion, 0, nullptr, 0, nullptr, 1,
 		                           &to_present);
 	}
-	if (StreamlineDlss::Active()) {
+	if (StreamlineDlss::FgActive()) {
 		StreamlineDlss::SceneAttachment hudless {};
 		hudless.image  = m_images[m_image_index];
 		hudless.view   = m_image_views[m_image_index];
@@ -1010,7 +1010,7 @@ Swapchain::Status Swapchain::Present() {
 		QueueLockGuard lock(m_window.graphic_ctx.queue_mutex, "swapchain.cpp:1019");
 		result = m_window.graphic_ctx.queue.presentKHR(&present);
 	}
-	if (result == vk::Result::eSuccess || result == vk::Result::eSuboptimalKHR) {
+	if ((result == vk::Result::eSuccess || result == vk::Result::eSuboptimalKHR) && StreamlineDlss::FgActive()) {
 		StreamlineDlss::OnAfterPresent();
 	}
 	switch (result) {
