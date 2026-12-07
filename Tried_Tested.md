@@ -94,6 +94,41 @@
 - **Result:** Keeps background shader compiles off P-cores during gameplay.
 - **Root Cause:** Prevents background driver compiles from preempting game/GPU/resolve threads on hybrid Intel CPUs.
 - **Retry Condition:** N/A (active in baseline).
+### [PIPELINE] Full Fast-First `driver_cache` Persistence & Async `.vkbin` Writes - `KEPT`
+- **Source / Commits:** `8e13493f`, `0ab35025`
+- **Functions & Files:** `CreateComputeOptimizedPipelineBackground` (`shaders.cpp`), `PipelineBinaryCache::SaveCompute` (`pipelineBinaryCache.h`)
+- **All References Checked:** `FastFirstComputeWorkers::WorkerLoop` (`pipelineCache.cpp`), `PipelineBinaryCache::TryLoadCompute` (`shaders.cpp`), `Flush()` (`~PipelineCache`).
+- **Build / Cache Impact:** None.
+- **Result:** Cut slow compute compiles from `127` down to `4` in 5-minute runs and eliminated disk-flush stalls via `.tmp.<seq>` atomic rename.
+- **Root Cause:** Persisting `< 200 ms` background builds avoids recompiling them every launch; async rename keeps `TryLoadCompute` race-free.
+- **Retry Condition:** N/A (active in baseline).
+
+### [PIPELINE] Opt-In 4-Part Fast GPL (`KYTY_GPL=1`) - `OPT-IN`
+- **Source / Commits:** `93f289ee`, `7204b919`, `7a02d660`
+- **Functions & Files:** `GplCache` (`pipelineCache.cpp` / `shaders.cpp`), Launcher Graphics toggle
+- **All References Checked:** Persistent layouts owned inside `GplCache`; PR/FS libraries keyed by `program.id` (fixes UAF heap corruption); depth-only (`!ps_active`) Z-prepass forced monolithic (`93f289ee`).
+- **Build / Cache Impact:** None.
+- **Result:** Links new graphics pipelines in `~0.007 ms` avg; verified clean when opt-in enabled.
+- **Root Cause:** Owning layouts inside `GplCache` prevents premature destruction while libraries remain linked.
+- **Retry Condition:** Keep depth-only Z-prepass monolithic; keep opt-in until verified across all titles.
+
+### [DLSS-FG] Private 3-Slot Depth/Mvec Snapshots + DRS Resize Sync + Clean Exit - `KEPT`
+- **Source / Commits:** `23f0340d`, `bc8e6bc9`, `f985aa63`, `b0e504c1`
+- **Functions & Files:** `StreamlineDlss` (`src/graphics/presentation/streamlineDlss.cpp`), `renderCompute.cpp`, `vulkanWindow.cpp`
+- **All References Checked:** DRS resize synchronized with `waitIdle`; upstream 2 resolve helpers preserved; `TerminateProcess(0)` on exit prevents Streamline `LdrShutdownProcess NULL+0x68` crash; swapchain recovery handles fullscreen-lost/timeout.
+- **Build / Cache Impact:** None.
+- **Result:** Stable 2x DLSS FG (`~97-102 FPS` in village) with 0 black flashes and 0 exit crashes.
+- **Root Cause:** Private 3-slot snapshots prevent Present UAF and depth/mvec overwrite races.
+- **Retry Condition:** Do NOT add 4K `snap_hudless[3]` copies when swapchain != 4K (`25adf3f4` reverted).
+
+### [VULKAN] Validation Fixes, `WorkerHeapCommit` Serialization, Bindless O(1) Index, `0 Debug Mode` & Launcher PE Version - `KEPT`
+- **Source / Commits:** `bdbfccf7`, `f2f0f178`, `68c53af8`, `b94c98c1`, `ed5c3b23`, `b46068e4`, `b5af42d0`, `d2f08455`
+- **Functions & Files:** `shaders.cpp` (`pipelineCreationCacheControl`, `VK_KHR_maintenance5`), `RecordPackets::WorkerHeapCommit`, `BindlessTable`, `TextureCache` GC, `launcher.exe` `VERSIONINFO`
+- **All References Checked:** `VK_KHR_pipeline_binary` requires `VK_KHR_maintenance5`; `BindlessTable` 2 Mi region cap; `KYTY_ZERO_DEBUG=1` opt-in.
+- **Build / Cache Impact:** None.
+- **Result:** Clean Vulkan validation, eliminated `WorkerHeapCommit` races, faster bindless lookups, and reduced Windows Defender false positives on `launcher.exe`.
+- **Root Cause:** Fixed missing spec dependencies and multi-thread races cleanly.
+- **Retry Condition:** N/A (active in baseline).
 ---
 
 ## Reverted & Do-Not-Re-Try Experiments (`REVERTED` / `DO NOT RE-TRY`)
@@ -176,3 +211,29 @@
 - **Build / Cache Impact:** Varies.
 - **Result:** Black kimono/hat/saddle (`DenormFlushToZero`), visual artifacts (Early-Z), worse perf (global ReBAR, hard P-core pinning), or stale-memory corruption (`VirtualProtect` skip).
 - **Retry Condition:** Only reconsider Early-Z if strictly gated on PS5 `DEPTH_BEFORE_SHADER`; only reconsider game-thread P-core hints using soft `SetThreadSelectedCpuSets` excluding the 4 reserved GPU cores.
+### [PIPELINE] Early Compute Compile on Shader Registration (`KYTY_EARLY_COMPUTE_COMPILE=1`) - `DEFAULT OFF`
+- **Source / Commits:** Added `8c504352` | Defaulted OFF `0afa507a`, `ab9302eb`
+- **Functions & Files:** `NotifyEarlyComputeShader`, `ShaderPrecompiler` (`shaderPrecompile.cpp`)
+- **All References Checked:** Compute shader registration path before first dispatch.
+- **Build / Cache Impact:** None.
+- **Result:** Defaulted OFF; buffering skipped when disabled (`ab9302eb`).
+- **Root Cause:** Runtime SRT/user-data descriptors are not bound when a PS5 compute shader is merely registered; NVIDIA fast-first compute (`a700b273`) solved cold stalls safely instead.
+- **Retry Condition:** Only viable if shaders become SRT-independent (full BDA + `VK_EXT_shader_object` rewrite).
+
+### [HOST-MEM] `KYTY_PERF_DIRECT_RANGES=0` Global Default & `KYTY_WAVE32_COMPUTE` Default ON - `OPT-IN / REVERTED`
+- **Source / Commits:** `9fda432f` (defaulted `DIRECT_RANGES=0`) -> `b9048d4f` (restored `DIRECT_RANGES=1`); `731e230f` (restored `KYTY_WAVE32_COMPUTE` default OFF in C++, opt-in via Launcher)
+- **Functions & Files:** `bufferCache.cpp` (`0x2010000000-0x2015E00000`), `SpirvEmitter.cpp`
+- **All References Checked:** `InDirectRange`, `ActivateDirect`, `envDefaults.h`, `mainDialog.cpp`.
+- **Build / Cache Impact:** Toggling `KYTY_WAVE32_COMPUTE` uses its own shader cache key.
+- **Result (`kyty-20261202-214447.log` -> `220352.log`):** `DIRECT_RANGES=0` fixed white exposure flashes in some scenes but triggered ~100 MB/s readback stalls in the 4,200-draw inn; `DIRECT_RANGES=1` kept 1st-visit inn smooth.
+- **Root Cause:** 72% of Ghost of Yotei write faults hit the 94 MiB SRT ring.
+- **Retry Condition:** Keep `DIRECT_RANGES=1` with `SCHEDULER_POP_NO_WAIT=0`; keep `WAVE32_COMPUTE` opt-in via Launcher.
+
+### [BUILD / BENCH] ThinLTO Stale Cache Crash (`lto_cache`) & Windowed PresentMon DLSS-FG Skew - `CRITICAL GOTCHA`
+- **Source / Commits:** Diagnosed in `kyty-20261205-144123.log` (`c_a74b0fa28ff4b792`) & `SESSION_HANDOFF.md`
+- **Functions & Files:** `graphicContext.h`, `hardwareContext.h`, `pm4.h`, `bindlessTable.h`, `pipelineCache.h`, `descriptors.cpp:6060` (`RunCommitPacket`)
+- **All References Checked:** `_Build\windows\lto_cache` and `_Build\windows\CMakeFiles\kyty_emulator.dir`.
+- **Build / Cache Impact:** Modifying struct layouts in core headers while `_Build\windows\lto_cache` holds stale ThinLTO objects causes `0xC0000005` crashes inside `RunCommitPacket`.
+- **Result:** Deleting both `CMakeFiles\kyty_emulator.dir` AND `lto_cache` fixed the crash immediately. Windowed PresentMon with DLSS FG inflates `MsBetweenPresents` via DWM (always benchmark fullscreen).
+- **Root Cause:** Incremental ThinLTO cache does not always invalidate ABI offset shifts across all translation units.
+- **Retry Condition:** Always wipe both `CMakeFiles\kyty_emulator.dir` and `lto_cache` after any core header struct edit.
