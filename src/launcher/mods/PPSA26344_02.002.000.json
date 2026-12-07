@@ -80,6 +80,16 @@
             "title": "Disable Cascaded Shadow Map Draws",
             "gain": "+20-35% FPS",
             "description": "Skips cascaded sun-shadow draw calls (early RET in CSM). Big CPU+GPU boost, at the cost of missing distant sun shadows."
+        },
+        {
+            "enabled": false,
+            "env": {
+                "KYTY_RT_SKIP_AABBS": "1"
+            },
+            "name": "RT Triangle-Only Fast Path (KYTY_RT_SKIP_AABBS=1; sets RayFlagSkipAABBsKHR 0x200 on ray queries)",
+            "title": "RT Triangle-Only Fast Path (Skip AABBs)",
+            "gain": "RT mode only (opt-in)",
+            "description": "Sets SPIR-V RayFlagSkipAABBsKHR (0x200) for faster hardware RT traversal (emulator setting, no game memory change). Note: only applies when the game's internal Graphics Mode is set to Ray Tracing (not needed in Performance mode); toggling it switches the shader cache key and triggers a one-time ~70s shader cache rebuild."
         }
     ],
     "process": "eboot.bin",
