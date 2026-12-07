@@ -530,6 +530,12 @@ bool TryCaptureFsr3ForStreamline(RenderContext& ctx, vk::CommandBuffer cmd, cons
 		std::fprintf(stderr, "DLSS_FSR3_HOOK accumulate: hash=0x%016llx cb=%u col=%d exp=%d out=%u rw=%u\n",
 		             (unsigned long long)g_acc_h, cb_i, col_i == UINT32_MAX ? -1 : int(col_i),
 		             exp_i == UINT32_MAX ? -1 : int(exp_i), o_i, rw);
+		for (uint32_t i = 0; i < b.images.size() && i < prog.info.images.size(); ++i) {
+			if (!b.images[i].image_id) continue;
+			const auto& img = ctx.GetTextureCache().GetImage(b.images[i].image_id);
+			std::fprintf(stderr, "  DLSS_FSR3_ACC_IMG[%u]: wr=%d %ux%u fmt=%u\n", i, prog.info.images[i].written ? 1 : 0,
+			             img.backing.extent.width, img.backing.extent.height, static_cast<uint32_t>(img.backing.format));
+		}
 		const auto out_att = MakeSlAtt(ctx, b.images[o_i]);
 		StreamlineDlss::NoteFsr3HudlessColor(out_att);
 		if (StreamlineDlss::SrActive()) {
