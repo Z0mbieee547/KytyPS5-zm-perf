@@ -4,6 +4,7 @@
 #include "graphics/shader/recompiler/frontend/translate/Translator.h"
 
 #include <algorithm>
+#include <bit>
 #include <fmt/format.h>
 #include <iterator>
 #include <deque>
@@ -732,35 +733,57 @@ std::vector<uint32_t> SolverOrder(const Graph& graph, bool reverse_postorder) {
 
 void ComputeDominators(Graph& graph) {
 	const auto count = static_cast<uint32_t>(graph.blocks.size());
-	const auto all   = AllBlockIds(count);
-
-	for (auto& block: graph.blocks) {
-		block.dominators = (block.id == graph.entry_block ? std::vector<uint32_t> {block.id} : all);
+	if (count == 0u) return;
+	if (count == 1u) {
+		graph.blocks[0].dominators = {graph.blocks[0].id};
+		return;
 	}
-
-	// Predecessors before successors (back edges aside).
-	const auto order   = SolverOrder(graph, true);
-	bool       changed = true;
+	const size_t   words = (static_cast<size_t>(count) + 63u) / 64u;
+	const uint64_t tail_mask = (count % 64u) == 0u ? ~uint64_t {0} : ((uint64_t {1} << (count % 64u)) - 1u);
+	std::vector<uint64_t> dom(static_cast<size_t>(count) * words, ~uint64_t {0});
+	for (uint32_t id = 0; id < count; id++) dom[static_cast<size_t>(id) * words + (words - 1u)] = tail_mask;
+	if (graph.entry_block < count) {
+		uint64_t* entry_row = dom.data() + static_cast<size_t>(graph.entry_block) * words;
+		std::fill_n(entry_row, words, uint64_t {0});
+		entry_row[graph.entry_block >> 6u] = uint64_t {1} << (graph.entry_block & 63u);
+	}
+	const auto            order = SolverOrder(graph, true);
+	std::vector<uint64_t> scratch(words);
+	bool                  changed = true;
 	while (changed) {
 		changed = false;
 		for (const auto id: order) {
-			auto& block = graph.blocks[id];
-			if (block.id == graph.entry_block) {
-				continue;
-			}
-			std::vector<uint32_t> next;
+			const auto& block = graph.blocks[id];
+			if (block.id == graph.entry_block) continue;
 			if (block.predecessors.empty()) {
-				next = {block.id};
+				std::fill(scratch.begin(), scratch.end(), uint64_t {0});
+				scratch[block.id >> 6u] = uint64_t {1} << (block.id & 63u);
 			} else {
-				next = graph.blocks[block.predecessors.front()].dominators;
-				for (uint32_t i = 1; i < block.predecessors.size(); i++) {
-					next = IntersectSorted(next, graph.blocks[block.predecessors[i]].dominators);
+				const uint64_t* first = dom.data() + static_cast<size_t>(block.predecessors.front()) * words;
+				std::copy_n(first, words, scratch.data());
+				for (size_t i = 1; i < block.predecessors.size(); i++) {
+					const uint64_t* pred_row = dom.data() + static_cast<size_t>(block.predecessors[i]) * words;
+					for (size_t w = 0; w < words; w++) scratch[w] &= pred_row[w];
 				}
-				InsertSorted(next, block.id);
+				scratch[block.id >> 6u] |= uint64_t {1} << (block.id & 63u);
 			}
-			if (next != block.dominators) {
-				block.dominators = std::move(next);
-				changed          = true;
+			uint64_t* row = dom.data() + static_cast<size_t>(id) * words;
+			bool      diff = false;
+			for (size_t w = 0; w < words; w++) {
+				if (row[w] != scratch[w]) { row[w] = scratch[w]; diff = true; }
+			}
+			if (diff) changed = true;
+		}
+	}
+	for (uint32_t id = 0; id < count; id++) {
+		auto&           out = graph.blocks[id].dominators;
+		const uint64_t* row = dom.data() + static_cast<size_t>(id) * words;
+		out.clear();
+		for (size_t w = 0; w < words; w++) {
+			uint64_t bits = row[w];
+			while (bits != 0u) {
+				out.push_back(static_cast<uint32_t>(w * 64u) + static_cast<uint32_t>(std::countr_zero(bits)));
+				bits &= bits - 1u;
 			}
 		}
 	}
@@ -779,36 +802,35 @@ void ComputeBackEdges(Graph& graph) {
 
 std::vector<uint32_t> NaturalLoopBody(const Graph& graph, uint32_t header, uint32_t latch,
                                       bool* natural) {
+	const size_t          n = graph.blocks.size();
+	std::vector<uint8_t>  in_body(n, 0u);
 	std::vector<uint32_t> body;
 	std::vector<uint32_t> stack;
-	body.reserve(graph.blocks.size());
-	stack.reserve(graph.blocks.size());
-	AddUnique(body, header);
-	AddUnique(body, latch);
-	if (latch != header) {
-		stack.push_back(latch);
-	}
-	if (natural != nullptr) {
-		*natural = true;
-	}
-
+	body.reserve(n);
+	stack.reserve(n);
+	const auto mark = [&](uint32_t id) {
+		if (id < n) {
+			if (in_body[id] != 0u) return false;
+			in_body[id] = 1u;
+			body.push_back(id);
+			return true;
+		}
+		if (Contains(body, id)) return false;
+		body.push_back(id);
+		return true;
+	};
+	mark(header);
+	mark(latch);
+	if (latch != header) stack.push_back(latch);
+	if (natural != nullptr) *natural = true;
 	while (!stack.empty()) {
 		const auto block_id = stack.back();
 		stack.pop_back();
 		const auto* block = graph.FindBlock(block_id);
-		if (block == nullptr) {
-			continue;
-		}
+		if (block == nullptr) continue;
 		for (auto pred: block->predecessors) {
-			if (!graph.Dominates(header, pred) && natural != nullptr) {
-				*natural = false;
-			}
-			if (!Contains(body, pred)) {
-				body.push_back(pred);
-				if (pred != header) {
-					stack.push_back(pred);
-				}
-			}
+			if (!graph.Dominates(header, pred) && natural != nullptr) *natural = false;
+			if (mark(pred) && pred != header) stack.push_back(pred);
 		}
 	}
 	SortUnique(body);
@@ -835,9 +857,11 @@ void ComputeNaturalLoops(Graph& graph) {
 struct TarjanState {
 	const Graph*                            graph      = nullptr;
 	uint32_t                                next_index = 0;
+	uint32_t                                stamp_gen  = 0;
 	std::vector<uint32_t>                   index;
 	std::vector<uint32_t>                   lowlink;
-	std::vector<bool>                       on_stack;
+	std::vector<uint8_t>                    on_stack;
+	std::vector<uint32_t>                   comp_stamp;
 	std::vector<uint32_t>                   stack;
 	std::vector<StronglyConnectedComponent> components;
 };
@@ -877,17 +901,19 @@ void TarjanVisit(TarjanState& state, uint32_t block_id) {
 	}
 	SortUnique(component.blocks);
 
+	const uint32_t stamp = ++state.stamp_gen;
+	for (auto member: component.blocks) {
+		if (member < state.comp_stamp.size()) state.comp_stamp[member] = stamp;
+	}
 	bool cyclic = component.blocks.size() > 1u;
 	for (auto member: component.blocks) {
 		const auto* member_block = state.graph->FindBlock(member);
-		if (member_block != nullptr && Contains(member_block->successors, member)) {
-			cyclic = true;
-		}
+		if (member_block != nullptr && Contains(member_block->successors, member)) cyclic = true;
 		if (member_block != nullptr) {
 			for (auto pred: member_block->predecessors) {
-				if (!Contains(component.blocks, pred)) {
-					AddUnique(component.entry_blocks, member);
-				}
+				const bool in_comp = pred < state.comp_stamp.size() ? (state.comp_stamp[pred] == stamp)
+				                                                    : Contains(component.blocks, pred);
+				if (!in_comp) { component.entry_blocks.push_back(member); break; }
 			}
 		}
 	}
@@ -901,7 +927,8 @@ void ComputeComponents(Graph& graph) {
 	state.graph = &graph;
 	state.index.assign(graph.blocks.size(), UINT32_MAX);
 	state.lowlink.assign(graph.blocks.size(), UINT32_MAX);
-	state.on_stack.assign(graph.blocks.size(), false);
+	state.on_stack.assign(graph.blocks.size(), 0u);
+	state.comp_stamp.assign(graph.blocks.size(), 0u);
 	state.stack.reserve(graph.blocks.size());
 	state.components.reserve(graph.blocks.size());
 

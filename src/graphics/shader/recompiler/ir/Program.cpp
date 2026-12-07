@@ -620,31 +620,38 @@ void ValidateProgram(const Program& program) {
 		return Fail("value IR contains an unreachable block");
 	}
 
-	std::vector<std::vector<bool>> dominators(program.blocks.size(),
-	                                          std::vector<bool>(program.blocks.size(), true));
-	dominators.front().assign(program.blocks.size(), false);
-	dominators.front().front() = true;
-	bool changed               = true;
+	const size_t   n     = program.blocks.size();
+	const size_t   words = (n + 63u) / 64u;
+	const uint64_t tail  = (n % 64u) == 0u ? ~uint64_t {0} : ((uint64_t {1} << (n % 64u)) - 1u);
+	std::vector<uint64_t> dominators(n * words, ~uint64_t {0});
+	for (size_t b = 0; b < n; ++b) dominators[b * words + (words - 1u)] = tail;
+	std::fill_n(dominators.data(), words, uint64_t {0});
+	dominators[0] = 1u;
+	std::vector<uint64_t> next(words);
+	bool                  changed = true;
 	while (changed) {
 		changed = false;
-		for (size_t block_index = 1; block_index < program.blocks.size(); block_index++) {
-			std::vector<bool> next(program.blocks.size(), true);
+		for (size_t block_index = 1; block_index < n; block_index++) {
+			std::fill(next.begin(), next.end(), ~uint64_t {0});
+			next[words - 1u] = tail;
 			for (const auto* predecessor: program.blocks[block_index]->ImmPredecessors()) {
-				const auto predecessor_index = block_indices.at(predecessor);
-				for (size_t candidate = 0; candidate < next.size(); candidate++) {
-					next[candidate] = next[candidate] && dominators[predecessor_index][candidate];
-				}
+				const auto* prow = dominators.data() + block_indices.at(predecessor) * words;
+				for (size_t w = 0; w < words; ++w) next[w] &= prow[w];
 			}
-			next[block_index] = true;
-			if (next != dominators[block_index]) {
-				dominators[block_index] = std::move(next);
-				changed                 = true;
+			next[block_index >> 6u] |= uint64_t {1} << (block_index & 63u);
+			uint64_t* row  = dominators.data() + block_index * words;
+			bool      diff = false;
+			for (size_t w = 0; w < words; ++w) {
+				if (row[w] != next[w]) { row[w] = next[w]; diff = true; }
 			}
+			if (diff) changed = true;
 		}
 	}
 
 	const auto dominates = [&](const Block* definition, const Block* use) {
-		return dominators[block_indices.at(use)][block_indices.at(definition)];
+		const size_t def_idx = block_indices.at(definition);
+		const size_t use_idx = block_indices.at(use);
+		return ((dominators[use_idx * words + (def_idx >> 6u)] >> (def_idx & 63u)) & 1u) != 0u;
 	};
 	const auto control_dominates = [&](Value value, const Block* use) {
 		const auto* definition = value.TryInstruction();

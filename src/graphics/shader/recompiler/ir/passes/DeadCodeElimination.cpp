@@ -52,10 +52,20 @@ void EliminateDeadCode(const BlockList& blocks) {
 				}
 			}
 		}
-		// Unlink every dead operand before freeing nodes in a dead Phi cycle.
+		// Batch-prune dead users from live instructions in O(N) (preserving exact use order),
+		// then drop dead operands without repeated O(uses) linear erases.
+		for (auto* block: blocks) {
+			for (auto& inst: *block) {
+				if (inst.live && !inst.Uses().empty()) {
+					std::erase_if(inst.MutableUses(), [](const Use& use) {
+						return use.user->Parent() != nullptr && !use.user->live;
+					});
+				}
+			}
+		}
 		for (auto* block: blocks)
 			for (auto& inst: *block)
-				if (!inst.live) inst.Invalidate();
+				if (!inst.live) inst.DropDeadArgsForDce();
 		for (auto* block: blocks)
 			std::erase_if(block->Instructions(), [](const Inst& inst) { return !inst.live; });
 

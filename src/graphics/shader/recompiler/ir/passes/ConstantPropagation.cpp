@@ -81,20 +81,50 @@ class FoldWorklist {
 public:
 	struct Location {
 		Block::iterator instruction;
+		Inst* inst = nullptr;
 		uint64_t visited = 0;
 		bool queued = false;
+		bool lowered_ancillary = false;
 	};
 
+	FoldWorklist() { locations.emplace_back(); }
+	~FoldWorklist() {
+		for (size_t i = 1; i < locations.size(); ++i) {
+			locations[i].inst->SetDefinition(0u, 0u);
+		}
+	}
+
+	void Reserve(size_t count) {
+		locations.reserve(count + 1u);
+		pending.reserve(count);
+	}
+
 	void Register(Block::iterator instruction) {
-		locations.emplace(&*instruction, Location {instruction});
-		Queue(&*instruction);
+		Inst* inst = &*instruction;
+		const uint32_t id = static_cast<uint32_t>(locations.size());
+		inst->SetDefinition(0u, id);
+		locations.push_back(Location {instruction, inst, 0u, true, false});
+		pending.push_back(inst);
+	}
+
+	[[nodiscard]] Location* Find(Inst* inst) {
+		if (inst == nullptr) return nullptr;
+		const uint32_t id = inst->Definition(0u);
+		if (id == 0u || id >= locations.size() || locations[id].inst != inst) return nullptr;
+		return &locations[id];
 	}
 
 	void Queue(Inst* inst) {
-		const auto found = locations.find(inst);
-		if (found != locations.end() && !found->second.queued) {
-			found->second.queued = true;
+		if (auto* loc = Find(inst); loc != nullptr && !loc->queued) {
+			loc->queued = true;
 			pending.push_back(inst);
+		}
+	}
+
+	void MarkLoweredAncillary(Inst* inst) {
+		if (auto* loc = Find(inst); loc != nullptr && !loc->lowered_ancillary) {
+			loc->lowered_ancillary = true;
+			lowered_ancillary.push_back(inst);
 		}
 	}
 
@@ -108,10 +138,13 @@ public:
 		// stay dynamic. Visit their union once per drain, including cyclic Phi edges.
 		for (size_t i = 0; i < affected.size(); ++i) {
 			auto* inst = affected[i];
-			const auto found = locations.find(inst);
-			if (found == locations.end() || found->second.visited == generation) continue;
-			found->second.visited = generation;
-			Queue(inst);
+			auto* loc = Find(inst);
+			if (loc == nullptr || loc->visited == generation) continue;
+			loc->visited = generation;
+			if (!loc->queued) {
+				loc->queued = true;
+				pending.push_back(inst);
+			}
 			for (const auto& use: inst->Uses()) affected.push_back(use.user);
 		}
 		affected.clear();
@@ -124,9 +157,9 @@ public:
 		return result;
 	}
 
-	std::unordered_map<Inst*, Location> locations;
+	std::vector<Location> locations;
 	std::vector<Inst*> pending;
-	std::unordered_set<Inst*> lowered_ancillary;
+	std::vector<Inst*> lowered_ancillary;
 
 private:
 	std::vector<Inst*> affected;
@@ -429,7 +462,7 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 						    {Value(static_cast<uint32_t>(field.kind)), Value(0u)});
 						inst.SetArg(0, Value(&*input));
 						inst.SetArg(1, Value(offset.U32() - field.start));
-						worklist.lowered_ancillary.insert(source);
+						worklist.MarkLoweredAncillary(source);
 						return;
 					}
 				}
@@ -1004,7 +1037,7 @@ private:
 		if (const auto found = m_values.find(source); found != m_values.end()) return found->second.Resolve();
 		if (const auto predicate = BallotPredicate(*source); !predicate.IsEmpty()) return predicate;
 		auto* block = source->Parent();
-		const auto where = m_worklist.locations.at(source).instruction;
+		const auto where = m_worklist.locations[source->Definition(0u)].instruction;
 		const auto op = source->GetOpcode() == ValueOpcode::BitwiseAnd32 ? ValueOpcode::LogicalAnd
 		              : source->GetOpcode() == ValueOpcode::BitwiseOr32 ? ValueOpcode::LogicalOr
 		              : source->GetOpcode() == ValueOpcode::BitwiseNot32 ? ValueOpcode::LogicalNot
@@ -1037,6 +1070,9 @@ private:
 
 void ConstantPropagationPass(const BlockList& blocks, uint32_t wave_size) {
 	FoldWorklist worklist;
+	size_t total_insts = 0;
+	for (auto* block: blocks) total_insts += block->Instructions().size();
+	worklist.Reserve(total_insts);
 	LaneMaskProjection mask_projection(worklist);
 	for (auto* block: blocks)
 		for (auto inst = block->begin(); inst != block->end(); ++inst) worklist.Register(inst);
@@ -1046,7 +1082,7 @@ void ConstantPropagationPass(const BlockList& blocks, uint32_t wave_size) {
 		do {
 			for (size_t i = 0; i < worklist.pending.size(); ++i) {
 				auto* inst = worklist.pending[i];
-				auto& location = worklist.locations.at(inst);
+				auto& location = worklist.locations[inst->Definition(0u)];
 				location.queued = false;
 				const auto opcode = inst->GetOpcode();
 				if (opcode == ValueOpcode::Identity || opcode == ValueOpcode::Void) continue;
@@ -1093,16 +1129,23 @@ void ConstantPropagationPass(const BlockList& blocks, uint32_t wave_size) {
 		drain();
 	} while (normalized);
 	// Repeated register reads share a bitcast only within the same SSA block.
-	std::unordered_map<const Inst*, Inst*> bitcasts;
+	std::vector<std::pair<uint32_t, Inst*>> bitcasts(worklist.locations.size(), {0u, nullptr});
+	uint32_t block_stamp = 0;
 	for (auto* block: blocks) {
-		bitcasts.clear();
+		++block_stamp;
 		for (auto& inst: *block) {
 			if (inst.GetOpcode() != ValueOpcode::BitCastF32U32 &&
 			    inst.GetOpcode() != ValueOpcode::BitCastU32F32) continue;
 			const auto* source = Arg(inst, 0).TryInstruction();
 			if (source == nullptr) continue;
-			const auto [entry, inserted] = bitcasts.try_emplace(source, &inst);
-			if (!inserted) Replace(inst, Value(entry->second));
+			const uint32_t sid = source->Definition(0u);
+			if (sid == 0u || sid >= bitcasts.size()) continue;
+			auto& slot = bitcasts[sid];
+			if (slot.first == block_stamp) {
+				Replace(inst, Value(slot.second));
+			} else {
+				slot = {block_stamp, &inst};
+			}
 		}
 	}
 }

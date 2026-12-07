@@ -53,9 +53,11 @@ struct GotoVariable {
 using Variable =
     std::variant<ScalarReg, ThreadBitScalarReg, ScalarMaskTag, VectorReg, GotoVariable, SccTag,
                  ExecTag, ExecLoTag, ExecHiTag, VccTag, VccLoTag, VccHiTag, M0Tag>;
-using ValueMap = std::unordered_map<Block*, Value>;
-
 struct DefTable {
+	explicit DefTable(size_t num_blocks)
+	    : block_count(num_blocks), scc(num_blocks), exec(num_blocks), exec_lo(num_blocks),
+	      exec_hi(num_blocks), vcc(num_blocks), vcc_lo(num_blocks), vcc_hi(num_blocks),
+	      m0(num_blocks) {}
 	const Value& Get(Block* block, ScalarReg reg) {
 		if (RegIndex(reg) >= NumScalarRegs) {
 			EXIT("SSA scalar read index is out of range: %u", RegIndex(reg));
@@ -94,38 +96,43 @@ struct DefTable {
 		block->ssa_vreg_values[RegIndex(reg)] = value;
 	}
 	const Value& Get(Block* block, GotoVariable value) {
-		return goto_variables[value.index][block];
+		auto& row = goto_variables[value.index];
+		if (row.empty()) row.resize(block_count);
+		return row[block->Definition()];
 	}
 	void Set(Block* block, GotoVariable value, Value definition) {
-		goto_variables[value.index][block] = definition;
+		auto& row = goto_variables[value.index];
+		if (row.empty()) row.resize(block_count);
+		row[block->Definition()] = definition;
 	}
 
-	const Value& Get(Block* block, SccTag) { return scc[block]; }
-	void         Set(Block* block, SccTag, Value value) { scc[block] = value; }
-	const Value& Get(Block* block, ExecTag) { return exec[block]; }
-	void         Set(Block* block, ExecTag, Value value) { exec[block] = value; }
-	const Value& Get(Block* block, ExecLoTag) { return exec_lo[block]; }
-	void         Set(Block* block, ExecLoTag, Value value) { exec_lo[block] = value; }
-	const Value& Get(Block* block, ExecHiTag) { return exec_hi[block]; }
-	void         Set(Block* block, ExecHiTag, Value value) { exec_hi[block] = value; }
-	const Value& Get(Block* block, VccTag) { return vcc[block]; }
-	void         Set(Block* block, VccTag, Value value) { vcc[block] = value; }
-	const Value& Get(Block* block, VccLoTag) { return vcc_lo[block]; }
-	void         Set(Block* block, VccLoTag, Value value) { vcc_lo[block] = value; }
-	const Value& Get(Block* block, VccHiTag) { return vcc_hi[block]; }
-	void         Set(Block* block, VccHiTag, Value value) { vcc_hi[block] = value; }
-	const Value& Get(Block* block, M0Tag) { return m0[block]; }
-	void         Set(Block* block, M0Tag, Value value) { m0[block] = value; }
+	const Value& Get(Block* block, SccTag) { return scc[block->Definition()]; }
+	void         Set(Block* block, SccTag, Value value) { scc[block->Definition()] = value; }
+	const Value& Get(Block* block, ExecTag) { return exec[block->Definition()]; }
+	void         Set(Block* block, ExecTag, Value value) { exec[block->Definition()] = value; }
+	const Value& Get(Block* block, ExecLoTag) { return exec_lo[block->Definition()]; }
+	void         Set(Block* block, ExecLoTag, Value value) { exec_lo[block->Definition()] = value; }
+	const Value& Get(Block* block, ExecHiTag) { return exec_hi[block->Definition()]; }
+	void         Set(Block* block, ExecHiTag, Value value) { exec_hi[block->Definition()] = value; }
+	const Value& Get(Block* block, VccTag) { return vcc[block->Definition()]; }
+	void         Set(Block* block, VccTag, Value value) { vcc[block->Definition()] = value; }
+	const Value& Get(Block* block, VccLoTag) { return vcc_lo[block->Definition()]; }
+	void         Set(Block* block, VccLoTag, Value value) { vcc_lo[block->Definition()] = value; }
+	const Value& Get(Block* block, VccHiTag) { return vcc_hi[block->Definition()]; }
+	void         Set(Block* block, VccHiTag, Value value) { vcc_hi[block->Definition()] = value; }
+	const Value& Get(Block* block, M0Tag) { return m0[block->Definition()]; }
+	void         Set(Block* block, M0Tag, Value value) { m0[block->Definition()] = value; }
 
-	ValueMap                               scc;
-	ValueMap                               exec;
-	ValueMap                               exec_lo;
-	ValueMap                               exec_hi;
-	ValueMap                               vcc;
-	ValueMap                               vcc_lo;
-	ValueMap                               vcc_hi;
-	ValueMap                               m0;
-	std::unordered_map<uint32_t, ValueMap> goto_variables;
+	size_t                                           block_count = 0;
+	std::vector<Value>                               scc;
+	std::vector<Value>                               exec;
+	std::vector<Value>                               exec_lo;
+	std::vector<Value>                               exec_hi;
+	std::vector<Value>                               vcc;
+	std::vector<Value>                               vcc_lo;
+	std::vector<Value>                               vcc_hi;
+	std::vector<Value>                               m0;
+	std::unordered_map<uint32_t, std::vector<Value>> goto_variables;
 };
 
 Value InitialValue(ScalarReg) {
@@ -211,6 +218,7 @@ struct ReadState {
 
 class Pass {
 public:
+	explicit Pass(size_t num_blocks): incomplete_phis(num_blocks), definitions(num_blocks) {}
 	template <typename T>
 	void Write(T variable, Block* block, Value value) {
 		definitions.Set(block, variable, value);
@@ -245,7 +253,7 @@ public:
 						auto& phi = *block->PrependNewInst(block->begin(), ValueOpcode::Phi);
 						phi.SetFlags(InitialValue(variable).GetType());
 						TagPhi(phi, variable); // KYTY_DIAG_RT_TRIPS
-						incomplete_phis[block][Variable(variable)] = &phi;
+						incomplete_phis[block->Definition()][Variable(variable)] = &phi;
 						state.result                               = Value(&phi);
 					} else if (const auto predecessors = block->ImmPredecessors();
 					           predecessors.size() == 1) {
@@ -283,10 +291,8 @@ public:
 	}
 
 	void Seal(Block* block) {
-		if (const auto found = incomplete_phis.find(block); found != incomplete_phis.end()) {
-			for (auto& [variable, phi]: found->second) {
-				std::visit([&](auto value) { AddPhiOperands(value, *phi, block); }, variable);
-			}
+		for (auto& [variable, phi]: incomplete_phis[block->Definition()]) {
+			std::visit([&](auto value) { AddPhiOperands(value, *phi, block); }, variable);
 		}
 		block->SsaSeal();
 	}
@@ -325,7 +331,7 @@ private:
 		return same;
 	}
 
-	std::unordered_map<Block*, std::map<Variable, Inst*>> incomplete_phis;
+	std::vector<std::map<Variable, Inst*>>                incomplete_phis;
 	DefTable                                              definitions;
 	std::vector<ReadState>                               stack;
 };
@@ -386,8 +392,18 @@ void VisitInstruction(Pass& pass, Block* block, Inst& inst) {
 } // namespace
 
 void RewriteToSsa(const BlockList& blocks) {
-	Pass                               pass;
-	std::unordered_map<Block*, size_t> filled_predecessors;
+	const size_t n = blocks.size();
+	for (size_t i = 0; i < n; ++i) {
+		blocks[i]->SetDefinition(static_cast<uint32_t>(i));
+	}
+	struct ResetDefs {
+		const BlockList& list;
+		~ResetDefs() {
+			for (auto* b: list) b->SetDefinition(0u);
+		}
+	} reset_defs {blocks};
+	Pass                pass(n);
+	std::vector<size_t> filled_predecessors(n, 0u);
 	for (auto* block: blocks) {
 		if (block->ImmPredecessors().empty()) {
 			pass.Seal(block);
@@ -396,7 +412,7 @@ void RewriteToSsa(const BlockList& blocks) {
 			VisitInstruction(pass, block, inst);
 		}
 		for (auto* successor: block->ImmSuccessors()) {
-			if (++filled_predecessors[successor] == successor->ImmPredecessors().size()) {
+			if (++filled_predecessors[successor->Definition()] == successor->ImmPredecessors().size()) {
 				pass.Seal(successor);
 			}
 		}

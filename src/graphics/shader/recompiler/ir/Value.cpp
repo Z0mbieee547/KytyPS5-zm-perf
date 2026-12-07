@@ -211,6 +211,17 @@ void Inst::Invalidate() {
 	opcode = ValueOpcode::Void;
 }
 
+void Inst::DropDeadArgsForDce() {
+	for (size_t index = 0; index < NumArgs(); index++) {
+		if (auto* value_inst = Arg(index).TryInstruction();
+		    value_inst != nullptr && value_inst->Parent() == nullptr) {
+			RemoveUse(value_inst, index);
+		}
+	}
+	DropArgs();
+	opcode = ValueOpcode::Void;
+}
+
 void Inst::AddUse(Inst* used, size_t operand) {
 	used->uses.push_back({this, operand});
 }

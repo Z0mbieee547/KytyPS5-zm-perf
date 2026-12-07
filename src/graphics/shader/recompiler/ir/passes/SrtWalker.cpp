@@ -211,13 +211,23 @@ private:
 		}
 		if (require_uniform && !m_active_mask.IsEmpty() && value == m_active_mask) return true;
 		// Integer-only dependency checks do not depend on the active EXEC mask.
-		if (!require_uniform && m_validated_dependencies.contains(inst)) return true;
+		if (!require_uniform) {
+			if (const auto it = m_dep_memo.find(inst); it != m_dep_memo.end()) return it->second;
+		} else {
+			const auto key = UniformMemoKey(inst);
+			if (const auto it = m_uniform_memo.find(key); it != m_uniform_memo.end()) return it->second;
+		}
 		if (!m_visiting.insert(inst).second) {
+			++m_cycle_hits;
 			return !require_uniform;
 		}
+		const uint32_t cycles_before = m_cycle_hits;
 		const auto finish = [&](bool valid) {
 			m_visiting.erase(inst);
-			if (valid && !require_uniform) m_validated_dependencies.insert(inst);
+			if (m_cycle_hits == cycles_before) {
+				if (!require_uniform) m_dep_memo.emplace(inst, valid);
+				else m_uniform_memo.emplace(UniformMemoKey(inst), valid);
+			}
 			return valid;
 		};
 		const auto op = inst->GetOpcode();
@@ -352,8 +362,22 @@ private:
 	const ResourcePlan&             m_program;
 	RuntimeValueType                m_type;
 	Value                           m_active_mask;
-	std::unordered_set<const Inst*> m_visiting;
-	std::unordered_set<const Inst*> m_validated_dependencies;
+	struct PairHash {
+		size_t operator()(const std::pair<const Inst*, uintptr_t>& k) const noexcept {
+			const size_t h1 = std::hash<const Inst*>{}(k.first);
+			const size_t h2 = std::hash<uintptr_t>{}(k.second);
+			return h1 ^ (h2 * 0x9e3779b97f4a7c15ULL + 0x9e3779b9ULL + (h1 << 6) + (h1 >> 2));
+		}
+	};
+	[[nodiscard]] std::pair<const Inst*, uintptr_t> UniformMemoKey(const Inst* inst) const noexcept {
+		if (m_active_mask.IsEmpty()) return {inst, 0u};
+		if (const auto* m = m_active_mask.TryInstruction(); m != nullptr) return {inst, reinterpret_cast<uintptr_t>(m)};
+		return {inst, m_active_mask.GetType() == Type::U1 ? (m_active_mask.U1() ? 1u : 2u) : 3u};
+	}
+	std::unordered_set<const Inst*>                                             m_visiting;
+	std::unordered_map<const Inst*, bool>                                       m_dep_memo;
+	std::unordered_map<std::pair<const Inst*, uintptr_t>, bool, PairHash>       m_uniform_memo;
+	uint32_t                                                                    m_cycle_hits = 0;
 };
 
 

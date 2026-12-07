@@ -164,31 +164,47 @@ DominatedLoadReuseStats EliminateDominatedLoads(Program& program) {
 
 	std::unordered_set<BufferDescKey, BufferDescKeyHash> writable_buffers;
 	bool                                                 any_clobber_in_shader = false;
+	bool                                                 any_read_load         = false;
 	for (const auto* block: program.blocks) {
 		for (const auto& inst: *block) {
 			const auto op = inst.GetOpcode();
 			if (IsMemoryClobber(op)) any_clobber_in_shader = true;
 			const auto access = BufferAccessOf(op);
-			if ((access == BufferAccess::Write || access == BufferAccess::Atomic) && inst.NumArgs() >= 1u) {
+			if (access == BufferAccess::Read) any_read_load = true;
+			else if ((access == BufferAccess::Write || access == BufferAccess::Atomic) && inst.NumArgs() >= 1u) {
 				writable_buffers.insert(MakeBufferDescKey(inst.Arg(0)));
 			}
 		}
 	}
+	if (!any_read_load) return stats;
 
-	std::unordered_map<const Block*, uint32_t> rpo_idx;
-	std::vector<Block*>                        postorder;
-	std::unordered_set<const Block*>           visited;
+	const size_t num_blocks = program.blocks.size();
+	for (size_t i = 0; i < num_blocks; ++i) program.blocks[i]->SetDefinition(static_cast<uint32_t>(i));
+	struct ResetDefs {
+		const BlockList& list;
+		~ResetDefs() { for (auto* b: list) b->SetDefinition(0u); }
+	} reset_defs {program.blocks};
+
+	constexpr uint32_t    kUndef = UINT32_MAX;
+	std::vector<uint32_t> rpo_idx(num_blocks, kUndef);
+	std::vector<Block*>   postorder;
+	postorder.reserve(num_blocks);
+	std::vector<uint8_t>  visited(num_blocks, 0u);
 	{
 		struct Frame { Block* block; size_t next_succ; };
 		std::vector<Frame> stack;
-		visited.insert(program.blocks[0]);
+		stack.reserve(num_blocks);
+		visited[program.blocks[0]->Definition()] = 1u;
 		stack.push_back({program.blocks[0], 0u});
 		while (!stack.empty()) {
 			auto& top   = stack.back();
 			auto  succs = top.block->ImmSuccessors();
 			if (top.next_succ < succs.size()) {
 				Block* next = succs[top.next_succ++];
-				if (next != nullptr && visited.insert(next).second) stack.push_back({next, 0u});
+				if (next != nullptr && !visited[next->Definition()]) {
+					visited[next->Definition()] = 1u;
+					stack.push_back({next, 0u});
+				}
 			} else {
 				postorder.push_back(top.block);
 				stack.pop_back();
@@ -197,9 +213,8 @@ DominatedLoadReuseStats EliminateDominatedLoads(Program& program) {
 	}
 	std::reverse(postorder.begin(), postorder.end());
 	const uint32_t n = static_cast<uint32_t>(postorder.size());
-	for (uint32_t i = 0; i < n; ++i) rpo_idx[postorder[i]] = i;
+	for (uint32_t i = 0; i < n; ++i) rpo_idx[postorder[i]->Definition()] = i;
 
-	constexpr uint32_t kUndef = UINT32_MAX;
 	std::vector<uint32_t> idom(n, kUndef);
 	idom[0] = 0u;
 	auto intersect = [&](uint32_t b1, uint32_t b2) {
@@ -215,9 +230,9 @@ DominatedLoadReuseStats EliminateDominatedLoads(Program& program) {
 		for (uint32_t b = 1u; b < n; ++b) {
 			uint32_t new_idom = kUndef;
 			for (const Block* pred: postorder[b]->ImmPredecessors()) {
-				const auto it = rpo_idx.find(pred);
-				if (it == rpo_idx.end() || idom[it->second] == kUndef) continue;
-				new_idom = (new_idom == kUndef) ? it->second : intersect(it->second, new_idom);
+				const uint32_t pidx = rpo_idx[pred->Definition()];
+				if (pidx == kUndef || idom[pidx] == kUndef) continue;
+				new_idom = (new_idom == kUndef) ? pidx : intersect(pidx, new_idom);
 			}
 			if (new_idom != kUndef && idom[b] != new_idom) {
 				idom[b] = new_idom;
@@ -237,10 +252,10 @@ DominatedLoadReuseStats EliminateDominatedLoads(Program& program) {
 		bool     is_loop_header  = block->terminator.loop_header;
 		uint32_t reachable_preds = 0u;
 		for (const Block* pred: block->ImmPredecessors()) {
-			const auto it = rpo_idx.find(pred);
-			if (it == rpo_idx.end()) continue;
+			const uint32_t pidx = rpo_idx[pred->Definition()];
+			if (pidx == kUndef) continue;
 			reachable_preds++;
-			if (it->second >= b) is_loop_header = true;
+			if (pidx >= b) is_loop_header = true;
 		}
 		if (is_loop_header || (any_clobber_in_shader && reachable_preds > 1u)) {
 			if (!active.empty()) stats.invalidations++;

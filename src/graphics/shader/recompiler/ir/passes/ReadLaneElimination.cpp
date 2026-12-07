@@ -422,6 +422,10 @@ private:
 class ExecSelectElider {
 public:
 	explicit ExecSelectElider(Program& program): m_program(program) {}
+	~ExecSelectElider() {
+		for (auto* b: m_program.blocks) b->SetDefinition(0u);
+		for (auto* inst: m_insts) inst->SetDefinition(0u, 0u);
+	}
 
 	ExecSelectElideStats Run() {
 		ExecSelectElideStats stats;
@@ -429,7 +433,12 @@ public:
 			stats.skipped = true;
 			return stats;
 		}
-		if (!BuildCfg() || !CollectInstructions()) {
+		if (!CollectInstructions()) {
+			stats.skipped = true;
+			return stats;
+		}
+		if (m_selects.empty()) return stats;
+		if (!BuildCfg()) {
 			stats.skipped = true;
 			return stats;
 		}
@@ -483,27 +492,37 @@ public:
 
 private:
 	// ----- CFG, dominators -----
+	[[nodiscard]] uint32_t BlockIndexOf(const Block* b) const {
+		if (b == nullptr) return UINT32_MAX;
+		const uint32_t d = b->Definition();
+		if (d == 0u || d > m_program.blocks.size() || m_program.blocks[d - 1u] != b) return UINT32_MAX;
+		return d - 1u;
+	}
+
 	bool BuildCfg() {
 		const auto count = m_program.blocks.size();
-		m_block_index.reserve(count);
 		for (size_t index = 0; index < count; index++) {
-			if (!m_block_index.emplace(m_program.blocks[index], static_cast<uint32_t>(index)).second) return false;
+			auto* b = m_program.blocks[index];
+			if (b->Definition() != 0u) return false;
+			b->SetDefinition(static_cast<uint32_t>(index + 1u));
 		}
 		// Reverse postorder from the entry block.
 		std::vector<uint32_t> postorder;
+		postorder.reserve(count);
 		std::vector<uint8_t>  seen(count, 0);
 		std::vector<std::pair<uint32_t, size_t>> stack;
+		stack.reserve(count);
 		stack.emplace_back(0u, 0u);
 		seen[0] = 1;
 		while (!stack.empty()) {
 			auto& [block, next] = stack.back();
 			const auto successors = m_program.blocks[block]->ImmSuccessors();
 			if (next < successors.size()) {
-				const auto found = m_block_index.find(successors[next++]);
-				if (found == m_block_index.end()) return false;
-				if (!seen[found->second]) {
-					seen[found->second] = 1;
-					stack.emplace_back(found->second, 0u);
+				const uint32_t succ_idx = BlockIndexOf(successors[next++]);
+				if (succ_idx == UINT32_MAX) return false;
+				if (!seen[succ_idx]) {
+					seen[succ_idx] = 1;
+					stack.emplace_back(succ_idx, 0u);
 				}
 			} else {
 				postorder.push_back(block);
@@ -530,10 +549,10 @@ private:
 				const auto block = m_rpo[order];
 				uint32_t   candidate = kUndefined;
 				for (auto* predecessor: m_program.blocks[block]->ImmPredecessors()) {
-					const auto found = m_block_index.find(predecessor);
-					if (found == m_block_index.end()) return false;
-					if (idom[found->second] == kUndefined) continue;
-					candidate = candidate == kUndefined ? found->second : intersect(candidate, found->second);
+					const uint32_t pred_idx = BlockIndexOf(predecessor);
+					if (pred_idx == UINT32_MAX) return false;
+					if (idom[pred_idx] == kUndefined) continue;
+					candidate = candidate == kUndefined ? pred_idx : intersect(candidate, pred_idx);
 				}
 				if (candidate == kUndefined) return false;
 				if (idom[block] != candidate) {
@@ -569,17 +588,24 @@ private:
 	[[nodiscard]] bool StrictlyDominates(uint32_t a, uint32_t b) const { return a != b && Dominates(a, b); }
 
 	bool CollectInstructions() {
+		size_t total = 0;
+		for (const auto* b: m_program.blocks) total += b->Instructions().size();
+		m_insts.reserve(total);
+		m_inst_block.reserve(total);
 		for (uint32_t block = 0; block < m_program.blocks.size(); block++) {
 			for (auto& inst: *m_program.blocks[block]) {
 				if (inst.GetOpcode() == ValueOpcode::Identity) return false; // run after RemoveIdentities
-				m_inst_id.emplace(&inst, static_cast<uint32_t>(m_insts.size()));
+				const uint32_t id = static_cast<uint32_t>(m_insts.size());
+				inst.SetDefinition(0u, id + 1u);
 				m_insts.push_back(&inst);
 				m_inst_block.push_back(block);
-				if (inst.GetOpcode() == ValueOpcode::SelectU32) m_selects.push_back(static_cast<uint32_t>(m_insts.size() - 1));
+				if (inst.GetOpcode() == ValueOpcode::SelectU32) m_selects.push_back(id);
 			}
 		}
-		m_dem.assign(m_insts.size(), Demand {});
-		m_queued.assign(m_insts.size(), 0);
+		if (!m_selects.empty()) {
+			m_dem.assign(m_insts.size(), Demand {});
+			m_queued.assign(m_insts.size(), 0);
+		}
 		return true;
 	}
 
@@ -592,8 +618,8 @@ private:
 		}
 		const auto* inst = value.TryInstruction();
 		if (inst == nullptr) return kNoValue;
-		const auto found = m_inst_id.find(inst);
-		return found == m_inst_id.end() ? kNoValue : found->second;
+		const uint32_t d = inst->Definition(0u);
+		return (d == 0u || d > m_insts.size() || m_insts[d - 1u] != inst) ? kNoValue : (d - 1u);
 	}
 	[[nodiscard]] bool IsInst(V value) const { return value < m_insts.size(); }
 
@@ -986,8 +1012,8 @@ private:
 			case ValueOpcode::Phi: {
 				const uint32_t block = m_inst_block[id];
 				for (size_t k = 0; k < inst.NumArgs(); k++) {
-					const auto pred = m_block_index.find(inst.PhiBlock(k));
-					const bool back = pred == m_block_index.end() || Dominates(block, pred->second);
+					const uint32_t pred_idx = BlockIndexOf(inst.PhiBlock(k));
+					const bool back = pred_idx == UINT32_MAX || Dominates(block, pred_idx);
 					Push(inst.Arg(k), back ? AcrossBackEdge(demand, block) : demand);
 				}
 				return;
@@ -1225,10 +1251,11 @@ private:
 			Push(block->condition, Top());
 			Push(block->indirect_target, Top());
 		}
+		std::vector<V> ids;
 		for (size_t index = m_rpo.size(); index-- > 0;) {
 			const auto* block = m_program.blocks[m_rpo[index]];
-			std::vector<V> ids;
-			for (const auto& inst: *block) ids.push_back(m_inst_id.at(&inst));
+			ids.clear();
+			for (const auto& inst: *block) ids.push_back(inst.Definition(0u) - 1u);
 			for (size_t k = ids.size(); k-- > 0;) Process(ids[k]);
 		}
 		const size_t limit = 64u * m_insts.size() + 1024u;
@@ -1251,12 +1278,10 @@ private:
 
 	Program&                                   m_program;
 	std::vector<StackRecord>                   m_stack_records;
-	std::unordered_map<const Block*, uint32_t> m_block_index;
 	std::vector<uint32_t>                      m_rpo;
 	std::vector<uint32_t>                      m_tin;
 	std::vector<uint32_t>                      m_tout;
 	std::vector<Inst*>                         m_insts;
-	std::unordered_map<const Inst*, uint32_t>  m_inst_id;
 	std::vector<uint32_t>                      m_inst_block;
 	std::vector<uint32_t>                      m_selects;
 	std::vector<V>                             m_rep;
