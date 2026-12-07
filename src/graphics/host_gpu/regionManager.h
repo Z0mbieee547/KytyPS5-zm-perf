@@ -3,6 +3,7 @@
 
 #include "common/assert.h"
 #include "common/profiler.h"
+#include "common/stallWatchdog.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 #include "graphics/host_gpu/renderer/perfCounters.h"
@@ -78,6 +79,10 @@ public:
 		const auto thread   = CurrentThread();
 		uint32_t   expected = 0u;
 		if (!m_state.compare_exchange_strong(expected, kWriteLock, std::memory_order_acquire, std::memory_order_relaxed)) {
+			Common::StallWatchdog::WaitScope stall_wait(
+			    m_perf_site == PerfLockSiteTextureCache ? Common::StallWatchdog::Doing::TextureCacheLock
+			                                            : Common::StallWatchdog::Doing::RegionLock,
+			    m_owner.load(std::memory_order_relaxed));
 			// Contended: visible in Tracy (another thread holds the region, e.g. across a protect).
 			KYTY_PROFILER_BLOCK("RegionLock::Wait");
 			// KYTY_TRACE_PERF: contended waits by thread kind (PERF locks); only this branch pays for it.

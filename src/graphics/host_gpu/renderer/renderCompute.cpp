@@ -1,4 +1,5 @@
 #include "common/slowFrame.h" // KYTY_TRACE_SLOW_FRAMES (diagnostic)
+#include "common/stallWatchdog.h"
 #include "graphics/presentation/streamlineDlss.h"
 #if defined(_WIN32)
 #include <windows.h>
@@ -958,6 +959,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	                        });
 	sub_timer.emplace(DispatchSub::Record);
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
+	Common::StallWatchdog::NoteComputeShader(program.shader_hash);
 	GpuCheckpoints::Mark(vk_buffer, program.shader_hash);
 	if (BarrierEveryCmdEnabled()) FullMemoryBarrier(vk_buffer);
 	if (GpuTimer::LabelsEnabled()) GpuTimer::LabelBegin(vk_buffer, 'c', program.shader_hash, 0);

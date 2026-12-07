@@ -21,6 +21,7 @@
 #include "common/logging/log.h"
 #include "common/onceValue.h"
 #include "common/profiler.h"
+#include "common/stallWatchdog.h"
 #include "common/startupTrace.h"
 #include "common/stringUtils.h"
 #include "common/workaroundHits.h"
@@ -4967,6 +4968,7 @@ struct BarCopyPool {
 			while (g == seen) {
 				_mm_pause();
 				if (std::chrono::steady_clock::now() >= until) {
+					Common::StallWatchdog::WaitScope stall_wait(Common::StallWatchdog::Doing::BufferGenWait, seen);
 					generation.wait(seen, std::memory_order_acquire);
 				}
 				g = generation.load(std::memory_order_acquire);

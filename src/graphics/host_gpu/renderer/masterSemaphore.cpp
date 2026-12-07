@@ -3,6 +3,8 @@
 #include "graphics/guest_gpu/command_processor/passCensus.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 
+#include "common/stallWatchdog.h"
+
 #include "common/assert.h"
 #include "common/onceValue.h"
 #include "common/debugCounters.h"
@@ -111,12 +113,17 @@ void MasterSemaphore::Wait(uint64_t tick) {
 
 	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::GpuWaits,
 	                                         Common::DebugCounters::Counter::GpuWaitNs);
-	const auto result = m_graphics.device.waitSemaphores(&wait_info, UINT64_MAX);
+	vk::Result result {};
+	{
+		Common::StallWatchdog::WaitScope stall_wait(Common::StallWatchdog::Doing::GpuFenceWait, tick);
+		result = m_graphics.device.waitSemaphores(&wait_info, UINT64_MAX);
+	}
 	PassCensus::t_wait_ns += static_cast<uint64_t>(
 	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - block_start).count()); // KYTY_TRACE_PASS_CENSUS
 	if (GpuTimer::Enabled() && GpuTimer::TimelineCpuActive()) GpuTimer::NoteCpuWait('f', block_start); // KYTY_TRACE_GPU_TIMELINE
 	if (result != vk::Result::eSuccess) {
 		std::fprintf(stderr, "waitSemaphores failed: %s\n", vk::to_string(result).c_str());
+		Common::StallWatchdog::DumpDeviceLostContext(tick);
 		GpuCheckpoints::Dump(m_graphics.queue);
 	}
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);

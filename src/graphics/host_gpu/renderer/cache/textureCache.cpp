@@ -16,6 +16,7 @@
 #include "common/logging/log.h"
 #include "common/onceValue.h"
 #include "common/profiler.h"
+#include "common/stallWatchdog.h"
 #include "common/startupTrace.h"
 #include "common/workaroundHits.h"
 #include "graphics/guest_gpu/gpu_format.h"
@@ -4585,6 +4586,7 @@ void TextureCache::FinishCpuRead(CpuReadServe& serve) {
 	if (!wait_inflight.empty()) {
 		lock.unlock();
 		std::unique_lock cv_lock {m_inflight_cv_mutex};
+		Common::StallWatchdog::WaitScope stall_wait(Common::StallWatchdog::Doing::TextureInflightWait, 0);
 		m_inflight_cv.wait(cv_lock, [&] {
 			return std::ranges::all_of(wait_inflight, [](const auto& flag) {
 				return !flag || flag->load(std::memory_order_acquire);

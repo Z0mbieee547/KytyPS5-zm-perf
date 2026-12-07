@@ -1,5 +1,6 @@
 #include "common/slowFrame.h" // KYTY_TRACE_SLOW_FRAMES (diagnostic)
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "common/stallWatchdog.h"
 #include "graphics/guest_gpu/stallWatch.h"
 #include "graphics/guest_gpu/chunkCensus.h"
 #include "graphics/guest_gpu/chunkLead.h"
@@ -670,6 +671,7 @@ GuestGpu::GuestGpu(RenderContext& renderer)
 	}
 	m_thread   = std::jthread(ThreadRun, this);
 	StallWatch::StartIfEnabled(); // KYTY_DIAG_STALL_WATCH (diagnostic)
+	Common::StallWatchdog::StartIfEnabled();
 }
 
 GuestGpu::~GuestGpu() {
@@ -681,6 +683,7 @@ void GuestGpu::Shutdown() {
 	if (m_shutdown_complete) {
 		return;
 	}
+	Common::StallWatchdog::Shutdown();
 	{
 		Common::LockGuard lock(m_queue_mutex);
 		m_accepting = false;

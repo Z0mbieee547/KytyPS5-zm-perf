@@ -3,6 +3,8 @@
 #include "graphics/host_gpu/gpuCheckpoints.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
+#include "common/stallWatchdog.h"
+
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/logging/log.h"
@@ -223,7 +225,9 @@ CommandScheduler::~CommandScheduler() {
 
 void CommandScheduler::Shutdown() {
 	{
-		std::unique_lock lock(m_operation_mutex);
+		auto lock = Common::StallWatchdog::ContendedUniqueLock(
+		    m_operation_mutex, Common::StallWatchdog::Doing::SchedulerOpsLock,
+		    Common::StallWatchdog::LockId::SchedulerOps);
 		if (m_operation_state == OperationState::Closed) {
 			return;
 		}
@@ -235,6 +239,7 @@ void CommandScheduler::Shutdown() {
 			return;
 		}
 		if (m_operation_state == OperationState::Draining) {
+			Common::StallWatchdog::WaitScope stall_wait(Common::StallWatchdog::Doing::SchedulerPriorityWait, 0);
 			m_operation_available.wait(
 			    lock, [this] { return m_operation_state == OperationState::Closed; });
 			return;
@@ -457,7 +462,9 @@ void CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&& ope
 void CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operation, bool priority) {
 	CheckActive();
 	EXIT_IF(!operation);
-	std::unique_lock lock(m_operation_mutex);
+	auto lock = Common::StallWatchdog::ContendedUniqueLock(
+	    m_operation_mutex, Common::StallWatchdog::Doing::SchedulerOpsLock,
+	    Common::StallWatchdog::LockId::SchedulerOps);
 	if (m_operation_state == OperationState::Open) {
 		auto& queue = priority ? m_priority_operations : m_pending_operations;
 		queue.push({std::move(operation), CurrentTick()});
@@ -474,6 +481,7 @@ void CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operation, 
 		return;
 	}
 	if (g_deferred_callback_scheduler != this) {
+		Common::StallWatchdog::WaitScope stall_wait(Common::StallWatchdog::Doing::SchedulerPriorityWait, 0);
 		m_operation_available.wait(lock,
 		                           [this] { return m_operation_state == OperationState::Closed; });
 	}
@@ -518,14 +526,20 @@ void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
 
 void CommandScheduler::DrainPriorityOperations() {
 	EXIT_IF(g_deferred_callback_scheduler == this);
-	std::unique_lock lock(m_operation_mutex);
+	auto lock = Common::StallWatchdog::ContendedUniqueLock(
+	    m_operation_mutex, Common::StallWatchdog::Doing::SchedulerOpsLock,
+	    Common::StallWatchdog::LockId::SchedulerOps);
+	if (m_priority_operations.empty() && !m_priority_active) return;
+	Common::StallWatchdog::WaitScope stall_wait(Common::StallWatchdog::Doing::SchedulerPriorityWait, 0);
 	m_operation_available.wait(
 	    lock, [this] { return m_priority_operations.empty() && !m_priority_active; });
 }
 
 void CommandScheduler::WaitPriorityOperations(uint64_t tick) {
 	EXIT_IF(g_deferred_callback_scheduler == this);
-	std::unique_lock lock(m_operation_mutex);
+	auto lock = Common::StallWatchdog::ContendedUniqueLock(
+	    m_operation_mutex, Common::StallWatchdog::Doing::SchedulerOpsLock,
+	    Common::StallWatchdog::LockId::SchedulerOps, tick);
 	const auto       done = [this, tick] {
         const bool active_before_or_at = m_priority_active && m_priority_active_tick <= tick;
         const bool queued_before_or_at =
@@ -536,6 +550,7 @@ void CommandScheduler::WaitPriorityOperations(uint64_t tick) {
 	// Blocked on a deferred priority operation (another thread's publish / callback): visible in Tracy.
 	KYTY_PROFILER_BLOCK("Scheduler::WaitPriorityOps");
 	SyncTimeline::WaitScope timeline(SyncTimeline::Site::PriorityOps, 0, 0, 0); // KYTY_TRACE_SYNC_TIMELINE
+	Common::StallWatchdog::WaitScope stall_wait(Common::StallWatchdog::Doing::SchedulerPriorityWait, tick);
 	m_operation_available.wait(lock, done);
 }
 
