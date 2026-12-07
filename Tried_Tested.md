@@ -3,9 +3,9 @@
 > **MANDATORY RULE FOR ALL SESSIONS:** Read this file before proposing or implementing any optimization or fix. Cross-reference the subsystem tag and target function(s) to see if a similar method was already tried, what references it affected, why it succeeded or failed, and what would have to be different for a new approach to succeed. Append or update an entry after every tested or reverted change.
 
 ## Golden Baseline Reference
-- **Current Stable Commit:** `3f1dddfb` (`stable-2026-12-05-v6.1`, identical source tree to `82b44907`)
+- **Current Stable Commit:** `stable-2026-12-07-v7` (code `c5f3086d`; prior baseline `3f1dddfb` / `stable-2026-12-05-v6.1`)
 - **Reference Hardware:** Intel Core Ultra 7 270K Plus (8P + 16E, 24 threads) | 32 GB RAM | NVIDIA GeForce RTX 5070 12 GB | Windows 11 | NVMe SSD
-- **Reference Benchmark (`154817.log`):** `73` frames >100 ms (`2.5%`), `0` `ErrorDeviceLost`, `0` `FATAL_FRAMES`, `0` `FAULT_PAGE`, clean DLSS 2x Frame Generation (~48-51 FPS native / ~97-102 FPS 2x FG in village).
+- **Reference Benchmark (`kyty-20261207-010303.log`):** `3,360` app frames / `5,157` presented (2x DLSS FG), `77` frames >100 ms (`2.29%`, vs `2.5%` on `154817.log`), `0` `ErrorDeviceLost`, `0` `FATAL_FRAMES`, `0` `FAULT_PAGE`, `0` `STALL_WATCHDOG` false positives.
 - **Subsystem Tags:** `[VMA]` `[VRAM]` `[BARRIER]` `[PIPELINE]` `[SPIRV]` `[WAVE32]` `[DLSS-FG]` `[SCHEDULER]` `[HOST-MEM]` `[SSD-CACHE]` `[THREADS]` `[KERNEL]` `[PGO]`
 
 ## Entry Template (Copy for Every New Experiment)
