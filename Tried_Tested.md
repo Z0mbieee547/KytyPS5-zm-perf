@@ -167,6 +167,21 @@
   - Warm gameplay (`kyty-20261207-015750.log`): `SHADER_REUSE_DISK` loaded `13,433` entries / `10,913` plans (`0` cache invalidation), `4,790/4,790` precompiled in driver cache, `3,960` app frames / `6,160` presented (2x DLSS FG), `0` `ErrorDeviceLost` / `FATAL_FRAMES` / `FAULT_PAGE`, clean exit.
 - **Root Cause / Design:** Eliminated per-iteration vector allocations in dominators, `O(N^2)` `RemoveUse` linear erases during DCE, hash-map pointer lookups in hot IR passes, and repeated ~100 ms `LoopBoundProof` BDD rebuilds per `(phi, compare, increment_block)` in `BoundedLoop`.
 - **Retry Condition:** Kept unconditionally; SPIR-V output is bit-identical.
+
+### [DLSS-SR] Opt-In NVIDIA Streamline DLSS Super Resolution & DLAA (`KYTY_DLSS_SR=1`) - `OPT-IN`
+- **Source / Commits:** `71f80b8c`, `99200ed2`, `59b01619`, `cd789784` (adapted from `gamingwithhomie/larp` `dlss.rs`, `iceboerg00/larp-amd` `798bcfd4` & `f381beea`, NVIDIA Streamline `v2.14.16` `sl_dlss.h`)
+- **Functions & Files:** `StreamlineDlss::TryEvaluateDlssSr` / `NoteFsr3PrepareInputs` / `TagFrameForPresent` / `InitBeforeVulkan` / `OnDeviceCreated` (`streamlineDlss.h/.cpp`), `TryCaptureFsr3ForStreamline` (`renderCompute.cpp`), `swapchain.cpp`, `performanceOverlay.cpp`
+- **All References Checked:** Audited all `StreamlineDlss::`, `TryCaptureFsr3ForStreamline`, `CommandRecorder::ReserveCall`/`CommitCall`, and `Swapchain::Record`/`Present` call sites; zero core GPU header struct layout edits; 14/14 built CTest suites passed; `--dlss-check` passed (`fg=1(2x,max_gen=5) | sr=1(Quality/DLAA)` on RTX 5070).
+- **Build / Cache Impact:** None (`KYTY_SHADER_REVISION` unchanged). When `KYTY_DLSS_SR=0` (default), takes the exact existing path with 0 extra allocations, barriers, or Streamline calls.
+- **Result (3-way A/B on Ghost of Yotei `1920x1080 -> 3840x2160` upscale -> `2560x1440` swapchain):**
+  - Run A (`kyty-20261207-023422.log`, `KYTY_DLSS_SR=0`, `DLSS_FG=1`): `2,880+` app frames / `4,210+` presented (`2x`), `0` errors — zero regression vs `stable-2026-12-07-v8`.
+  - Run B (`kyty-20261207-024408.log`, `KYTY_DLSS_SR=1` Quality, `DLSS_FG=0`): 4m00s clean run (`3,792+` frames), `0` `ErrorDeviceLost` / `FATAL` / `STREAMLINE[ERR]`.
+  - Run C (`kyty-20261207-030505.log`, `KYTY_DLSS_SR=1` Quality, `DLSS_FG=1`): 3m44s clean run (`3,600` app frames / `5,532` presented, locked `presented_last=2` 2x DLSS FG from frame `2160` through `3600`), `0` `ErrorDeviceLost` / `0xc0000374` / `FATAL` / `STREAMLINE[ERR]`, `171` >100 ms frame warnings (`4.75%`, higher than `~2.5%` FSR 3 baseline because 4K DLSS Transformer Preset K adds GPU/VRAM load on 12 GB RTX 5070).
+- **Root Cause / Key Engineering Lessons:**
+  - Enqueuing `slEvaluateFeature(kFeatureDLSS, ...)` as an async `CommandRecorder::ReserveCall`/`CommitCall` packet avoids both concurrent `VkCommandBuffer` recording (`ErrorDeviceLost` in `023750.log`) and per-frame synchronous drain stalls (`025705.log`).
+  - Serializing Streamline API calls across Render (SR) and Present (FG) threads with `sl_api_mutex` + FIFO `sr_tokens` queue eliminates `0xc0000374` heap corruption (`024830.log`), duplicate `slSetConstants` errors, and 1x FG fallback.
+- **Retry Condition:** Keep strictly opt-in (`KYTY_DLSS_SR=0` default). For 1080p -> 4K (50% scale) in Performance preset, `KYTY_DLSS_SR_MODE=performance` selects NVIDIA's faster Preset M instead of Preset K.
+
 ---
 
 ## Reverted & Do-Not-Re-Try Experiments (`REVERTED` / `DO NOT RE-TRY`)
