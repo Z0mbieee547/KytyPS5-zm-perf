@@ -145,6 +145,17 @@
 - **Root Cause:** KytyPS5 builds exclusively `VK_GEOMETRY_TYPE_TRIANGLES_KHR` BLASes, so `RayFlagSkipAABBsKHR` (`0x200`) safely enables the hardware triangle-only RT traversal fast path; guarding `ContextTlas != 0` before `OpConvertUToAccelerationStructureKHR` + `OpRayQueryInitializeKHR` prevents null-TLAS GPU faults while keeping `DoneBit`/`Dead` consistent so `OpRayQueryProceedKHR` never runs on uninitialized queries.
 - **Retry Condition:** Keep `KYTY_RT_SKIP_AABBS` opt-in (default OFF) until benchmarked with `presentmon-cli` under steady-state warm `.reuse` cache (without alternating `ENV_FINGERPRINT` between runs).
 
+
+### [DIAG] Zero-Cost Contended-Lock Stall Watchdog (`KYTY_STALL_WATCHDOG_S=15`) & `ErrorDeviceLost` Shader-Hash Recorder - `KEPT`
+- **Source / Commits:** `c5f3086d` (adapted from `gamingwithhomie/larp` `stall.rs` & `iceboerg00/larp-amd` `4157f797`)
+- **Functions & Files:** `Common::StallWatchdog` (`src/common/stallWatchdog.h/.cpp`), `TrackingSpinLock::lock` (`regionManager.h`), `MasterSemaphore::Wait` (`masterSemaphore.cpp`), `commandScheduler.cpp`, `bufferCache.cpp`, `textureCache.cpp`, `pipelineCache.cpp`, `renderCompute.cpp`, `renderDraw.cpp`, `swapchain.cpp`, `graphicsRun.cpp`, `tests/StallWatchdogTests.cpp`
+- **All References Checked:** Audited all lock & blocking-wait sites in `regionManager.h`, `commandScheduler.cpp`, `bufferCache.cpp`, `textureCache.cpp`, `pipelineCache.cpp`, `masterSemaphore.cpp`, plus `DebugPresentCount()` in `swapchain.cpp` and `GuestGpu::Shutdown()` in `graphicsRun.cpp`; confirmed zero core header struct layout edits. 13/13 CTest passed (including `stall_watchdog`).
+- **Build / Cache Impact:** Clean ThinLTO+PGO relink (`CMakeFiles\kyty_emulator.dir`, `lto_cache`, `common\CMakeFiles\common.dir` wiped). `KYTY_SHADER_REVISION` and shader cache untouched.
+- **Result (`kyty-20261207-005635.log`, `kyty-20261207-010303.log`):**
+  - Run 1 (`005635.log`, 2m11s, cold precompile): `1,800` app frames / `2,161` presented, `3` >100 ms frames (`0.17%`), `0` `ErrorDeviceLost` / `FATAL_FRAMES` / `FAULT_PAGE`. Watchdog fired once during >15 s cold shader precompile on splash `frame=1` (`STALL_WATCHDOG frame=1 stalled_ms=15011 last_cs=0x0 last_ps=0x0`), verifying live trigger behavior; `0` in-game stalls.
+  - Run 2 (`010303.log`, 2m44s, warm cache): `3,360` app frames / `5,157` presented (2x DLSS FG), `77` >100 ms frames (`2.29%` vs `2.5%` golden baseline -> 0 FPS overhead), `0` `STALL_WATCHDOG` false positives, `0` `ErrorDeviceLost` / `FATAL_FRAMES` / `FAULT_PAGE`, clean exit.
+- **Root Cause / Design:** `ContendedUniqueLock` and `TrackingSpinLock` only write thread-local `alignas(64)` atomic wait slots after `try_lock()` / CAS fails (zero atomic writes on uncontended hot paths); `NoteComputeShader`/`NotePixelShader` use relaxed atomic stores with no locks or allocations.
+- **Retry Condition:** Optional polish if desired: gate arming on `last_cs != 0 || last_ps != 0` (first actual 3D dispatch/draw) so >15 s cold shader precompile on splash `frame=1` never logs a benign precompile stall.
 ---
 
 ## Reverted & Do-Not-Re-Try Experiments (`REVERTED` / `DO NOT RE-TRY`)
