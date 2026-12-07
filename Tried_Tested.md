@@ -180,7 +180,9 @@
 - **Root Cause / Key Engineering Lessons:**
   - Enqueuing `slEvaluateFeature(kFeatureDLSS, ...)` as an async `CommandRecorder::ReserveCall`/`CommitCall` packet avoids both concurrent `VkCommandBuffer` recording (`ErrorDeviceLost` in `023750.log`) and per-frame synchronous drain stalls (`025705.log`).
   - Serializing Streamline API calls across Render (SR) and Present (FG) threads with `sl_api_mutex` + FIFO `sr_tokens` queue eliminates `0xc0000374` heap corruption (`024830.log`), duplicate `slSetConstants` errors, and 1x FG fallback.
-- **Retry Condition:** Keep strictly opt-in (`KYTY_DLSS_SR=0` default). For 1080p -> 4K (50% scale) in Performance preset, `KYTY_DLSS_SR_MODE=performance` selects NVIDIA's faster Preset M instead of Preset K.
+  - Launcher Display Settings (`76b33f60`): Moved `Render resolution` (`Dynamic`, `1080p`, `900p`, `720p`) out of Mods into Display Settings and added `DLSS Super Resolution` toggle (default OFF) + mode dropdown. Confirmed Ghost of Yotei unconditionally registers `3840x2160` flip buffers (`VIDEOOUT_REGISTER 3840x2160`) without querying `sceVideoOutGetOutputStatus`/`WQHD`.
+  - Mode comparison (`Quality` `032958.log` vs `Performance` `033341.log`, both 3m20s with 2x DLSS FG): `Performance` (Preset M) cut >100 ms warnings by 33% (`165` -> `110`, `5.09%` -> `3.27%`) and increased presented frames by +13% (`4,635` -> `5,256`), with `0` crashes/errors.
+- **Retry Condition:** Keep strictly opt-in (`KYTY_DLSS_SR=0` default). Best for image quality at 1080p or paired with `900p`/`720p` Render resolution for a net FPS gain; keep OFF for maximum FPS at 1080p.
 
 ---
 
