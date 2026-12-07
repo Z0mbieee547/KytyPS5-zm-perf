@@ -31,7 +31,6 @@
 #include <utility>
 #include <algorithm>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace Xbyak {
@@ -1211,8 +1210,6 @@ struct Program: ResourcePlan {
 	// The pair rule took it (ShaderRecompiler: 64 threads and 2048 or more code words); the emitter pairs what the
 	// read-lane pass planned.
 	bool                          pair_by_rule        = false;
-	std::unordered_set<const Inst*> wave32_own_bits_ors;
-	std::unordered_set<const Inst*> wave32_own_bits_alike;
 	CFG::FailureKind              cfg_failure_kind    = CFG::FailureKind::None;
 	std::string                   fallback_reason;
 	struct ScalarWrite { uint32_t pc; ScalarReg reg; Value value; };

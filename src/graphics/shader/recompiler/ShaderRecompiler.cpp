@@ -28,7 +28,6 @@
 #include "graphics/shader/recompiler/ir/passes/ShaderInfoCollection.h"
 #include "graphics/shader/recompiler/ir/passes/SrtTape.h"
 #include "graphics/shader/recompiler/ir/passes/SsaRewrite.h"
-#include "graphics/shader/recompiler/ir/passes/Wave32OwnBits.h"
 
 #include <algorithm>
 #include <array>
@@ -896,18 +895,6 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 	}
 	// Cleanup also exposes profitable folds by removing dead predicate consumers.
 	simplify();
-	if (IR::Wave32OwnBitsEnabled()) {
-		const auto own_bits = IR::AnalyzeWave32OwnBits(ir);
-		if (own_bits.proven_ors != 0u) {
-			static std::mutex                   s_own_bits_log_mutex;
-			static std::unordered_set<uint64_t> s_own_bits_logged;
-			std::lock_guard                     lock(s_own_bits_log_mutex);
-			if (s_own_bits_logged.insert(options.shader_hash).second) {
-				std::fprintf(stderr, "WAVE32_OWN_BITS hash=%016llx count=%u\n",
-				             static_cast<unsigned long long>(options.shader_hash), own_bits.proven_ors);
-			}
-		}
-	}
 	if (decoded.has_swap_pc) {
 		// Leaf returns are resolved CFG edges; native PC values must not escape into GPU data.
 		for (const auto* block: ir.blocks)

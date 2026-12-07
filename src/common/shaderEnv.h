@@ -69,7 +69,6 @@ inline constexpr const char* Names[] = {
     "KYTY_SHADER_LOOP_LIMIT_HASHES",
     // shaders.cpp: eCaptureStatisticsKHR on the listed pipelines (the only TRACE_ name here).
     "KYTY_TRACE_PIPELINE_STATS",
-    "KYTY_WAVE32_OWN_BITS",
     "KYTY_WORKAROUND_WATERFALL_POINTER_RECORD0",
 };
 

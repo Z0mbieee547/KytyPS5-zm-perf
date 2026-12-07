@@ -887,9 +887,6 @@ uint32_t EmitReadRealtimeClock(ValueEmitContext& ctx, const IR::Inst& inst) {
 }
 
 uint32_t EmitReadFirstLane(ValueEmitContext& ctx, const IR::Inst& inst) {
-	if (ctx.other_half == nullptr && ctx.state.program.wave32_own_bits_alike.contains(&inst)) {
-		return ctx.Arg(inst, 0);
-	}
 	const auto ballot = ctx.Ballot(inst.Arg(1));
 	const auto lane   = ctx.FirstLane(ballot);
 	return ctx.Shuffle(inst, 0, lane, true);
