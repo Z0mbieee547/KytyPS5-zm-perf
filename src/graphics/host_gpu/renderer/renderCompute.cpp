@@ -426,9 +426,20 @@ bool IsMvFmt(vk::Format f) {
 	return f == vk::Format::eR16G16Sfloat || f == vk::Format::eR16G16Snorm || f == vk::Format::eR32G32Sfloat;
 }
 
-void TryCaptureFsr3ForStreamline(RenderContext& ctx, vk::CommandBuffer cmd, const ShaderRecompiler::IR::CompiledShaderInfo& prog, const PreparedBindings& b) {
+bool IsColor4Fmt(vk::Format f) {
+	return f == vk::Format::eR8G8B8A8Unorm || f == vk::Format::eR8G8B8A8Srgb ||
+	       f == vk::Format::eB8G8R8A8Unorm || f == vk::Format::eA2B10G10R10UnormPack32 ||
+	       f == vk::Format::eR16G16B16A16Sfloat || f == vk::Format::eR32G32B32A32Sfloat;
+}
+
+bool IsSrColorFmt(vk::Format f) {
+	return IsColor4Fmt(f) || f == vk::Format::eB10G11R11UfloatPack32;
+}
+
+bool TryCaptureFsr3ForStreamline(RenderContext& ctx, vk::CommandBuffer cmd, const ShaderRecompiler::IR::CompiledShaderInfo& prog, const PreparedBindings& b) {
 	static uint64_t g_prep_h = 0, g_acc_h = 0;
-	static uint32_t g_prep_cb = 0, g_prep_d = 0, g_prep_mv = 0, g_acc_out = 0;
+	static uint32_t g_prep_cb = 0, g_prep_d = 0, g_prep_mv = 0, g_prep_col = UINT32_MAX;
+	static uint32_t g_acc_cb = UINT32_MAX, g_acc_out = 0, g_acc_col = UINT32_MAX, g_acc_exp = UINT32_MAX;
 	auto to_cb = [](const RawCbFsr3& r) {
 		StreamlineDlss::Fsr3Constants o {};
 		o.render_w = uint32_t(r.iRenderSize[0]); o.render_h = uint32_t(r.iRenderSize[1]);
@@ -437,7 +448,10 @@ void TryCaptureFsr3ForStreamline(RenderContext& ctx, vk::CommandBuffer cmd, cons
 		std::memcpy(o.jitter, r.fJitter, 8);
 		std::memcpy(o.mvec_scale, r.fMotionVectorScale, 8);
 		std::memcpy(o.mvec_jitter_cancel, r.fMvJitterCancel, 8);
-		o.tan_half_fov = r.fTanHalfFOV; o.valid = true;
+		o.tan_half_fov = r.fTanHalfFOV;
+		o.frame_index  = r.fFrameIndex;
+		o.delta_time   = r.fDeltaTime;
+		o.valid        = true;
 		return o;
 	};
 	if (g_prep_h != 0 && prog.shader_hash == g_prep_h) {
@@ -445,19 +459,37 @@ void TryCaptureFsr3ForStreamline(RenderContext& ctx, vk::CommandBuffer cmd, cons
 			const auto& bs = b.buffer_sources[g_prep_cb];
 			RawCbFsr3 r {};
 			if (SafeReadCbFsr3(bs.address, bs.size, r)) {
-				StreamlineDlss::NoteFsr3PrepareInputs(cmd, MakeSlAtt(ctx, b.images[g_prep_d]), MakeSlAtt(ctx, b.images[g_prep_mv]), to_cb(r));
+				const auto col_att = (g_prep_col < b.images.size()) ? MakeSlAtt(ctx, b.images[g_prep_col]) : StreamlineDlss::SceneAttachment {};
+				StreamlineDlss::NoteFsr3PrepareInputs(cmd, MakeSlAtt(ctx, b.images[g_prep_d]), MakeSlAtt(ctx, b.images[g_prep_mv]), col_att, to_cb(r));
 			}
 		}
-		return;
+		return false;
 	}
 	if (g_acc_h != 0 && prog.shader_hash == g_acc_h) {
-		if (g_acc_out < b.images.size()) StreamlineDlss::NoteFsr3HudlessColor(MakeSlAtt(ctx, b.images[g_acc_out]));
-		return;
+		if (g_acc_out < b.images.size()) {
+			const auto out_att = MakeSlAtt(ctx, b.images[g_acc_out]);
+			StreamlineDlss::NoteFsr3HudlessColor(out_att);
+			if (StreamlineDlss::SrActive()) {
+				const auto col_att = (g_acc_col < b.images.size()) ? MakeSlAtt(ctx, b.images[g_acc_col]) : StreamlineDlss::SceneAttachment {};
+				const auto exp_att = (g_acc_exp < b.images.size()) ? MakeSlAtt(ctx, b.images[g_acc_exp]) : StreamlineDlss::SceneAttachment {};
+				StreamlineDlss::Fsr3Constants cb_ov {};
+				const StreamlineDlss::Fsr3Constants* cb_ptr = nullptr;
+				if (g_acc_cb < b.buffer_sources.size()) {
+					RawCbFsr3 r {};
+					if (SafeReadCbFsr3(b.buffer_sources[g_acc_cb].address, b.buffer_sources[g_acc_cb].size, r)) {
+						cb_ov  = to_cb(r);
+						cb_ptr = &cb_ov;
+					}
+				}
+				return StreamlineDlss::TryEvaluateDlssSr(cmd, out_att, col_att, exp_att, cb_ptr);
+			}
+		}
+		return false;
 	}
-	if ((g_prep_h != 0 && g_acc_h != 0) || b.images.size() < 3u) return;
+	if ((g_prep_h != 0 && g_acc_h != 0) || b.images.size() < 3u) return false;
 	static uint64_t g_seen_non_fsr3[256] {};
 	const uint32_t seen_slot = static_cast<uint32_t>((prog.shader_hash ^ (prog.shader_hash >> 32)) & 255u);
-	if (g_seen_non_fsr3[seen_slot] == prog.shader_hash) return;
+	if (g_seen_non_fsr3[seen_slot] == prog.shader_hash) return false;
 
 	uint32_t cb_i = UINT32_MAX; RawCbFsr3 r {};
 	for (uint32_t i = 0; i < b.buffer_sources.size(); ++i) {
@@ -465,28 +497,49 @@ void TryCaptureFsr3ForStreamline(RenderContext& ctx, vk::CommandBuffer cmd, cons
 		if (!SafeReadCbFsr3(bs.address, bs.size, r)) continue;
 		if (LooksLikeCbFsr3(r)) { cb_i = i; break; }
 	}
-	if (cb_i == UINT32_MAX) { g_seen_non_fsr3[seen_slot] = prog.shader_hash; return; }
-	uint32_t d_i = UINT32_MAX, mv_i = UINT32_MAX, o_i = UINT32_MAX, rw = 0;
+	if (cb_i == UINT32_MAX) { g_seen_non_fsr3[seen_slot] = prog.shader_hash; return false; }
+	uint32_t d_i = UINT32_MAX, mv_i = UINT32_MAX, col_i = UINT32_MAX, exp_i = UINT32_MAX;
+	uint32_t o_i = UINT32_MAX, o_i_hdr3 = UINT32_MAX, rw = 0;
 	for (uint32_t i = 0; i < b.images.size() && i < prog.info.images.size(); ++i) {
 		if (!b.images[i].image_id) continue;
 		const auto& img = ctx.GetTextureCache().GetImage(b.images[i].image_id);
 		const bool wr = prog.info.images[i].written;
 		if (wr) ++rw;
-		const bool is_dep = img.info.IsDepth() || img.backing.format == vk::Format::eR32Sfloat || img.backing.format == vk::Format::eD32Sfloat || img.backing.format == vk::Format::eD32SfloatS8Uint;
-		if (!wr && is_dep && d_i == UINT32_MAX) d_i = i;
-		if (!wr && IsMvFmt(img.backing.format) && mv_i == UINT32_MAX) mv_i = i;
-		const bool is_color4 = (img.backing.format == vk::Format::eR8G8B8A8Unorm || img.backing.format == vk::Format::eR8G8B8A8Srgb || img.backing.format == vk::Format::eB8G8R8A8Unorm || img.backing.format == vk::Format::eA2B10G10R10UnormPack32 || img.backing.format == vk::Format::eR16G16B16A16Sfloat);
-		if (wr && is_color4 && img.backing.extent.width == uint32_t(r.iUpscaleSize[0]) && img.backing.extent.height == uint32_t(r.iUpscaleSize[1])) o_i = i;
+		const auto fmt = img.backing.format;
+		const uint32_t w = img.backing.extent.width;
+		const uint32_t h = img.backing.extent.height;
+		const bool is_dep = img.info.IsDepth() || fmt == vk::Format::eR32Sfloat || fmt == vk::Format::eD32Sfloat || fmt == vk::Format::eD32SfloatS8Uint;
+		if (!wr && is_dep && w >= uint32_t(r.iRenderSize[0]) && h >= uint32_t(r.iRenderSize[1]) && d_i == UINT32_MAX) d_i = i;
+		if (!wr && IsMvFmt(fmt) && w >= uint32_t(r.iRenderSize[0]) && h >= uint32_t(r.iRenderSize[1]) && mv_i == UINT32_MAX) mv_i = i;
+		const bool matches_render = ((w == uint32_t(r.iRenderSize[0]) && h == uint32_t(r.iRenderSize[1])) ||
+		                             (w == uint32_t(r.iMaxRender[0]) && h == uint32_t(r.iMaxRender[1])));
+		if (!wr && IsSrColorFmt(fmt) && matches_render && col_i == UINT32_MAX) col_i = i;
+		if (!wr && w == 1u && h == 1u && (fmt == vk::Format::eR32Sfloat || fmt == vk::Format::eR16Sfloat) && exp_i == UINT32_MAX) exp_i = i;
+		if (wr && IsColor4Fmt(fmt) && w == uint32_t(r.iUpscaleSize[0]) && h == uint32_t(r.iUpscaleSize[1])) o_i = i;
+		if (wr && fmt == vk::Format::eB10G11R11UfloatPack32 && w == uint32_t(r.iUpscaleSize[0]) && h == uint32_t(r.iUpscaleSize[1])) o_i_hdr3 = i;
 	}
+	if (o_i == UINT32_MAX) o_i = o_i_hdr3;
 	if (g_prep_h == 0 && d_i != UINT32_MAX && mv_i != UINT32_MAX && rw >= 4u) {
-		g_prep_h = prog.shader_hash; g_prep_cb = cb_i; g_prep_d = d_i; g_prep_mv = mv_i;
-		std::fprintf(stderr, "DLSS_FSR3_HOOK prepare_inputs: hash=0x%016llx cb=%u dep=%u mv=%u rw=%u\n", (unsigned long long)g_prep_h, cb_i, d_i, mv_i, rw);
-		StreamlineDlss::NoteFsr3PrepareInputs(cmd, MakeSlAtt(ctx, b.images[d_i]), MakeSlAtt(ctx, b.images[mv_i]), to_cb(r));
+		g_prep_h = prog.shader_hash; g_prep_cb = cb_i; g_prep_d = d_i; g_prep_mv = mv_i; g_prep_col = col_i;
+		std::fprintf(stderr, "DLSS_FSR3_HOOK prepare_inputs: hash=0x%016llx cb=%u dep=%u mv=%u col=%d rw=%u\n",
+		             (unsigned long long)g_prep_h, cb_i, d_i, mv_i, col_i == UINT32_MAX ? -1 : int(col_i), rw);
+		const auto col_att = (col_i != UINT32_MAX) ? MakeSlAtt(ctx, b.images[col_i]) : StreamlineDlss::SceneAttachment {};
+		StreamlineDlss::NoteFsr3PrepareInputs(cmd, MakeSlAtt(ctx, b.images[d_i]), MakeSlAtt(ctx, b.images[mv_i]), col_att, to_cb(r));
 	} else if (g_acc_h == 0 && rw == 3u && o_i != UINT32_MAX) {
-		g_acc_h = prog.shader_hash; g_acc_out = o_i;
-		std::fprintf(stderr, "DLSS_FSR3_HOOK accumulate: hash=0x%016llx out=%u rw=%u\n", (unsigned long long)g_acc_h, o_i, rw);
-		StreamlineDlss::NoteFsr3HudlessColor(MakeSlAtt(ctx, b.images[o_i]));
+		g_acc_h = prog.shader_hash; g_acc_cb = cb_i; g_acc_out = o_i; g_acc_col = col_i; g_acc_exp = exp_i;
+		std::fprintf(stderr, "DLSS_FSR3_HOOK accumulate: hash=0x%016llx cb=%u col=%d exp=%d out=%u rw=%u\n",
+		             (unsigned long long)g_acc_h, cb_i, col_i == UINT32_MAX ? -1 : int(col_i),
+		             exp_i == UINT32_MAX ? -1 : int(exp_i), o_i, rw);
+		const auto out_att = MakeSlAtt(ctx, b.images[o_i]);
+		StreamlineDlss::NoteFsr3HudlessColor(out_att);
+		if (StreamlineDlss::SrActive()) {
+			const auto col_att = (col_i != UINT32_MAX) ? MakeSlAtt(ctx, b.images[col_i]) : StreamlineDlss::SceneAttachment {};
+			const auto exp_att = (exp_i != UINT32_MAX) ? MakeSlAtt(ctx, b.images[exp_i]) : StreamlineDlss::SceneAttachment {};
+			const auto cb_ov   = to_cb(r);
+			return StreamlineDlss::TryEvaluateDlssSr(cmd, out_att, col_att, exp_att, &cb_ov);
+		}
 	}
+	return false;
 }
 } // namespace
 
@@ -710,7 +763,14 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
 	sub_timer.reset();
-	if (StreamlineDlss::Active()) [[unlikely]] TryCaptureFsr3ForStreamline(m_context, vk_buffer, program, bindings);
+	if (StreamlineDlss::Active()) [[unlikely]] {
+		if (TryCaptureFsr3ForStreamline(m_context, vk_buffer, program, bindings)) {
+			m_context.GetBufferCache().NoteCommandEmitted();
+			SetComputeAccessPending();
+			ResetBindings();
+			return;
+		}
+	}
 	bool has_storage_writes = bindings.shared_memory.buffer != nullptr ||
 	    HasShaderBufferWrites(input_info.stage);
 	has_storage_writes =
