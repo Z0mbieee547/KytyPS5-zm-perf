@@ -205,6 +205,17 @@
    "env": {
     "KYTY_DIAG_SKIP_CS_HASHES": "142383a7de1e5111,525a55d3242304c9,d96ad85984ac34b8,68beec32ff5a4bab,01025cd5c3102c4c,b629e5773956d33c,1dd50834d0980aa4,b74bf13aec182bfb"
    }
+  },
+  {
+   "key": "rtskip_aabbs",
+   "enabled": false,
+   "name": "RT Triangle-Only Fast Path (KYTY_RT_SKIP_AABBS=1; sets RayFlagSkipAABBsKHR 0x200 on ray queries)",
+   "title": "RT Triangle-Only Fast Path (Skip AABBs)",
+   "gain": "RT mode only (opt-in)",
+   "description": "Sets SPIR-V RayFlagSkipAABBsKHR (0x200) for faster hardware RT traversal (emulator setting, no game memory change). Note: only applies when the game's internal Graphics Mode is set to Ray Tracing (not needed in Performance mode); toggling it switches the shader cache key and triggers a one-time ~70s shader cache rebuild.",
+   "env": {
+    "KYTY_RT_SKIP_AABBS": "1"
+   }
   }
  ]
 }
