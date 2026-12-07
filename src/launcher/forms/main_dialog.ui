@@ -603,13 +603,43 @@
 <item><widget class="QComboBox" name="display_resolution"><property name="minimumSize"><size><width>240</width><height>40</height></size></property>
 <property name="maximumSize"><size><width>240</width><height>40</height></size></property>
 <property name="select" stdset="0"><bool>true</bool></property><property name="textStyle" stdset="0"><string notr="true">Body/Default</string></property></widget></item>
-<item><widget class="QLabel" name="row_resolution_description"><property name="text"><string>Size of the game image. Higher costs more GPU time.</string></property>
+<item><widget class="QLabel" name="row_resolution_description"><property name="text"><string>Display / output resolution. When DLSS Super Resolution is enabled, requests the matching PS5 output resolution to avoid extra scaling.</string></property>
 <property name="wordWrap"><bool>true</bool></property>
 <property name="textStyle" stdset="0"><string notr="true">Body/Description</string></property>
 <property name="tone" stdset="0"><string notr="true">secondary</string></property>
 </widget></item>
 </layout></item></layout></item>
 <item><widget class="QFrame" name="row_resolution_divider"><property name="divider" stdset="0"><bool>true</bool></property></widget></item>
+<item><layout class="QHBoxLayout" name="rowRenderResolution"><property name="spacing"><number>24</number></property><property name="topMargin"><number>12</number></property>
+<item alignment="Qt::AlignTop"><widget class="QLabel" name="rowRenderResolution_label"><property name="minimumSize"><size><width>280</width><height>0</height></size></property>
+<property name="maximumSize"><size><width>280</width><height>16777215</height></size></property><property name="text"><string>Render resolution</string></property><property name="textStyle" stdset="0"><string notr="true">Body/Strong</string></property></widget></item>
+<item><layout class="QVBoxLayout" name="rowRenderResolutionControl"><property name="spacing"><number>8</number></property>
+<item><widget class="QComboBox" name="display_render_resolution"><property name="minimumSize"><size><width>280</width><height>40</height></size></property><property name="maximumSize"><size><width>280</width><height>40</height></size></property><property name="select" stdset="0"><bool>true</bool></property><property name="textStyle" stdset="0"><string notr="true">Body/Default</string></property></widget></item>
+<item><widget class="QLabel" name="row_render_resolution_description"><property name="text"><string>Internal 3D render resolution before upscaling (replaces the Render 1080p/900p/720p mods). Lower gives more FPS; pair with DLSS Super Resolution.</string></property>
+<property name="wordWrap"><bool>true</bool></property><property name="textStyle" stdset="0"><string notr="true">Body/Description</string></property><property name="tone" stdset="0"><string notr="true">secondary</string></property>
+</widget></item>
+</layout></item></layout></item>
+<item><widget class="QFrame" name="row_render_resolution_divider"><property name="divider" stdset="0"><bool>true</bool></property></widget></item>
+<item><layout class="QHBoxLayout" name="rowDlssSr"><property name="spacing"><number>24</number></property><property name="topMargin"><number>12</number></property>
+<item alignment="Qt::AlignTop"><widget class="QLabel" name="rowDlssSr_label"><property name="minimumSize"><size><width>280</width><height>0</height></size></property>
+<property name="maximumSize"><size><width>280</width><height>16777215</height></size></property><property name="text"><string>DLSS Super Resolution</string></property><property name="textStyle" stdset="0"><string notr="true">Body/Strong</string></property></widget></item>
+<item><layout class="QVBoxLayout" name="rowDlssSrControl"><property name="spacing"><number>8</number></property>
+<item><widget class="QCheckBox" name="display_dlss_sr"><property name="toggle" stdset="0"><bool>true</bool></property></widget></item>
+<item><widget class="QLabel" name="row_dlss_sr_description"><property name="text"><string>Replaces the game's built-in FSR 3 upscaler with NVIDIA Streamline DLSS Super Resolution / DLAA (RTX GPUs). Default OFF.</string></property>
+<property name="wordWrap"><bool>true</bool></property><property name="textStyle" stdset="0"><string notr="true">Body/Description</string></property><property name="tone" stdset="0"><string notr="true">secondary</string></property>
+</widget></item>
+</layout></item></layout></item>
+<item><widget class="QFrame" name="row_dlss_sr_divider"><property name="divider" stdset="0"><bool>true</bool></property></widget></item>
+<item><layout class="QHBoxLayout" name="rowDlssSrMode"><property name="spacing"><number>24</number></property><property name="topMargin"><number>12</number></property>
+<item alignment="Qt::AlignTop"><widget class="QLabel" name="rowDlssSrMode_label"><property name="minimumSize"><size><width>280</width><height>0</height></size></property>
+<property name="maximumSize"><size><width>280</width><height>16777215</height></size></property><property name="text"><string>DLSS SR mode</string></property><property name="textStyle" stdset="0"><string notr="true">Body/Strong</string></property></widget></item>
+<item><layout class="QVBoxLayout" name="rowDlssSrModeControl"><property name="spacing"><number>8</number></property>
+<item><widget class="QComboBox" name="display_dlss_sr_mode"><property name="minimumSize"><size><width>240</width><height>40</height></size></property><property name="maximumSize"><size><width>240</width><height>40</height></size></property><property name="select" stdset="0"><bool>true</bool></property><property name="textStyle" stdset="0"><string notr="true">Body/Default</string></property></widget></item>
+<item><widget class="QLabel" name="row_dlss_sr_mode_description"><property name="text"><string>Quality for 1080p to 1440p, Performance for 1080p to 4K (faster Preset M), or DLAA when render equals output resolution.</string></property>
+<property name="wordWrap"><bool>true</bool></property><property name="textStyle" stdset="0"><string notr="true">Body/Description</string></property><property name="tone" stdset="0"><string notr="true">secondary</string></property>
+</widget></item>
+</layout></item></layout></item>
+<item><widget class="QFrame" name="row_dlss_sr_mode_divider"><property name="divider" stdset="0"><bool>true</bool></property></widget></item>
 <item><layout class="QHBoxLayout" name="rowFullscreen"><property name="spacing"><number>24</number></property><property name="topMargin"><number>12</number></property>
 <item alignment="Qt::AlignTop"><widget class="QLabel" name="rowFullscreen_label"><property name="minimumSize"><size><width>280</width><height>0</height></size></property>
 <property name="maximumSize"><size><width>280</width><height>16777215</height></size></property><property name="text"><string>Full screen</string></property><property name="textStyle" stdset="0"><string notr="true">Body/Strong</string></property></widget></item>
