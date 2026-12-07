@@ -6,6 +6,7 @@
 #include "common/envRead.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "common/stallWatchdog.h"
 #include "common/startupTrace.h"
 #include <optional>
 #include "common/threads.h"
@@ -1062,6 +1063,7 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 	TraceFrameTime(DebugPresentCount().fetch_add(1) + 1);
 	SyncTimeline::NoteFrame(DebugPresentCount().load()); // KYTY_TRACE_SYNC_TIMELINE
 	Common::StartupTrace::NoteFrame(DebugPresentCount().load()); // KYTY_TRACE_STARTUP
+	Common::StallWatchdog::OnPresent(DebugPresentCount().load(std::memory_order_relaxed));
 	if (DebugRtEnabled()) {
 		// Same numbering as the window title (blank frames included, first frame = 1).
 		const auto      n            = DebugPresentCount().load();
@@ -1236,6 +1238,7 @@ Presenter::Frame& Presenter::PrepareBlankFrame(uint32_t width, uint32_t height, 
 	Common::LockGuard render_lock(m_impl->renderer.GetMutex());
 	TraceFrameTime(DebugPresentCount().fetch_add(1) + 1);
 	SyncTimeline::NoteFrame(DebugPresentCount().load()); // KYTY_TRACE_SYNC_TIMELINE
+	Common::StallWatchdog::OnPresent(DebugPresentCount().load(std::memory_order_relaxed));
 	frame->Configure(m_impl->window.graphic_ctx, {width, height}, format);
 	vk::ClearColorValue clear {};
 	clear.float32[3] = opaque ? 1.0f : 0.0f;

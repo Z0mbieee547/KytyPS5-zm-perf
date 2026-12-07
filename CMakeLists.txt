@@ -588,6 +588,12 @@ add_executable(ray_query_flags_tests EXCLUDE_FROM_ALL
 target_link_libraries(ray_query_flags_tests common fmt::fmt Vulkan::Headers)
 target_include_directories(ray_query_flags_tests PRIVATE ${inc_headers} ${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/tracy/server)
 
+add_executable(stall_watchdog_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/StallWatchdogTests.cpp"
+)
+target_link_libraries(stall_watchdog_tests common)
+target_include_directories(stall_watchdog_tests PRIVATE ${inc_headers})
+
 add_executable(shader_vertex_metadata_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ShaderVertexMetadataTests.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/hostMemory.cpp"
@@ -833,6 +839,7 @@ if(BUILD_TESTING)
 	add_test(NAME pipeline_fast_first COMMAND $<TARGET_FILE:pipeline_fast_first_tests>)
 	add_test(NAME dominated_load_reuse COMMAND $<TARGET_FILE:dominated_load_reuse_tests>)
 	add_test(NAME ray_query_flags COMMAND $<TARGET_FILE:ray_query_flags_tests>)
+	add_test(NAME stall_watchdog COMMAND $<TARGET_FILE:stall_watchdog_tests>)
 	add_test(NAME shader_recompiler_compute COMMAND $<TARGET_FILE:shader_recompiler_compute_tests>)
 	add_test(NAME shader_recompiler_tessellation
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --tessellation-only)
@@ -910,6 +917,7 @@ if(BUILD_TESTING)
 		pipeline_fast_first_tests
 		dominated_load_reuse_tests
 		ray_query_flags_tests
+		stall_watchdog_tests
 		shader_recompiler_compute_tests
 		virtual_memory_allocation_tests
 		audio_out2_port_tests

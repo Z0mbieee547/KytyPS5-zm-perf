@@ -15,6 +15,7 @@
 #include "common/lookupMemo.h"
 #include "common/onceValue.h"
 #include "common/profiler.h"
+#include "common/stallWatchdog.h"
 #include "common/startupTrace.h"
 #include "common/tempSsdCache.h"
 #include "common/threads.h"
@@ -1087,7 +1088,9 @@ struct PipelineCache::ProgramCache {
 			auto retained = !source.calls.empty() ? std::make_unique<ShaderRecompiler::ShaderSource>(std::move(source)) : nullptr;
 			{
 				// The resolve thread reads `programs` from its own thread; the insert (which may rehash) excludes it.
-				std::unique_lock insert_lock(programs_mutex);
+				auto insert_lock = Common::StallWatchdog::ContendedUniqueLock(
+				    programs_mutex, Common::StallWatchdog::Doing::ProgramsLock,
+				    Common::StallWatchdog::LockId::Programs);
 				entry = programs.try_emplace(lookup_key, std::move(plan), std::move(retained)).first;
 				if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
 					entry->second.indirect_draw_resource_sgprs = IndirectDrawSgprsFeedResources(
@@ -1195,7 +1198,9 @@ struct PipelineCache::ProgramCache {
 					last_spirv_hash           = job.spirv_hash;
 					ChunkCensus::t_shaders++;
 					{
-						std::unique_lock append_lock(programs_mutex);
+						auto append_lock = Common::StallWatchdog::ContendedUniqueLock(
+						    programs_mutex, Common::StallWatchdog::Doing::ProgramsLock,
+						    Common::StallWatchdog::LockId::Programs);
 						entry->second.permutations.push_back(std::move(job.permutation));
 					}
 					pending_variants.erase(pending_it);
@@ -1309,7 +1314,9 @@ struct PipelineCache::ProgramCache {
 			    translated.has_value() ? std::move(*translated) : ShaderRecompiler::TranslateResult {},
 			    entry->second.specialization, push_data_cursor, entry->second.FunctionCode(),
 			    use_reused ? &reused : nullptr);
-			std::unique_lock append_lock(programs_mutex); // the resolve thread searches the list under it
+			auto append_lock = Common::StallWatchdog::ContendedUniqueLock(
+			    programs_mutex, Common::StallWatchdog::Doing::ProgramsLock,
+			    Common::StallWatchdog::LockId::Programs); // the resolve thread searches the list under it
 			entry->second.permutations.push_back(std::move(compiled));
 		}
 		if (use_reused) {
@@ -2130,7 +2137,9 @@ PipelineCache::~PipelineCache() {
 	// KYTY_PERF_TABLE_ASYNC: its workers first (they use the precompiler, the driver cache and the programs' modules);
 	// the pipelines they made that no draw took yet are destroyed with the others.
 	m_table_workers.reset();
-	const std::unique_lock pipelines_lock(m_pipelines_mutex);
+	const auto pipelines_lock = Common::StallWatchdog::ContendedUniqueLock(
+	    m_pipelines_mutex, Common::StallWatchdog::Doing::PipelineCacheLock,
+	    Common::StallWatchdog::LockId::PipelineCache);
 	for (auto& [key, job]: m_table_pending) {
 		if (job->done.load(std::memory_order_acquire) && !job->failed && job->pipeline != nullptr) {
 			m_graphics_pipelines.emplace(key, std::move(job->pipeline));
@@ -3106,7 +3115,9 @@ std::pair<PipelineCache::Pipeline*, PipelineCache::PipelineFind> PipelineCache::
 	if (!read_object) {
 		if (!pipelines_lock.try_lock()) return {nullptr, PipelineFind::Missing};
 	} else {
-		pipelines_lock.lock();
+		Common::StallWatchdog::ContendedLockDeferred(
+		    pipelines_lock, Common::StallWatchdog::Doing::PipelineCacheLock,
+		    Common::StallWatchdog::LockId::PipelineCache);
 	}
 	if (auto iter = m_graphics_pipelines.find(key); iter != m_graphics_pipelines.end()) {
 		auto* found = iter->second.get();
@@ -3428,7 +3439,9 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(
 	}
 
 	cached->last_used     = static_cast<uint32_t>(DebugPresentCount().load());
-	std::unique_lock pipelines_lock(m_pipelines_mutex);
+	auto pipelines_lock = Common::StallWatchdog::ContendedUniqueLock(
+	    m_pipelines_mutex, Common::StallWatchdog::Doing::PipelineCacheLock,
+	    Common::StallWatchdog::LockId::PipelineCache);
 	auto [iter, inserted] = m_graphics_pipelines.emplace(std::move(key), std::move(cached));
 	pipelines_lock.unlock();
 	EXIT_IF(!inserted);
@@ -3523,7 +3536,9 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineAsync(
 		stats.worker_ms += job.ms;
 		auto finished       = std::move(job.pipeline);
 		finished->last_used = static_cast<uint32_t>(DebugPresentCount().load());
-		std::unique_lock pipelines_lock(m_pipelines_mutex);
+		auto pipelines_lock = Common::StallWatchdog::ContendedUniqueLock(
+		    m_pipelines_mutex, Common::StallWatchdog::Doing::PipelineCacheLock,
+		    Common::StallWatchdog::LockId::PipelineCache);
 		m_table_pending.erase(pending);
 		auto [iter, inserted] = m_graphics_pipelines.emplace(std::move(key), std::move(finished));
 		pipelines_lock.unlock();
@@ -3566,7 +3581,9 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineAsync(
 		job->precompile.revision      = ShaderPrecompiler::Revision();
 	}
 	{
-		const std::unique_lock pipelines_lock(m_pipelines_mutex);
+		const auto pipelines_lock = Common::StallWatchdog::ContendedUniqueLock(
+		    m_pipelines_mutex, Common::StallWatchdog::Doing::PipelineCacheLock,
+		    Common::StallWatchdog::LockId::PipelineCache);
 		m_table_pending.emplace(std::move(key), job);
 	}
 	stats.queued++;

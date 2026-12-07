@@ -1,4 +1,5 @@
 #include "common/slowFrame.h" // KYTY_TRACE_SLOW_FRAMES (diagnostic)
+#include "common/stallWatchdog.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/gpuTimer.h"
 #include "graphics/host_gpu/renderer/drawCoverage.h" // KYTY_TRACE_TARGET_REPEAT
@@ -3459,7 +3460,10 @@ void RenderExecutor::CommitPreparedDraw(DrawPlan& plan) {
 	}
 	if (GpuCheckpoints::Enabled()) {
 		for (const auto& stage: vertex_stages) GpuCheckpoints::Mark(vk_buffer, stage.stage.program->shader_hash);
-		if (state.ps_active) GpuCheckpoints::Mark(vk_buffer, state.ps_input_info.stage.program->shader_hash);
+		if (state.ps_active) {
+			Common::StallWatchdog::NotePixelShader(state.ps_input_info.stage.program->shader_hash);
+			GpuCheckpoints::Mark(vk_buffer, state.ps_input_info.stage.program->shader_hash);
+		}
 	}
 	// KYTY_DIAG_SKIP_PS_HASHES=<hex,...> (logged APPROXIMATION): draws with a listed pixel
 	// shader are not issued (bisecting GPU faults); the first few name their vertex stages.
