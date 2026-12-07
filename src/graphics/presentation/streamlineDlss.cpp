@@ -340,6 +340,7 @@ struct State {
 	std::vector<std::string> req_dev_exts;
 
 	std::mutex      inputs_mutex;
+	std::mutex      sl_api_mutex; // Serializes non-thread-safe Streamline APIs across Render (SR) and Present (FG) threads.
 	SceneAttachment last_depth {};
 	SceneAttachment last_mvec {};
 	SceneAttachment last_fsr3_hudless {};
@@ -864,13 +865,23 @@ bool TryEvaluateDlssSr(vk::CommandBuffer cmd, const SceneAttachment& color_out,
 	opts.colorBuffersHDR = IsHdrColorVkFormat(color_in.format) ? kSlTrue : kSlFalse;
 	opts.useAutoExposure = (exposure.image == nullptr || exposure.view == nullptr) ? kSlTrue : kSlFalse;
 
-	bool resized = false;
-	if (!g_sl.sr_opts_applied || std::memcmp(&g_sl.last_sr_opts, &opts, sizeof(opts)) != 0) {
+	vk::MemoryBarrier pre_b {};
+	pre_b.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
+	pre_b.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+	cmd.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer, {}, 1, &pre_b, 0, nullptr, 0, nullptr);
+	// Flush CommandRecorder worker before slEvaluateFeature writes directly to VkCommandBuffer.
+	CommandRecorder::DrainBeforeDestroy();
+
+	int32_t  eval_res = -1;
+	uint32_t fidx     = 0u;
+	{
+		std::scoped_lock sl_lock(g_sl.sl_api_mutex);
+		bool resized = false;
+		if (!g_sl.sr_opts_applied || std::memcmp(&g_sl.last_sr_opts, &opts, sizeof(opts)) != 0) {
 		if (g_sl.sr_opts_applied &&
 		    (g_sl.last_sr_opts.outputWidth != opts.outputWidth || g_sl.last_sr_opts.outputHeight != opts.outputHeight)) {
 			resized = true;
 			if (g_sl.gfx_ctx != nullptr && g_sl.gfx_ctx->device != nullptr) {
-				CommandRecorder::DrainBeforeDestroy();
 				g_sl.gfx_ctx->queue_mutex.Lock();
 				(void)g_sl.gfx_ctx->device.waitIdle();
 				g_sl.gfx_ctx->queue_mutex.Unlock();
@@ -888,7 +899,7 @@ bool TryEvaluateDlssSr(vk::CommandBuffer cmd, const SceneAttachment& color_out,
 		g_sl.last_sr_opts = opts; g_sl.sr_opts_applied = true;
 	}
 
-	const uint32_t fidx  = ++g_sl.frame_index;
+	fidx = ++g_sl.frame_index;
 	void*          token = nullptr;
 	if (g_sl.slGetNewFrameToken(&token, &fidx) != 0 || token == nullptr) return false;
 	g_sl.sr_token = token; g_sl.sr_token_pending_present = true;
@@ -922,14 +933,8 @@ bool TryEvaluateDlssSr(vk::CommandBuffer cmd, const SceneAttachment& color_out,
 	add_local(mvec,      kBufMotionVectors,      ren_w, ren_h);
 	if (exposure.image != nullptr && exposure.view != nullptr) add_local(exposure, kBufExposure, exposure.width, exposure.height);
 
-	vk::MemoryBarrier pre_b {};
-	pre_b.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
-	pre_b.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
-	cmd.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer, {}, 1, &pre_b, 0, nullptr, 0, nullptr);
-
-	// Flush CommandRecorder worker before slEvaluateFeature writes directly to VkCommandBuffer.
-	CommandRecorder::DrainBeforeDestroy();
-	const int32_t eval_res = g_sl.slEvaluateFeature(kFeatureDlss, token, eval_inputs.data(), 1u + tag_count, static_cast<VkCommandBuffer>(cmd));
+		eval_res = g_sl.slEvaluateFeature(kFeatureDlss, token, eval_inputs.data(), 1u + tag_count, static_cast<VkCommandBuffer>(cmd));
+	}
 
 	vk::MemoryBarrier post_b {};
 	post_b.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
@@ -979,11 +984,14 @@ void NoteMotionVectors(const SceneAttachment& mvec) {
 void TagFrameForPresent(vk::CommandBuffer cmd, const SceneAttachment& hudless_color, vk::Extent2D swapchain_extent) {
 	if (!g_sl.active || g_sl.slGetNewFrameToken == nullptr || g_sl.slDLSSGSetOptions == nullptr) return;
 
-	uint32_t fidx  = g_sl.frame_index;
-	void*    token = nullptr;
+	std::scoped_lock sl_lock(g_sl.sl_api_mutex);
+	uint32_t fidx            = g_sl.frame_index;
+	void*    token           = nullptr;
+	bool     reused_sr_token = false;
 	if (g_sl.sr_token_pending_present && g_sl.sr_token != nullptr) {
 		token = g_sl.sr_token;
 		g_sl.sr_token_pending_present = false;
+		reused_sr_token = true;
 	} else {
 		fidx = ++g_sl.frame_index;
 		if (g_sl.slGetNewFrameToken(&token, &fidx) != 0 || token == nullptr) return;
@@ -1014,8 +1022,10 @@ void TagFrameForPresent(vk::CommandBuffer cmd, const SceneAttachment& hudless_co
 	(void)fsr3_hudless;
 	const SceneAttachment& chosen_hudless = hudless_color;
 	SlViewportHandle vp {};
-	const SlConstants consts = BuildSlConstants(cb, swapchain_extent.width, swapchain_extent.height, fidx == 1u);
-	(void)g_sl.slSetConstants(&consts, token, &vp);
+	if (!reused_sr_token) {
+		const SlConstants consts = BuildSlConstants(cb, swapchain_extent.width, swapchain_extent.height, fidx == 1u);
+		(void)g_sl.slSetConstants(&consts, token, &vp);
+	}
 
 	std::array<SlResource, 4>    resources {};
 	std::array<SlResourceTag, 4> tags {};
@@ -1092,6 +1102,7 @@ void TagFrameForPresent(vk::CommandBuffer cmd, const SceneAttachment& hudless_co
 
 void OnAfterPresent() {
 	if (!g_sl.active || g_sl.slDLSSGGetState == nullptr) return;
+	std::scoped_lock sl_lock(g_sl.sl_api_mutex);
 	SlViewportHandle vp {};
 	SlDlssgOptions   opts = g_sl.opts_applied ? g_sl.last_opts : SlDlssgOptions {};
 	if (!g_sl.opts_applied) {
@@ -1138,6 +1149,8 @@ void OnAfterPresent() {
 }
 
 void ShutdownBeforeSwapchain() {
+	CommandRecorder::DrainBeforeDestroy();
+	std::scoped_lock sl_lock(g_sl.sl_api_mutex);
 	if (g_sl.active && g_sl.frame_index > 0u && g_sl.slDLSSGSetOptions != nullptr) {
 		SlViewportHandle vp {};
 		SlDlssgOptions   off {};
@@ -1145,7 +1158,6 @@ void ShutdownBeforeSwapchain() {
 		(void)g_sl.slDLSSGSetOptions(&vp, &off);
 	}
 	if (g_sl.gfx_ctx != nullptr && g_sl.gfx_ctx->device != nullptr) {
-		CommandRecorder::DrainBeforeDestroy();
 		g_sl.gfx_ctx->queue_mutex.Lock();
 		(void)g_sl.gfx_ctx->device.waitIdle();
 		g_sl.gfx_ctx->queue_mutex.Unlock();
