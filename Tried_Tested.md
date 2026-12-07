@@ -237,15 +237,13 @@
 - **Result:** Deleting both `CMakeFiles\kyty_emulator.dir` AND `lto_cache` fixed the crash immediately. Windowed PresentMon with DLSS FG inflates `MsBetweenPresents` via DWM (always benchmark fullscreen).
 - **Root Cause:** Incremental ThinLTO cache does not always invalidate ABI offset shifts across all translation units.
 - **Retry Condition:** Always wipe both `CMakeFiles\kyty_emulator.dir` and `lto_cache` after any core header struct edit.
-### [WAVE32] REVERTED Own-Bits Scalarized SubgroupOrU32 IR Pass (KYTY_WAVE32_OWN_BITS=1) - REVERTED
-- **Source / Commits:** Applied 2315df8c (modeled on gamingwithhomie/larp own_bits.rs & iceboerg00/larp-amd 2c939d16)
-- **Functions & Files:** AnalyzeWave32OwnBits (src/graphics/shader/recompiler/ir/passes/Wave32OwnBits.h/.cpp), ShaderRecompiler.cpp, ShaderInfoCollection.cpp, SpirvEmitter.cpp, spirvEmitterFlow.cpp, ShaderIR.h, src/common/shaderEnv.h, 	ests/Wave32OwnBitsTests.cpp
-- **All References Checked:** SubgroupOrU32, WAVE64_PAIR, WavePairPlanned, EliminateReadLane, EmitReadFirstLane, lane_count, Common::ShaderEnv::Names[]. 12/12 CTest passed (including 5/5 wave32_own_bits unit tests).
-- **Build / Cache Impact:** Registered in src/common/shaderEnv.h (separate cache key when toggled; requires clean ThinLTO relink of kyty_emulator.dir + lto_cache due to IR::Program fields).
-- **Result (kyty-ab-ownbits-0.log vs kyty-ab-ownbits-1.log):**
-  - =0: 5,880 app frames / 9,262 presented,   errors, 110 >100 ms stalls (1.87%),   WAVE32_OWN_BITS matches.
-  - =1: 6,840 app frames / 10,945 presented,   errors, 165 >100 ms stalls (2.41%, cold precompile of 21,912 jobs on new cache key), **  WAVE32_OWN_BITS matches** across all 4,832 compute + 8,611 graphics stages.
-- **Root Cause:** In KytyPS5, 64-thread compute shaders >= 2048 words (including tiled light/cull shaders) are already matched by WavePairPlanned (WAVE64_PAIR ... paired barrier (rule)), which passes 
-ewrite_reductions = false to EliminateReadLane (ShaderRecompiler.cpp:891) so SubgroupOrU32 is never synthesized for them; on non-paired shaders, the game's RDNA2 scalarized light loops either don't lower to a 32-bit SubgroupOrU32 DPP reduction or use a different loop/mask shape.
-- **Retry Condition:** To actually hit Ghost of Yotei's light/cull shaders, either (a) run EliminateReadLane reduction matching (or a dedicated raw DPP/ballot-OR recognizer) *before* WavePairPlanned suppresses 
-ewrite_reductions, or (b) dump/inspect the exact IR of the village lighting compute shaders (WAVE64_PAIR hashes) to match their actual RDNA2 bit-walk pattern. Keep KYTY_WAVE32_OWN_BITS default OFF ( ).
+### [WAVE32] Opt-In Own-Bits Scalarized `SubgroupOrU32` IR Pass (`KYTY_WAVE32_OWN_BITS=1`) - `REVERTED`
+- **Source / Commits:** Applied `2315df8c` (modeled on `gamingwithhomie/larp` `own_bits.rs` & `iceboerg00/larp-amd` `2c939d16`) | Reverted `bab2a29c`
+- **Functions & Files:** `AnalyzeWave32OwnBits` (`src/graphics/shader/recompiler/ir/passes/Wave32OwnBits.h/.cpp`), `ShaderRecompiler.cpp`, `ShaderInfoCollection.cpp`, `SpirvEmitter.cpp`, `spirvEmitterFlow.cpp`, `ShaderIR.h`, `src/common/shaderEnv.h`, `tests/Wave32OwnBitsTests.cpp`
+- **All References Checked:** `SubgroupOrU32`, `WAVE64_PAIR`, `WavePairPlanned`, `EliminateReadLane`, `EmitReadFirstLane`, `lane_count`, `Common::ShaderEnv::Names[]`. 12/12 CTest passed (including 5/5 `wave32_own_bits` unit tests).
+- **Build / Cache Impact:** Registered in `src/common/shaderEnv.h` (separate cache key; triggered cold precompile of 21,912 jobs). Required clean ThinLTO relink (`CMakeFiles\kyty_emulator.dir` + `lto_cache`) on apply and revert.
+- **Result (`kyty-ab-ownbits-0.log` vs `kyty-ab-ownbits-1.log`):**
+  - `=0`: `5,880` app frames / `9,262` presented, `0` errors, `110` >100 ms stalls (`1.87%`).
+  - `=1`: `6,840` app frames / `10,945` presented, `0` errors, `165` >100 ms stalls (`2.41%`, cold precompile), **`0` `WAVE32_OWN_BITS` matches** across all `4,832` compute + `8,611` graphics stages.
+- **Root Cause:** In KytyPS5, 64-thread compute shaders >= 2048 words (including tiled light/cull shaders) are already matched by `WavePairPlanned` (`WAVE64_PAIR ... paired barrier (rule)`), which passes `rewrite_reductions = false` to `EliminateReadLane` (`ShaderRecompiler.cpp:891`) so `SubgroupOrU32` is never synthesized for them; on non-paired shaders, the game's RDNA2 scalarized light loops did not lower to a 32-bit `SubgroupOrU32` DPP reduction.
+- **Retry Condition:** Only retry after dumping/inspecting the IR of actual `WAVE64_PAIR` lighting compute shaders and running own-bits recognition before `WavePairPlanned` disables `rewrite_reductions` (without polluting `shaderEnv.h` on `=0`).
