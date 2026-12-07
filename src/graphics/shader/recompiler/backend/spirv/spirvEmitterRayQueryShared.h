@@ -1,6 +1,7 @@
 #ifndef KYTY_GRAPHICS_SHADER_RECOMPILER_BACKEND_SPIRV_SPIRVEMITTERRAYQUERYSHARED_H_
 #define KYTY_GRAPHICS_SHADER_RECOMPILER_BACKEND_SPIRV_SPIRVEMITTERRAYQUERYSHARED_H_
 
+#include "common/shaderEnv.h"
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h"
 
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
@@ -37,6 +38,16 @@ constexpr uint32_t RayFlagNoOpaque            = 0x2;
 constexpr uint32_t RayFlagCullBackFacing      = 0x10;
 constexpr uint32_t RayFlagCullFrontFacing     = 0x20;
 constexpr uint32_t RayFlagCullNoOpaque        = 0x80;
+constexpr uint32_t RayFlagSkipAABBs           = 0x200;
+
+inline bool RayQuerySkipAABBsEnabled() {
+	const char* value = Common::ShaderEnv::Read("KYTY_RT_SKIP_AABBS");
+	return value != nullptr && value[0] != '\0' && value[0] != '0';
+}
+
+inline uint32_t RayQuerySkipAABBsFlag() {
+	return RayQuerySkipAABBsEnabled() ? RayFlagSkipAABBs : 0u;
+}
 
 struct LaneVariables {
 	uint32_t query   = 0;

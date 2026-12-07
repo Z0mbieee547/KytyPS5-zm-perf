@@ -796,10 +796,13 @@ uint32_t EmitRayQueryInit(ValueEmitContext& ctx, const IR::Inst& inst) {
 	lane_ok = LogicalAnd(s, lane_ok,
 	                     Binary(s, spv::OpFOrdGreaterThanEqual, b, ray[6], ConstantF32Value(s, 0.0f)));
 	const auto traversal = Select(s, u, LogicalAnd(s, native, exec), U32(s, TraversalBit), U32(s, 0));
-	Store(s, lane.state, Or(s, traversal, Select(s, u, lane_ok, U32(s, 0), U32(s, DoneBit))));
+	Store(s, lane.state, Or(s, traversal, U32(s, DoneBit)));
 	ClearKeys(s, lane);
 	EmitIfCondition(s, lane_ok, [&] {
-		const auto tlas = LoadAddressU64(s, AddressPlus(s, context, ContextTlas));
+		const auto tlas    = LoadAddressU64(s, AddressPlus(s, context, ContextTlas));
+		const auto tlas_ok = Binary(s, spv::OpINotEqual, b, tlas, ConstantU64(s, 0));
+		EmitIfCondition(s, tlas_ok, [&] {
+			Store(s, lane.state, traversal);
 		Store(s, lane.nodes, LoadAddressU64(s, AddressPlus(s, context, ContextInstanceNodes)));
 		Store(s, lane.slots, LoadAddressU64(s, AddressPlus(s, context, ContextSlots)));
 		Store(s, lane.base, LoadAddressU64(s, AddressPlus(s, context, ContextInstanceBase)));
@@ -814,26 +817,30 @@ uint32_t EmitRayQueryInit(ValueEmitContext& ctx, const IR::Inst& inst) {
 		const auto direction = s.builder.AllocateId();
 		s.builder.AddFunction(spv::OpCompositeConstruct, TypeF32Vector(s, 3), direction, ray[3],
 		                      ray[4], ray[5]);
-		const uint32_t facing  = (variant & IR::RayQueryInitBothFacings) != 0 ? 0u : RayFlagCullBackFacing;
-		const uint32_t opacity = geometry_opacity ? RayFlagNoOpaque : opaque_only ? RayFlagCullNoOpaque : 0u;
-		const auto&    cull    = inst.Arg(12);
-		const auto&    flip    = inst.Arg(13);
-		const bool     always  = facing == 0 || (cull.IsImmediate() && cull.U1());
-		const bool     fixed   = facing == 0 || (flip.IsImmediate() && !flip.U1());
-		const auto     culled  = fixed ? U32(s, facing)
-		                               : Select(s, u, ctx.Arg(inst, 13), U32(s, RayFlagCullFrontFacing), U32(s, facing));
-		uint32_t       flags   = 0;
+		const uint32_t skip_aabbs = RayQuerySkipAABBsFlag();
+		const uint32_t facing     = (variant & IR::RayQueryInitBothFacings) != 0 ? 0u : RayFlagCullBackFacing;
+		const uint32_t opacity    = geometry_opacity ? RayFlagNoOpaque : opaque_only ? RayFlagCullNoOpaque : 0u;
+		const auto&    cull       = inst.Arg(12);
+		const auto&    flip       = inst.Arg(13);
+		const bool     always     = facing == 0 || (cull.IsImmediate() && cull.U1());
+		const bool     fixed      = facing == 0 || (flip.IsImmediate() && !flip.U1());
+		const auto     culled     = fixed ? U32(s, facing)
+		                                  : Select(s, u, ctx.Arg(inst, 13), U32(s, RayFlagCullFrontFacing), U32(s, facing));
+		uint32_t       flags      = 0;
 		if ((variant & IR::RayQueryInitAllCandidates) != 0) {
-			flags = U32(s, RayFlagNoOpaque);
+			flags = U32(s, RayFlagNoOpaque | skip_aabbs);
 		} else if (always && fixed) {
-			flags = Select(s, u, alpha_off, U32(s, facing | RayFlagOpaque), U32(s, facing | opacity));
+			flags = Select(s, u, alpha_off, U32(s, facing | RayFlagOpaque | skip_aabbs),
+			               U32(s, facing | opacity | skip_aabbs));
 		} else {
 			const auto lane_facing = always ? culled : Select(s, u, ctx.Arg(inst, 12), culled, U32(s, 0));
-			flags = Or(s, lane_facing, Select(s, u, alpha_off, U32(s, RayFlagOpaque), U32(s, opacity)));
+			flags = Or(s, lane_facing,
+			           Select(s, u, alpha_off, U32(s, RayFlagOpaque | skip_aabbs), U32(s, opacity | skip_aabbs)));
 		}
 		s.builder.AddFunction(spv::OpRayQueryInitializeKHR, lane.query, structure, flags,
 		                      And(s, ray[7], 0xffu), origin, ConstantF32Value(s, 0.0f), direction,
 		                      ray[6]);
+		});
 	});
 	return served;
 }
@@ -996,8 +1003,11 @@ uint32_t EmitRayQueryValid(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto address = ContextAddress(s);
 	const auto present = Binary(s, spv::OpINotEqual, TypeBool(s), address, ConstantU64(s, 0));
 	return EmitValueOrDefaultIfCondition(s, present, TypeBool(s), ConstantBool(s, false), [&] {
-		return Binary(s, spv::OpINotEqual, TypeBool(s), LoadContext(s, address, ContextValid, TypeU32(s), 4),
-		              ConstantU32(s, 0));
+		const auto valid   = Binary(s, spv::OpINotEqual, TypeBool(s), LoadContext(s, address, ContextValid, TypeU32(s), 4),
+		                            ConstantU32(s, 0));
+		const auto tlas_ok = Binary(s, spv::OpINotEqual, TypeBool(s), LoadContext(s, address, ContextTlas, TypeU64(s), 8),
+		                            ConstantU64(s, 0));
+		return Binary(s, spv::OpLogicalAnd, TypeBool(s), valid, tlas_ok);
 	});
 }
 
@@ -1024,13 +1034,16 @@ void EmitRayQueryInitialize(ValueEmitContext& ctx, const IR::Inst& inst) {
 			                      ray[first], ray[first + 1], ray[first + 2]);
 			return result;
 		};
-		const auto structure = Unary(s, spv::OpConvertUToAccelerationStructureKHR,
-		                             s.builder.Type(spv::OpTypeAccelerationStructureKHR),
-		                             LoadContext(s, ContextAddress(s), ContextTlas, TypeU64(s), 8));
-		s.builder.AddFunction(spv::OpRayQueryInitializeKHR, RayQuery(s), structure,
-		                      ConstantU32(s, 0),
-		                      Select(s, TypeU32(s), traced, ctx.Arg(inst, 7), ConstantU32(s, 0)),
-		                      vector(0), zero, vector(3), ray[6]);
+		const auto tlas    = LoadContext(s, ContextAddress(s), ContextTlas, TypeU64(s), 8);
+		const auto tlas_ok = Binary(s, spv::OpINotEqual, b, tlas, ConstantU64(s, 0));
+		EmitIfCondition(s, tlas_ok, [&] {
+			const auto structure = Unary(s, spv::OpConvertUToAccelerationStructureKHR,
+			                             s.builder.Type(spv::OpTypeAccelerationStructureKHR), tlas);
+			s.builder.AddFunction(spv::OpRayQueryInitializeKHR, RayQuery(s), structure,
+			                      ConstantU32(s, RayQuerySkipAABBsFlag()),
+			                      Select(s, TypeU32(s), traced, ctx.Arg(inst, 7), ConstantU32(s, 0)),
+			                      vector(0), zero, vector(3), ray[6]);
+		});
 	});
 }
 

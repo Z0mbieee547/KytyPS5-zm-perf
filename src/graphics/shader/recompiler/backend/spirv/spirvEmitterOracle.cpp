@@ -150,7 +150,9 @@ void InitializeOracleVariables(EmitterState& s) {
 	const auto context = Load(s, wide, entry);
 	const auto present = Binary(s, spv::OpINotEqual, b, context, ConstantU64(s, 0));
 	const auto valid   = EmitValueOrDefaultIfCondition(s, present, b, ConstantBool(s, false), [&] {
-		return Binary(s, spv::OpINotEqual, b, LoadAddressU32(s, AddressPlus(s, context, ContextValid)), U32(s, 0));
+		const auto ctx_valid = Binary(s, spv::OpINotEqual, b, LoadAddressU32(s, AddressPlus(s, context, ContextValid)), U32(s, 0));
+		const auto tlas_ok   = Binary(s, spv::OpINotEqual, b, LoadAddressU64(s, AddressPlus(s, context, ContextTlas)), ConstantU64(s, 0));
+		return LogicalAnd(s, ctx_valid, tlas_ok);
 	});
 	Store(s, s.oracle.valid, Select(s, u, valid, U32(s, 1), U32(s, 0)));
 	Store(s, s.oracle.context, context);
@@ -242,15 +244,18 @@ uint32_t EmitBvhOracle(ValueEmitContext& ctx, const IR::Inst& inst) {
 		c.drained = LogicalAnd(s, at_again, LogicalNot(s, BitSet(s, before, Active)));
 		c.top     = LogicalOr(s, c.start, c.resume);
 		EmitIfCondition(s, c.start, [&] {
-			auto traced = Binary(s, spv::OpFOrdGreaterThanEqual, b, c.extent, ConstantF32Value(s, 0.0f));
+			const auto tlas = Load(s, wide, s.oracle.tlas);
+			auto traced = LogicalAnd(s, Binary(s, spv::OpINotEqual, b, tlas, ConstantU64(s, 0)),
+			                         Binary(s, spv::OpFOrdGreaterThanEqual, b, c.extent, ConstantF32Value(s, 0.0f)));
 			for (uint32_t i = 0; i < 6; i++) {
 				traced = LogicalAnd(s, traced, Finite(s, parts[i]));
 			}
 			Store(s, vars.state, Select(s, u, traced, U32(s, Active), U32(s, Active | Dead)));
 			EmitIfCondition(s, traced, [&] {
 				const auto structure = Unary(s, spv::OpConvertUToAccelerationStructureKHR,
-				                             s.builder.Type(spv::OpTypeAccelerationStructureKHR), Load(s, wide, s.oracle.tlas));
-				s.builder.AddFunction(spv::OpRayQueryInitializeKHR, lane.query, structure, U32(s, RayFlagNoOpaque),
+				                             s.builder.Type(spv::OpTypeAccelerationStructureKHR), tlas);
+				s.builder.AddFunction(spv::OpRayQueryInitializeKHR, lane.query, structure,
+				                      U32(s, RayFlagNoOpaque | RayQuerySkipAABBsFlag()),
 				                      U32(s, 0xffu), c.origin, ConstantF32Value(s, 0.0f), c.direction, c.extent);
 			});
 		});

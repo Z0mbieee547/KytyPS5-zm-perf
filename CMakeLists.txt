@@ -581,6 +581,13 @@ add_executable(dominated_load_reuse_tests EXCLUDE_FROM_ALL
 target_link_libraries(dominated_load_reuse_tests common)
 target_include_directories(dominated_load_reuse_tests PRIVATE ${inc_headers})
 
+add_executable(ray_query_flags_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/RayQueryFlagsTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/backend/spirv/SpirvBuilder.cpp"
+)
+target_link_libraries(ray_query_flags_tests common fmt::fmt Vulkan::Headers)
+target_include_directories(ray_query_flags_tests PRIVATE ${inc_headers} ${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/tracy/server)
+
 add_executable(shader_vertex_metadata_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ShaderVertexMetadataTests.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/hostMemory.cpp"
@@ -825,6 +832,7 @@ if(BUILD_TESTING)
 	add_test(NAME http_uri_parse COMMAND $<TARGET_FILE:http_uri_parse_tests>)
 	add_test(NAME pipeline_fast_first COMMAND $<TARGET_FILE:pipeline_fast_first_tests>)
 	add_test(NAME dominated_load_reuse COMMAND $<TARGET_FILE:dominated_load_reuse_tests>)
+	add_test(NAME ray_query_flags COMMAND $<TARGET_FILE:ray_query_flags_tests>)
 	add_test(NAME shader_recompiler_compute COMMAND $<TARGET_FILE:shader_recompiler_compute_tests>)
 	add_test(NAME shader_recompiler_tessellation
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --tessellation-only)
@@ -901,6 +909,7 @@ if(BUILD_TESTING)
 		sync_on_address_tests
 		pipeline_fast_first_tests
 		dominated_load_reuse_tests
+		ray_query_flags_tests
 		shader_recompiler_compute_tests
 		virtual_memory_allocation_tests
 		audio_out2_port_tests
