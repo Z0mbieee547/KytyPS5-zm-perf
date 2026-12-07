@@ -131,6 +131,22 @@
 - **Retry Condition:** N/A (active in baseline).
 ---
 
+### [SPIRV] Opt-In `RayFlagSkipAABBsKHR` (`0x200`) + Null-TLAS Guard (`KYTY_RT_SKIP_AABBS=1`) - `OPT-IN`
+- **Source / Commits:** `13e6453d` (adapted from `gamingwithhomie/larp` `rayquery.rs` & `iceboerg00/larp-amd` `67fafdba`)
+- **Functions & Files:** `RayQuerySkipAABBsFlag` (`spirvEmitterRayQueryShared.h`), `InitializeOracleVariables` / `EmitBvhOracle` (`spirvEmitterOracle.cpp`), `EmitRayQueryInit` / `EmitRayQueryValid` / `EmitRayQueryInitialize` (`spirvEmitterRayQuery.cpp`), `src/common/shaderEnv.h`, `tests/RayQueryFlagsTests.cpp`
+- **All References Checked:** Verified ALL `vk::AccelerationStructureGeometryKHR` sites in `src/graphics/host_gpu/renderer/rayTracingSlots.cpp` (`TriangleGeometry` line 286, `run_blas` line 1456, `CommitCall` line 1487; zero AABB/procedural BLASes in `src/`); audited all 3 `spv::OpRayQueryInitializeKHR` call sites + `RayQueryTraversal.cpp` (`1243`, `1348`) + `Refill` (`DoneBit` guard). 12/12 CTest passed (including `ray_query_flags`).
+- **Build / Cache Impact:** Registered in `src/common/shaderEnv.h` without an `EnvDefaults` entry: when unset (default OFF), `ENV_FINGERPRINT` stays `046ecd41962c292e` (`set=6`, warm cache intact). Setting `KYTY_RT_SKIP_AABBS=1` hashes `cc4c7650e86ba187` (`set=7`) and resets the single `PPSA26344.reuse` file on each fingerprint switch (~70 s background re-translation).
+- **Result (`kyty-20261207-000255.log`, `001058.log`, `001540.log`, `001941.log`):**
+  - RTGI ON, unset (`000255.log`): `2,160` app frames, `0` >100 ms stalls (`0.0%`), `0` `ErrorDeviceLost` / `FATAL_FRAMES` / `FAULT_PAGE` (DLSS FG stays in 1x waiting mode under game's internal RT graphics mode).
+  - RTGI ON, `KYTY_RT_SKIP_AABBS=1` (`001058.log`): `2,040` app frames, `0` >100 ms stalls (`0.0%`), `0` `ErrorDeviceLost` / `FATAL_FRAMES` / `FAULT_PAGE`.
+  - RTGI OFF, unset (`001540.log`): `2,520` app frames, `0` >100 ms stalls (`0.0%`), `0` errors (0 regression vs `3f1dddfb` baseline).
+  - RTGI OFF, `KYTY_RT_SKIP_AABBS=1` (`001941.log`): `3,480` app frames / `5,369` presented (2x DLSS FG), `111` >100 ms stalls (`3.19%`, during 73 s `.reuse` rebuild from alternating env fingerprint), `0` errors.
+  - Note: Toggling the game's internal Ray Tracing mode mid-session (`235349.log`) hit a pre-existing host `0xC0000005` at `0xffffffffffffffff` (`runtimeLinker.cpp:789`); launching directly with RT mode saved was 100% stable across all runs.
+- **Root Cause:** KytyPS5 builds exclusively `VK_GEOMETRY_TYPE_TRIANGLES_KHR` BLASes, so `RayFlagSkipAABBsKHR` (`0x200`) safely enables the hardware triangle-only RT traversal fast path; guarding `ContextTlas != 0` before `OpConvertUToAccelerationStructureKHR` + `OpRayQueryInitializeKHR` prevents null-TLAS GPU faults while keeping `DoneBit`/`Dead` consistent so `OpRayQueryProceedKHR` never runs on uninitialized queries.
+- **Retry Condition:** Keep `KYTY_RT_SKIP_AABBS` opt-in (default OFF) until benchmarked with `presentmon-cli` under steady-state warm `.reuse` cache (without alternating `ENV_FINGERPRINT` between runs).
+
+---
+
 ## Reverted & Do-Not-Re-Try Experiments (`REVERTED` / `DO NOT RE-TRY`)
 
 ### [VMA] Dedicated 16 MiB Small-Texture VMA Pool (`KYTY_VMA_SMALL_IMAGE_POOL`) - `REVERTED`
