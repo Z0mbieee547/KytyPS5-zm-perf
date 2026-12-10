@@ -97,6 +97,118 @@ If **Apply Recommended Settings** already runs smoothly, you don't need to chang
 | `KYTY_PERF_DIRECT_RANGES` | `1` | Direct GPU range tracking for lower CPU overhead (`0` disables). |
 | `KYTY_SCHEDULER_POP_NO_WAIT` | `0` | Opt-in non-sleeping scheduler pop (`1` enables). |
 
+## Building from Source
+
+Clone the repository **with all submodules**:
+
+```bash
+git clone --recursive https://github.com/Z0mbieee547/KytyPS5-zm-perf.git
+cd KytyPS5-zm-perf
+```
+
+> [!TIP]
+> Building the `launcher` target automatically builds both the launcher and `kyty_emulator`. Install outputs are placed into `_Build/<platform>/install/`.
+
+### Windows (x64)
+
+**Prerequisites**
+- **Visual Studio 2022 / Build Tools** with the **Desktop development with C++** workload and **C++ Clang Compiler for Windows (`clang-cl`)**.
+- **CMake** (3.24+), **Ninja**, and **Git**.
+- **Qt 6** (`6.10.3` recommended, `win64_msvc2022_64`). Set `Qt6_DIR` to your Qt CMake directory (e.g., `C:\Qt\6.10.3\msvc2022_64\lib\cmake\Qt6`).
+- **glslang** (`glslangValidator` on `PATH`) — install via [Vulkan SDK](https://vulkan.lunarg.com/) or `vcpkg`:
+  ```bat
+  vcpkg install glslang[tools,opt]:x64-windows
+  ```
+
+**Configure, Build & Install** (from an **x64 Native Tools Command Prompt for VS**, or after running `vcvars64.bat`):
+
+```bat
+cmake -S . -B _Build/windows ^
+  -G Ninja ^
+  -DCMAKE_BUILD_TYPE=Release ^
+  -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON ^
+  -DCMAKE_C_COMPILER=clang-cl ^
+  -DCMAKE_CXX_COMPILER=clang-cl ^
+  -DCMAKE_PREFIX_PATH="%Qt6_DIR%"
+
+cmake --build _Build/windows --target launcher --parallel
+cmake --install _Build/windows --prefix _Build/windows/install
+```
+
+Run `_Build\windows\install\launcher.exe` (and optionally run `Get-NVIDIA-DLSS.cmd` for RTX 40/50 DLSS Frame Generation).
+
+### macOS (x86_64 / Apple Silicon via Rosetta 2)
+
+**Prerequisites**
+- **Xcode** (with Command Line Tools selected via `xcode-select`).
+- **Homebrew** dependencies:
+  ```bash
+  brew install cmake ninja glslang
+  ```
+- **Qt 6** (`6.10.3` recommended, `clang_64`). Export `QT_ROOT_DIR` to your Qt prefix (e.g., `~/Qt/6.10.3/macos`).
+- **MoltenVK** (required at runtime for Vulkan on macOS; download `MoltenVK-macos.tar` from [KhronosGroup/MoltenVK](https://github.com/KhronosGroup/MoltenVK/releases) or install via `brew install molten-vk`).
+
+**Configure, Build & Install** (targets `x86_64` — runs natively on Intel Macs and via Rosetta 2 on Apple Silicon):
+
+```bash
+cmake -S . -B _Build/macos \
+  -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON \
+  -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+  -DCMAKE_C_COMPILER=clang \
+  -DCMAKE_CXX_COMPILER=clang++ \
+  -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR"
+
+cmake --build _Build/macos --target launcher --parallel
+cmake --install _Build/macos --prefix _Build/macos/install
+```
+
+**Bundle MoltenVK** into `_Build/macos/install/KytyPS5.app`:
+
+```bash
+mkdir -p _Build/macos/install/KytyPS5.app/Contents/Frameworks
+cp /path/to/libMoltenVK.dylib _Build/macos/install/libMoltenVK.dylib
+cp /path/to/libMoltenVK.dylib _Build/macos/install/KytyPS5.app/Contents/Frameworks/libMoltenVK.dylib
+codesign --force --sign - --timestamp=none _Build/macos/install/libMoltenVK.dylib
+codesign --force --sign - --timestamp=none _Build/macos/install/KytyPS5.app
+```
+
+Open `_Build/macos/install/KytyPS5.app`.
+
+### Linux (x86_64)
+
+**Prerequisites (Ubuntu 24.04 / Debian)**
+
+```bash
+sudo apt-get update
+sudo apt-get install --no-install-recommends -y \
+  clang lld cmake ninja-build pkg-config glslang-tools \
+  libasound2-dev libdbus-1-dev libgl1-mesa-dev libpulse-dev \
+  libudev-dev libwayland-dev libx11-dev libxcursor-dev \
+  libxext-dev libxfixes-dev libxi-dev libxkbcommon-dev \
+  libxrandr-dev libxss-dev libxtst-dev wayland-protocols
+```
+
+- **Qt 6** (`6.10.3` recommended, `linux_gcc_64`). Set `Qt6_DIR` to your Qt CMake directory (e.g., `~/Qt/6.10.3/gcc_64/lib/cmake/Qt6`).
+
+**Configure, Build & Install**:
+
+```bash
+cmake -S . -B _Build/linux \
+  -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON \
+  -DCMAKE_C_COMPILER=clang \
+  -DCMAKE_CXX_COMPILER=clang++ \
+  -DCMAKE_PREFIX_PATH="$Qt6_DIR"
+
+cmake --build _Build/linux --target launcher --parallel
+cmake --install _Build/linux --prefix _Build/linux/install
+```
+
+Launch with `./_Build/linux/install/kyty_launcher`.
+
 ## Credits
 
 - Based on [Kyty](https://github.com/InoriRus/Kyty) by **InoriRus** and [KytyPS5](https://github.com/KytyPS5/KytyPS5).
