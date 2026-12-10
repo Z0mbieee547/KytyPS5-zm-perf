@@ -34,6 +34,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -1284,19 +1285,56 @@ public:
 	[[nodiscard]] const std::map<uint64_t, AllocatedBlock>& GetPhysicalBlocks() const {
 		return m_physical;
 	}
-	[[nodiscard]] const std::vector<AllocatedBlock>& GetMappings() const { return m_mappings; }
+	[[nodiscard]] const std::map<uint64_t, AllocatedBlock>& GetMappings() const {
+		return m_mappings;
+	}
 
 private:
+	struct HostRangeKey {
+		uint64_t host_vaddr;
+		uint64_t host_size;
+		bool     operator==(const HostRangeKey& other) const = default;
+	};
+
+	struct HostRangeKeyHash {
+		size_t operator()(const HostRangeKey& key) const noexcept {
+			return std::hash<uint64_t> {}(key.host_vaddr) ^
+			       (std::hash<uint64_t> {}(key.host_size) * 0x9e3779b97f4a7c15ULL);
+		}
+	};
+
+	void IncHostRef(uint64_t host_vaddr, uint64_t host_size) {
+		if (host_vaddr != 0 && host_size != 0) {
+			++m_host_refcounts[HostRangeKey {host_vaddr, host_size}];
+		}
+	}
+
+	bool DecHostRef(uint64_t host_vaddr, uint64_t host_size) {
+		if (host_vaddr == 0 || host_size == 0) {
+			return false;
+		}
+		auto it = m_host_refcounts.find(HostRangeKey {host_vaddr, host_size});
+		if (it == m_host_refcounts.end()) {
+			return true;
+		}
+		if (--it->second == 0) {
+			m_host_refcounts.erase(it);
+			return true;
+		}
+		return false;
+	}
+
 	static void RemoveFreeRange(std::map<uint64_t, uint64_t>& ranges, uint64_t start,
 	                            uint64_t size);
 	static void AddFreeRange(std::map<uint64_t, uint64_t>& ranges, uint64_t start, uint64_t size);
 	void        ReclaimAutomatic(uint64_t start, uint64_t size);
 
-	std::map<uint64_t, AllocatedBlock> m_physical;
-	std::map<uint64_t, uint64_t>       m_free;
-	std::map<uint64_t, uint64_t>       m_automatic_free;
-	std::vector<AllocatedBlock>        m_mappings;
-	Common::Mutex                      m_mutex;
+	std::map<uint64_t, AllocatedBlock>                          m_physical;
+	std::map<uint64_t, uint64_t>                                m_free;
+	std::map<uint64_t, uint64_t>                                m_automatic_free;
+	std::map<uint64_t, AllocatedBlock>                          m_mappings;
+	std::unordered_map<HostRangeKey, uint32_t, HostRangeKeyHash> m_host_refcounts;
+	Common::Mutex                                               m_mutex;
 };
 
 class FlexibleMemory {
@@ -2295,7 +2333,8 @@ void RegisterCallbacks(callback_func_t alloc_func, callback_func_t free_func) {
 	g_free_callback  = free_func;
 
 	g_physical_memory->GetMutex().Lock();
-	for (const auto& b: g_physical_memory->GetMappings()) {
+	for (const auto& [vaddr_key, b]: g_physical_memory->GetMappings()) {
+		(void)vaddr_key;
 		if (b.map_vaddr != 0 && b.map_size != 0) {
 			g_alloc_callback(b.map_vaddr, b.map_size);
 		}
@@ -2498,7 +2537,8 @@ void PhysicalMemory::ReclaimAutomatic(uint64_t start, uint64_t size) {
 		automatic = true;
 	}
 	if (automatic) {
-		for (const auto& mapping: m_mappings) {
+		for (const auto& [vaddr_key, mapping]: m_mappings) {
+			(void)vaddr_key;
 			const auto first = std::max(start, mapping.start_addr);
 			const auto last  = std::min(end, mapping.start_addr + mapping.size);
 			if (first < last) {
@@ -2647,7 +2687,12 @@ bool PhysicalMemory::Map(uint64_t vaddr, uint64_t phys_addr, size_t len, int pro
 	mapping.gpu_mode       = gpu_mode;
 	mapping.memory_type    = memory_type;
 	CopyVirtualRangeName(mapping.name, name);
-	m_mappings.push_back(mapping);
+	auto [inserted_it, inserted] = m_mappings.emplace(mapping.map_vaddr, mapping);
+	if (!inserted) {
+		DecHostRef(inserted_it->second.host_vaddr, inserted_it->second.host_size);
+		inserted_it->second = mapping;
+	}
+	IncHostRef(mapping.host_vaddr, mapping.host_size);
 	if (has_automatic) {
 		RemoveFreeRange(m_automatic_free, phys_addr, len);
 	}
@@ -2759,56 +2804,52 @@ bool PhysicalMemory::Unmap(uint64_t vaddr, uint64_t size, GpuAccessMode* gpu_mod
 		*host_vaddr_to_release = 0;
 	}
 
-	auto set_host_release_if_last = [this, host_vaddr_to_release](uint64_t host_vaddr,
-	                                                              uint64_t host_size) {
-		if (host_vaddr_to_release == nullptr || host_vaddr == 0 || host_size == 0) {
-			return;
-		}
-		const bool still_mapped = std::any_of(
-		    m_mappings.begin(), m_mappings.end(), [host_vaddr, host_size](const auto& block) {
-			    return block.host_vaddr == host_vaddr && block.host_size == host_size;
-		    });
-		if (!still_mapped) {
-			*host_vaddr_to_release = host_vaddr;
-		}
-	};
-
-	for (size_t index = 0; index < m_mappings.size(); ++index) {
-		auto& b = m_mappings[index];
-		if (vaddr < b.map_vaddr || vaddr >= b.map_vaddr + b.map_size ||
-		    size > b.map_vaddr + b.map_size - vaddr) {
-			continue;
-		}
-		*gpu_mode             = b.gpu_mode;
-		const auto phys_addr  = b.start_addr + vaddr - b.map_vaddr;
-		const auto host_vaddr = b.host_vaddr;
-		const auto host_size  = b.host_size;
-		if (vaddr == b.map_vaddr && size == b.map_size) {
-			m_mappings.erase(m_mappings.begin() + static_cast<std::ptrdiff_t>(index));
-			set_host_release_if_last(host_vaddr, host_size);
-		} else if (vaddr > b.map_vaddr && vaddr + size < b.map_vaddr + b.map_size) {
-			AllocatedBlock right = b;
-			right.start_addr += (vaddr + size) - b.map_vaddr;
-			right.size      = b.map_vaddr + b.map_size - (vaddr + size);
-			right.map_size  = right.size;
-			right.map_vaddr = vaddr + size;
-			b.size     = vaddr - b.map_vaddr;
-			b.map_size = b.size;
-			m_mappings.push_back(right);
-		} else if (vaddr == b.map_vaddr) {
-			b.start_addr += size;
-			b.size -= size;
-			b.map_vaddr += size;
-			b.map_size -= size;
-		} else {
-			b.size     = vaddr - b.map_vaddr;
-			b.map_size = b.size;
-		}
-		ReclaimAutomatic(phys_addr, size);
-		return true;
+	auto it = m_mappings.upper_bound(vaddr);
+	if (it == m_mappings.begin()) {
+		return false;
+	}
+	--it;
+	auto& b = it->second;
+	if (vaddr < b.map_vaddr || vaddr >= b.map_vaddr + b.map_size ||
+	    size > b.map_vaddr + b.map_size - vaddr) {
+		return false;
 	}
 
-	return false;
+	*gpu_mode             = b.gpu_mode;
+	const auto phys_addr  = b.start_addr + vaddr - b.map_vaddr;
+	const auto host_vaddr = b.host_vaddr;
+	const auto host_size  = b.host_size;
+	if (vaddr == b.map_vaddr && size == b.map_size) {
+		m_mappings.erase(it);
+		if (DecHostRef(host_vaddr, host_size) && host_vaddr_to_release != nullptr &&
+		    host_vaddr != 0 && host_size != 0) {
+			*host_vaddr_to_release = host_vaddr;
+		}
+	} else if (vaddr > b.map_vaddr && vaddr + size < b.map_vaddr + b.map_size) {
+		AllocatedBlock right = b;
+		right.start_addr += (vaddr + size) - b.map_vaddr;
+		right.size      = b.map_vaddr + b.map_size - (vaddr + size);
+		right.map_size  = right.size;
+		right.map_vaddr = vaddr + size;
+		b.size          = vaddr - b.map_vaddr;
+		b.map_size      = b.size;
+		m_mappings.emplace_hint(std::next(it), right.map_vaddr, right);
+		IncHostRef(right.host_vaddr, right.host_size);
+	} else if (vaddr == b.map_vaddr) {
+		auto  node = m_mappings.extract(it);
+		auto& nb   = node.mapped();
+		nb.start_addr += size;
+		nb.size -= size;
+		nb.map_vaddr += size;
+		nb.map_size -= size;
+		node.key() = nb.map_vaddr;
+		m_mappings.insert(std::move(node));
+	} else {
+		b.size     = vaddr - b.map_vaddr;
+		b.map_size = b.size;
+	}
+	ReclaimAutomatic(phys_addr, size);
+	return true;
 }
 
 void PhysicalMemory::ProtectMapping(uint64_t vaddr, uint64_t size, int prot,
@@ -2818,22 +2859,37 @@ void PhysicalMemory::ProtectMapping(uint64_t vaddr, uint64_t size, int prot,
 		return;
 	}
 
-	const auto                  end = vaddr + size;
-	std::vector<AllocatedBlock> updated;
-	updated.reserve(m_mappings.size() + 2);
-	for (const auto& block: m_mappings) {
-		const auto block_end = block.map_vaddr + block.map_size;
-		if (!VirtualRangesOverlap(vaddr, size, block.map_vaddr, block.map_size)) {
-			updated.push_back(block);
+	const auto end = vaddr + size;
+	auto       it  = m_mappings.upper_bound(vaddr);
+	if (it != m_mappings.begin()) {
+		auto prev = std::prev(it);
+		if (prev->second.map_vaddr + prev->second.map_size > vaddr) {
+			it = prev;
+		}
+	}
+
+	while (it != m_mappings.end() && it->second.map_vaddr < end) {
+		const auto block_end     = it->second.map_vaddr + it->second.map_size;
+		const auto overlap_start = std::max(vaddr, it->second.map_vaddr);
+		const auto overlap_end   = std::min(end, block_end);
+		if (overlap_start == it->second.map_vaddr && overlap_end == block_end) {
+			it->second.prot     = prot;
+			it->second.mode     = mode;
+			it->second.gpu_mode = gpu_mode;
+			++it;
 			continue;
 		}
-		const auto overlap_start = std::max(vaddr, block.map_vaddr);
-		const auto overlap_end   = std::min(end, block_end);
+
+		const AllocatedBlock block = it->second;
+		auto                 next  = m_mappings.erase(it);
+		DecHostRef(block.host_vaddr, block.host_size);
+
 		if (block.map_vaddr < overlap_start) {
 			auto left     = block;
 			left.size     = overlap_start - block.map_vaddr;
 			left.map_size = left.size;
-			updated.push_back(left);
+			m_mappings.emplace_hint(next, left.map_vaddr, left);
+			IncHostRef(left.host_vaddr, left.host_size);
 		}
 		auto middle       = block;
 		middle.start_addr = block.start_addr + overlap_start - block.map_vaddr;
@@ -2843,17 +2899,19 @@ void PhysicalMemory::ProtectMapping(uint64_t vaddr, uint64_t size, int prot,
 		middle.prot       = prot;
 		middle.mode       = mode;
 		middle.gpu_mode   = gpu_mode;
-		updated.push_back(middle);
+		m_mappings.emplace_hint(next, middle.map_vaddr, middle);
+		IncHostRef(middle.host_vaddr, middle.host_size);
 		if (overlap_end < block_end) {
 			auto right       = block;
 			right.start_addr = block.start_addr + overlap_end - block.map_vaddr;
 			right.size       = block_end - overlap_end;
 			right.map_vaddr  = overlap_end;
 			right.map_size   = right.size;
-			updated.push_back(right);
+			m_mappings.emplace_hint(next, right.map_vaddr, right);
+			IncHostRef(right.host_vaddr, right.host_size);
 		}
+		it = next;
 	}
-	m_mappings = std::move(updated);
 }
 
 bool PhysicalMemory::Find(uint64_t phys_addr, bool next, AllocatedBlock* out) {
@@ -2883,7 +2941,8 @@ std::vector<PhysicalMemory::AllocatedBlock> PhysicalMemory::FindMappings(uint64_
 	Common::LockGuard lock(m_mutex);
 
 	std::vector<AllocatedBlock> mappings;
-	for (const auto& m: m_mappings) {
+	for (const auto& [vaddr_key, m]: m_mappings) {
+		(void)vaddr_key;
 		if (!VirtualRangesOverlap(phys_addr, len, m.start_addr, m.size)) {
 			continue;
 		}
@@ -2898,18 +2957,20 @@ std::vector<PhysicalMemory::AllocatedBlock> PhysicalMemory::FindMappings(uint64_
 		mappings.push_back(part);
 	}
 
-	std::sort(mappings.begin(), mappings.end(),
-	          [](const auto& a, const auto& b) { return a.map_vaddr < b.map_vaddr; });
 	return mappings;
 }
 
 bool PhysicalMemory::VirtualToPhysical(uint64_t vaddr, uint64_t* phys_addr) {
 	Common::LockGuard lock(m_mutex);
-	for (const auto& b: m_mappings) {
-		if (vaddr >= b.map_vaddr && vaddr < b.map_vaddr + b.map_size) {
-			*phys_addr = b.start_addr + (vaddr - b.map_vaddr);
-			return true;
-		}
+	auto              it = m_mappings.upper_bound(vaddr);
+	if (it == m_mappings.begin()) {
+		return false;
+	}
+	--it;
+	const auto& b = it->second;
+	if (vaddr >= b.map_vaddr && vaddr < b.map_vaddr + b.map_size) {
+		*phys_addr = b.start_addr + (vaddr - b.map_vaddr);
+		return true;
 	}
 	return false;
 }
@@ -2918,38 +2979,49 @@ bool PhysicalMemory::Find(uint64_t vaddr, uint64_t* base_addr, size_t* len, int*
                           VirtualMemory::Mode* mode, GpuAccessMode* gpu_mode) {
 	Common::LockGuard lock(m_mutex);
 
-	return std::any_of(m_mappings.begin(), m_mappings.end(),
-	                   [vaddr, base_addr, len, prot, mode, gpu_mode](auto& b) {
-		                   if (vaddr >= b.map_vaddr && vaddr < b.map_vaddr + b.map_size) {
-			                   if (base_addr != nullptr) {
-				                   *base_addr = b.map_vaddr;
-			                   }
-			                   if (len != nullptr) {
-				                   *len = b.map_size;
-			                   }
-			                   if (prot != nullptr) {
-				                   *prot = b.prot;
-			                   }
-			                   if (mode != nullptr) {
-				                   *mode = b.mode;
-			                   }
-			                   if (gpu_mode != nullptr) {
-				                   *gpu_mode = b.gpu_mode;
-			                   }
-
-			                   return true;
-		                   }
-		                   return false;
-	                   });
+	auto it = m_mappings.upper_bound(vaddr);
+	if (it == m_mappings.begin()) {
+		return false;
+	}
+	--it;
+	const auto& b = it->second;
+	if (vaddr >= b.map_vaddr && vaddr < b.map_vaddr + b.map_size) {
+		if (base_addr != nullptr) {
+			*base_addr = b.map_vaddr;
+		}
+		if (len != nullptr) {
+			*len = b.map_size;
+		}
+		if (prot != nullptr) {
+			*prot = b.prot;
+		}
+		if (mode != nullptr) {
+			*mode = b.mode;
+		}
+		if (gpu_mode != nullptr) {
+			*gpu_mode = b.gpu_mode;
+		}
+		return true;
+	}
+	return false;
 }
 
 void PhysicalMemory::SetVirtualRangeName(uint64_t vaddr, uint64_t len, const char* name) {
 	Common::LockGuard lock(m_mutex);
+	if (len == 0 || UINT64_MAX - vaddr < len) {
+		return;
+	}
 
-	for (auto& b: m_mappings) {
-		if (VirtualRangesOverlap(vaddr, len, b.map_vaddr, b.map_size)) {
-			CopyVirtualRangeName(b.name, name);
+	const auto end = vaddr + len;
+	auto       it  = m_mappings.upper_bound(vaddr);
+	if (it != m_mappings.begin()) {
+		auto prev = std::prev(it);
+		if (prev->second.map_vaddr + prev->second.map_size > vaddr) {
+			it = prev;
 		}
+	}
+	for (; it != m_mappings.end() && it->second.map_vaddr < end; ++it) {
+		CopyVirtualRangeName(it->second.name, name);
 	}
 }
 
@@ -4332,8 +4404,17 @@ static int MapDirectMemory(void** addr, size_t len, int prot, int flags,
 			uint64_t covered = 0;
 			{
 				Common::LockGuard lock(g_physical_memory->GetMutex());
-				for (const auto& mapping: g_physical_memory->GetMappings()) {
-					const auto start = std::max(in_addr, mapping.map_vaddr);
+				const auto&       all_mappings = g_physical_memory->GetMappings();
+				auto              it           = all_mappings.upper_bound(in_addr);
+				if (it != all_mappings.begin()) {
+					auto prev = std::prev(it);
+					if (prev->second.map_vaddr + prev->second.map_size > in_addr) {
+						it = prev;
+					}
+				}
+				for (; it != all_mappings.end() && it->second.map_vaddr < in_addr + len; ++it) {
+					const auto& mapping = it->second;
+					const auto  start   = std::max(in_addr, mapping.map_vaddr);
 					const auto end = std::min(in_addr + len, mapping.map_vaddr + mapping.map_size);
 					if (start >= end) {
 						continue;
@@ -5715,7 +5796,8 @@ DebugStats GetDebugStats() {
 					break;
 			}
 		}
-		for (const auto& mapping: g_physical_memory->GetMappings()) {
+		for (const auto& [vaddr_key, mapping]: g_physical_memory->GetMappings()) {
+			(void)vaddr_key;
 			stats.direct_mapped += mapping.map_size;
 		}
 	}
