@@ -1175,6 +1175,7 @@ void MainDialogPrivate::LoadSettingsPages() {
 	const QSignalBlocker block_fast_first_compute(m_ui->graphics_fast_first_compute);
 	const QSignalBlocker block_ir_dom_loads(m_ui->graphics_ir_dom_loads);
 	const QSignalBlocker block_zero_debug(m_ui->graphics_zero_debug);
+	const QSignalBlocker block_cpu_sched(m_ui->graphics_cpu_scheduling);
 	const QSignalBlocker block_vram_budget(m_ui->graphics_vram_budget_mb);
 	const QSignalBlocker block_vram_headroom(m_ui->graphics_vram_headroom_pct);
 	const QSignalBlocker block_ram_cache(m_ui->graphics_ram_cache_mb);
@@ -1232,6 +1233,13 @@ void MainDialogPrivate::LoadSettingsPages() {
 	m_ui->graphics_fast_first_compute->setChecked(info->compute_fast_first_enabled);
 	m_ui->graphics_ir_dom_loads->setChecked(info->ir_dom_loads_enabled);
 	m_ui->graphics_zero_debug->setChecked(info->zero_debug_mode_enabled);
+	m_ui->graphics_cpu_scheduling->clear();
+	m_ui->graphics_cpu_scheduling->addItem(tr("Auto (Recommended)"), QStringLiteral("auto"));
+	m_ui->graphics_cpu_scheduling->addItem(tr("Intel P-Core (Hybrid)"), QStringLiteral("pcore"));
+	m_ui->graphics_cpu_scheduling->addItem(tr("AMD X3D (V-Cache CCD)"), QStringLiteral("x3d"));
+	m_ui->graphics_cpu_scheduling->addItem(tr("Off (OS Default / Process Lasso)"), QStringLiteral("off"));
+	const int cpu_sched_idx = m_ui->graphics_cpu_scheduling->findData(info->cpu_scheduling);
+	m_ui->graphics_cpu_scheduling->setCurrentIndex(cpu_sched_idx >= 0 ? cpu_sched_idx : 0);
 	m_ui->graphics_vram_budget_mb->setValue(std::clamp(info->vram_budget_mb, 0, 32768));
 	m_ui->graphics_vram_headroom_pct->setValue(std::clamp(info->vram_headroom_pct, 5, 40));
 	m_ui->graphics_ram_cache_mb->setValue(std::clamp(info->ram_shader_cache_mb, 512, 16384));
@@ -1353,6 +1361,11 @@ void MainDialogPrivate::ConnectSettingsPages() {
 	        [apply](bool checked) { apply([checked](Configuration& info) { info.ir_dom_loads_enabled = checked; }); });
 	connect(m_ui->graphics_zero_debug, &QCheckBox::toggled, this,
 	        [apply](bool checked) { apply([checked](Configuration& info) { info.zero_debug_mode_enabled = checked; }); });
+	connect(m_ui->graphics_cpu_scheduling, qOverload<int>(&QComboBox::currentIndexChanged), this,
+	        [this, apply](int index) {
+		        const auto mode = m_ui->graphics_cpu_scheduling->itemData(index).toString();
+		        apply([mode](Configuration& info) { info.cpu_scheduling = mode.isEmpty() ? QStringLiteral("auto") : mode; });
+	        });
 	connect(m_ui->graphics_vram_budget_mb, qOverload<int>(&QSpinBox::valueChanged), this,
 	        [apply](int value) { apply([value](Configuration& info) { info.vram_budget_mb = value; }); });
 	connect(m_ui->graphics_vram_headroom_pct, qOverload<int>(&QSpinBox::valueChanged), this,
@@ -2159,8 +2172,13 @@ QProcessEnvironment MainDialogPrivate::GameEnvironment(const Configuration& info
 	env.insert(QStringLiteral("KYTY_VRAM_HEADROOM_PCT"), QString::number(std::clamp(info.vram_headroom_pct, 5, 40)));
 	env.insert(QStringLiteral("KYTY_PERF_SHADER_REUSE_MB"), QString::number(std::clamp(info.ram_shader_cache_mb, 512, 16384)));
 	env.insert(QStringLiteral("KYTY_SSD_TEMP_CACHE_MB"), QString::number(std::clamp(info.ssd_temp_cache_mb, 0, 32768)));
+	const QString cpu_sched = info.cpu_scheduling.isEmpty() ? QStringLiteral("auto") : info.cpu_scheduling;
+	if (!env.contains(QStringLiteral("KYTY_CPU_SCHEDULING"))) {
+		env.insert(QStringLiteral("KYTY_CPU_SCHEDULING"), cpu_sched);
+	}
 	if (!env.contains(QStringLiteral("KYTY_SHADER_BG_ECORES"))) {
-		env.insert(QStringLiteral("KYTY_SHADER_BG_ECORES"), HostInfo::HasHybridEfficiencyCpus() ? QStringLiteral("1") : QStringLiteral("0"));
+		const bool bg_off = (cpu_sched == QLatin1String("off"));
+		env.insert(QStringLiteral("KYTY_SHADER_BG_ECORES"), (!bg_off && (HostInfo::HasHybridEfficiencyCpus() || cpu_sched == QLatin1String("x3d") || cpu_sched == QLatin1String("auto"))) ? QStringLiteral("1") : QStringLiteral("0"));
 	}
 	if (!env.contains(QStringLiteral("KYTY_PERF_DIRECT_RANGES"))) {
 		env.insert(QStringLiteral("KYTY_PERF_DIRECT_RANGES"), QStringLiteral("1"));
