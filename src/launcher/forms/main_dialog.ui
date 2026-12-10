@@ -798,6 +798,15 @@
 <item><widget class="QLabel" name="row_dom_loads_description"><property name="text"><string>Reuses identical read-only buffer loads across dominated branches to reduce GPU memory bandwidth in foliage/camera pans (KYTY_PERF_IR_DOM_LOADS=1).</string></property>
 <property name="wordWrap"><bool>true</bool></property><property name="textStyle" stdset="0"><string notr="true">Body/Description</string></property><property name="tone" stdset="0"><string notr="true">secondary</string></property></widget></item>
 </layout></item></layout></item>
+<item><widget class="QFrame" name="row_cpu_scheduling_divider"><property name="divider" stdset="0"><bool>true</bool></property></widget></item>
+<item><layout class="QHBoxLayout" name="rowCpuScheduling"><property name="spacing"><number>24</number></property><property name="topMargin"><number>12</number></property>
+<item alignment="Qt::AlignTop"><widget class="QLabel" name="rowCpuScheduling_label"><property name="minimumSize"><size><width>280</width><height>0</height></size></property>
+<property name="maximumSize"><size><width>280</width><height>16777215</height></size></property><property name="text"><string>CPU Thread Scheduling</string></property><property name="textStyle" stdset="0"><string notr="true">Body/Strong</string></property></widget></item>
+<item><layout class="QVBoxLayout" name="rowCpuSchedulingControl"><property name="spacing"><number>8</number></property>
+<item><widget class="QComboBox" name="graphics_cpu_scheduling"><property name="minimumSize"><size><width>280</width><height>40</height></size></property><property name="maximumSize"><size><width>320</width><height>40</height></size></property><property name="select" stdset="0"><bool>true</bool></property><property name="textStyle" stdset="0"><string notr="true">Body/Default</string></property></widget></item>
+<item><widget class="QLabel" name="row_cpu_scheduling_description"><property name="text"><string>Selects startup CPU core placement for Intel Hybrid P/E CPUs, AMD Dual-CCD X3D (3D V-Cache), or OS/Process Lasso default (KYTY_CPU_SCHEDULING).</string></property>
+<property name="wordWrap"><bool>true</bool></property><property name="textStyle" stdset="0"><string notr="true">Body/Description</string></property><property name="tone" stdset="0"><string notr="true">secondary</string></property></widget></item>
+</layout></item></layout></item>
 <item><widget class="QFrame" name="row_zero_debug_divider"><property name="divider" stdset="0"><bool>true</bool></property></widget></item>
 <item><layout class="QHBoxLayout" name="rowZeroDebug"><property name="spacing"><number>24</number></property><property name="topMargin"><number>12</number></property>
 <item alignment="Qt::AlignTop"><widget class="QLabel" name="rowZeroDebug_label"><property name="minimumSize"><size><width>280</width><height>0</height></size></property>
