@@ -3209,6 +3209,7 @@ int RenderExecutor::TranslateTableDiff(BindlessTable::Table& table, uint32_t cov
 			const uint64_t k = (uint64_t {info.image.generation} << 32u) | info.image.index;
 			if (!table.image_set.Contains(k)) {
 				table.image_set.Insert(k);
+				table.images.push_back(info.image);
 				table.unwatched.push_back(info.image);
 			}
 		}
@@ -3570,7 +3571,10 @@ void RenderExecutor::ListTableImagesByEvents(BindlessTable::Table& table, std::v
 		size_t kept          = 0;
 		for (const auto id: table.unwatched) {
 			const auto* image = texture_cache.m_slot_images.try_get(id);
-			if (image == nullptr || image->bindless_watched) continue;
+			if (image == nullptr) continue;
+			const auto want = image->info.IsDepth() ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
+			                                        : vk::ImageLayout::eShaderReadOnlyOptimal;
+			if (image->bindless_watched && image->backing.state.layout == want) continue;
 			list.push_back(id);
 			table.unwatched[kept++] = id;
 		}
