@@ -197,18 +197,41 @@ public:
 
 	[[nodiscard]] uint64_t GetBackingSize() const { return m_size; }
 
+	// Inline fast equality check for small SRT/V#/T# spans (avoids vcruntime140!memcmp DLL call overhead).
+	static inline bool FastMemEqual(const uint8_t* a, const uint8_t* b, size_t n) noexcept {
+		if (n <= 64u) {
+			while (n >= 8u) {
+				uint64_t va = 0, vb = 0;
+				std::memcpy(&va, a, 8u);
+				std::memcpy(&vb, b, 8u);
+				if (va != vb) return false;
+				a += 8u; b += 8u; n -= 8u;
+			}
+			if (n >= 4u) {
+				uint32_t va = 0, vb = 0;
+				std::memcpy(&va, a, 4u);
+				std::memcpy(&vb, b, 4u);
+				if (va != vb) return false;
+				a += 4u; b += 4u; n -= 4u;
+			}
+			while (n-- != 0u) {
+				if (*a++ != *b++) return false;
+			}
+			return true;
+		}
+		return std::memcmp(a, b, n) == 0;
+	}
+
 	// The BDA fallback: the backing offset of [vaddr, vaddr + size) when one mapping holds all of it.
 	bool BackingOffset(uint64_t vaddr, uint64_t size, uint64_t* offset) {
-		if (!IsAvailable() || offset == nullptr) {
+		if (!IsAvailable() || offset == nullptr || size == 0 || UINT64_MAX - vaddr < size) {
 			return false;
+		}
+		if (TryCachedOffset(vaddr, size, offset)) {
+			return true;
 		}
 		std::shared_lock lock(m_mutex);
-		MapEntry         entry {};
-		if (!FindContainingUnlocked(vaddr, size, &entry)) {
-			return false;
-		}
-		*offset = entry.backing_offset + (vaddr - entry.vaddr);
-		return RangeOk(*offset, size);
+		return SlotOffsetUnlocked(vaddr, size, offset);
 	}
 
 	bool ZeroRange(uint64_t backing_offset, uint64_t size) {
@@ -325,6 +348,24 @@ public:
 		if (!IsAvailable()) {
 			return CompareResult::Unknown;
 		}
+		size_t i = 0;
+		for (; i < count; ++i) {
+			const auto& span = spans[i];
+			*first_bad       = i;
+			if (span.expected == nullptr || span.size == 0 || UINT64_MAX - span.vaddr < span.size) {
+				return CompareResult::Unknown;
+			}
+			uint64_t offset = 0;
+			if (!TryCachedOffset(span.vaddr, span.size, &offset)) {
+				break;
+			}
+			if (!FastMemEqual(m_backing_base + offset, span.expected, static_cast<size_t>(span.size))) {
+				return CompareResult::Different;
+			}
+		}
+		if (i == count) {
+			return CompareResult::Equal;
+		}
 		std::shared_lock lock(m_mutex, std::try_to_lock);
 		if (!lock.owns_lock()) {
 			KYTY_PROFILER_BLOCK("AddressSpace::LockWait");
@@ -332,7 +373,7 @@ public:
 		}
 		MapEntry mapping {}; // the mapping the previous span lay in (neighbouring spans nearly always share it)
 		bool     have_mapping = false;
-		for (size_t i = 0; i < count; ++i) {
+		for (; i < count; ++i) {
 			const auto& span = spans[i];
 			*first_bad       = i;
 			if (span.expected == nullptr || span.size == 0 || UINT64_MAX - span.vaddr < span.size) {
@@ -353,7 +394,7 @@ public:
 			if (!RangeOk(offset, span.size)) {
 				return CompareResult::Unknown;
 			}
-			if (std::memcmp(m_backing_base + offset, span.expected, static_cast<size_t>(span.size)) != 0) {
+			if (!FastMemEqual(m_backing_base + offset, span.expected, static_cast<size_t>(span.size))) {
 				return CompareResult::Different;
 			}
 		}
