@@ -1856,8 +1856,10 @@ static Graphics::ShaderRecompiler::IR::FastVerifyResult FastVerifyLoggedReads(
 			if (first_page == end_page) {
 				auto& fv_slot = t_fv_cache[((first_page >> 12u) ^ (first_page >> 22u)) & (kFvCacheSlots - 1u)];
 				const uint8_t* ptr = nullptr;
+				bool page_proven_clean = false;
 				if (fv_slot.clean_gen == active_fv_gen && fv_slot.page == first_page) {
-					ptr = fv_slot.backing;
+					ptr               = fv_slot.backing;
+					page_proven_clean = true;
 				} else if (IsGpuAddressRange(first_page, 4096u) &&
 				           !buffers.IsRegionGpuModified(first_page, 4096u) &&
 				           !buffers.HasPendingReadback(first_page, 4096u) &&
@@ -1867,11 +1869,29 @@ static Graphics::ShaderRecompiler::IR::FastVerifyResult FastVerifyLoggedReads(
 					    fv_slot.backing != nullptr) {
 						ptr               = fv_slot.backing;
 						fv_slot.clean_gen = active_fv_gen;
+						page_proven_clean = true;
+					} else {
+						uint64_t backing_off = 0;
+						if (g_guest_address_space->BackingOffset(first_page, 4096u, &backing_off)) {
+							ptr               = reinterpret_cast<const uint8_t*>(backing_base + backing_off);
+							fv_slot           = {first_page, ptr, cur_ranges_gen, active_fv_gen};
+							page_proven_clean = true;
+						}
+					}
+				} else if (IsGpuAddressRange(head.address, run_size) &&
+				           !(buffers.IsRegionGpuModified(head.address, run_size) &&
+				             buffers.HasGpuDirtyBytes(head.address, run_size)) &&
+				           !buffers.HasPendingReadback(head.address, run_size) &&
+				           (direct_empty || buffers.DirectRangeQuiet(head.address, run_size)) &&
+				           !GuestImageReadArmed(head.address, run_size)) {
+					if (fv_slot.page == first_page && fv_slot.ranges_gen == cur_ranges_gen &&
+					    fv_slot.backing != nullptr) {
+						ptr = fv_slot.backing;
 					} else {
 						uint64_t backing_off = 0;
 						if (g_guest_address_space->BackingOffset(first_page, 4096u, &backing_off)) {
 							ptr     = reinterpret_cast<const uint8_t*>(backing_base + backing_off);
-							fv_slot = {first_page, ptr, cur_ranges_gen, active_fv_gen};
+							fv_slot = {first_page, ptr, cur_ranges_gen, 0u};
 						}
 					}
 				}
@@ -1888,7 +1908,9 @@ static Graphics::ShaderRecompiler::IR::FastVerifyResult FastVerifyLoggedReads(
 					}
 					stats.entries_fast += next - index;
 					++stats.runs;
-					last_page = first_page >> 12u;
+					if (page_proven_clean) {
+						last_page = first_page >> 12u;
+					}
 					index     = next;
 					continue;
 				}
@@ -1913,16 +1935,28 @@ static Graphics::ShaderRecompiler::IR::FastVerifyResult FastVerifyLoggedReads(
 
 					// A page with command-processor writes still pending is left to the
 					// readers, which put them over guest memory.
-					const uint64_t wait_start = srt_classes ? SrtClassesNowNs() : 0;
-					const bool     page_busy  = buffers.WaitPendingReadbacks(base, 4096u);
-					if (srt_classes) SrtClassesWait("verify", run_class, base, SrtClassesNowNs() - wait_start);
-					if (page_busy || buffers.IsRegionGpuModified(base, 4096u)) {
-						clean = false;
-						break;
+					const bool whole_page_clean = !buffers.IsRegionGpuModified(base, 4096u) &&
+					                              !buffers.HasPendingReadback(base, 4096u) &&
+					                              (direct_empty || buffers.DirectRangeQuiet(base, 4096u));
+					if (whole_page_clean) {
+						slot      = page;
+						last_page = page;
+					} else {
+						const uint64_t sub_begin  = std::max(head.address, base);
+						const uint64_t sub_end    = std::min(head.address + run_size, base + 4096u);
+						const uint64_t sub_size   = sub_end - sub_begin;
+						const uint64_t wait_start = srt_classes ? SrtClassesNowNs() : 0;
+						const bool     sub_busy   = buffers.WaitPendingReadbacks(sub_begin, sub_size);
+						if (srt_classes) SrtClassesWait("verify", run_class, sub_begin, SrtClassesNowNs() - wait_start);
+						if (sub_busy || (buffers.IsRegionGpuModified(sub_begin, sub_size) &&
+						                 buffers.HasGpuDirtyBytes(sub_begin, sub_size))) {
+							clean = false;
+							break;
+						}
 					}
-					slot = page;
+				} else {
+					last_page = page;
 				}
-				last_page = page;
 			}
 		}
 		if (!clean) {
