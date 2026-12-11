@@ -4139,7 +4139,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferPath(uint64_t vaddr, uint6
 		auto& s = ObtainMemoStatsRef();
 		(memo_hit != nullptr ? s.hits : s.misses)++;
 		ObtainMemoReport();
-		if (memo_hit != nullptr) {
+		if (memo_hit != nullptr && m_slot_buffers[memo_hit->id].IsInBounds(vaddr, size)) {
 			auto& buffer = m_slot_buffers[memo_hit->id];
 			TouchBuffer(buffer);
 			return {&buffer, buffer.Offset(vaddr)};
@@ -4172,6 +4172,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferPath(uint64_t vaddr, uint6
 	}
 	auto& buffer = m_slot_buffers[id];
 	TouchBuffer(buffer);
+	uint64_t memo_uploaded = 0; // keep ObtainBuffer misses on protect-first UploadCopies (avoids protect_after_copy torn snapshots)
 	if (found_clean) {
 		// Nothing to upload; SynchronizeBuffer's remaining work for a read.
 		if (is_texel_buffer) {
@@ -4179,8 +4180,8 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferPath(uint64_t vaddr, uint6
 		}
 		NoteCleanRange();
 	} else {
-		// Pass nullptr for uploaded_bytes so read-only misses defer into UploadBatchScope (ClaimBatchedUpload).
-		(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer, nullptr, UploadCaller::Obtain);
+		(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer, memo_on ? &memo_uploaded : nullptr,
+		                        UploadCaller::Obtain);
 	}
 	bool image_over = false; // the obtain memo
 	bool image_sync = false;
@@ -4727,10 +4728,13 @@ void BufferCache::ApplyEagerReadbacks(uint64_t vaddr, uint64_t size, bool wait) 
 	if (m_eager_readbacks.empty()) return;
 	if (size != 0 && (vaddr >= m_eager_max_end || vaddr + size <= m_eager_min_start)) return;
 	for (size_t i = 0; i < m_eager_readbacks.size();) {
-		auto&      entry = m_eager_readbacks[i];
-		const bool done  = entry.done->load(std::memory_order_acquire);
-		if (!done) {
-			if (!wait || (size != 0 && !EagerEntryOverlaps(entry, vaddr, vaddr + size))) {
+		auto& entry = m_eager_readbacks[i];
+		if (size != 0 && !EagerEntryOverlaps(entry, vaddr, vaddr + size)) {
+			++i;
+			continue;
+		}
+		if (!entry.done->load(std::memory_order_acquire)) {
+			if (!wait) {
 				++i;
 				continue;
 			}
