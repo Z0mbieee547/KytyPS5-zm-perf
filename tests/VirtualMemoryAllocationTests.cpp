@@ -1926,6 +1926,74 @@ void TestBatchMappingOperationsAndPartialFailure() {
 	std::printf("[host]    %-48s ok\n", test);
 }
 
+void TestBatchMappingCoalescingAndFallback() {
+	using namespace Libs::LibKernel::Memory;
+	const char* test = "BatchMappingCoalescingAndFallback";
+	constexpr auto page = SceKernelPageSize;
+	int64_t physical = -1;
+	CheckOk(test, KernelAllocateDirectMemory(0, KernelGetDirectMemorySize(), page * 4, page,
+	                                         SceKernelMtypeC, &physical),
+	        "KernelAllocateDirectMemory");
+	void* reservation = nullptr;
+	CheckOk(test, KernelReserveVirtualRange(&reservation, page * 4, 0, page), "KernelReserveVirtualRange");
+	const auto base = reinterpret_cast<uint64_t>(reservation);
+
+	// 1. Contiguous MAP_OP_MAP_DIRECT run coalesces cleanly and preserves data & offset.
+	std::array<KernelBatchMapEntry, 4> map_entries {{
+	    {reinterpret_cast<void*>(base + page * 0), static_cast<uint64_t>(physical) + page * 0, page, SceKernelProtCpuRw, 0, 0, 0},
+	    {reinterpret_cast<void*>(base + page * 1), static_cast<uint64_t>(physical) + page * 1, page, SceKernelProtCpuRw, 0, 0, 0},
+	    {reinterpret_cast<void*>(base + page * 2), static_cast<uint64_t>(physical) + page * 2, page, SceKernelProtCpuRw, 0, 0, 0},
+	    {reinterpret_cast<void*>(base + page * 3), static_cast<uint64_t>(physical) + page * 3, page, SceKernelProtCpuRw, 0, 0, 0},
+	}};
+	int processed = -1;
+	CheckOk(test, KernelBatchMap(map_entries.data(), map_entries.size(), &processed), "KernelBatchMap(coalesced map)");
+	Check(test, processed == 4, "coalesced map did not report all 4 entries");
+	for (size_t i = 0; i < 4; ++i) {
+		static_cast<uint8_t*>(reservation)[i * page] = static_cast<uint8_t>(0xA0 + i);
+	}
+
+	// 2. Contiguous MAP_OP_PROTECT run coalesces cleanly.
+	std::array<KernelBatchMapEntry, 2> prot_entries {{
+	    {reinterpret_cast<void*>(base + page * 1), 0, page, SceKernelProtCpuRead, 0, 0, 2},
+	    {reinterpret_cast<void*>(base + page * 2), 0, page, SceKernelProtCpuRead, 0, 0, 2},
+	}};
+	CheckOk(test, KernelBatchMap(prot_entries.data(), prot_entries.size(), &processed), "KernelBatchMap(coalesced prot)");
+	Check(test, processed == 2, "coalesced protect did not report 2 entries");
+	Check(test, Query(test, base + page * 1).protection == SceKernelProtCpuRead, "coalesced protect did not update page 1");
+	Check(test, Query(test, base + page * 2).protection == SceKernelProtCpuRead, "coalesced protect did not update page 2");
+
+	// 3. Contiguous MAP_OP_UNMAP run coalesces cleanly and leaves neighbor pages intact.
+	std::array<KernelBatchMapEntry, 2> unmap_entries {{
+	    {reinterpret_cast<void*>(base + page * 1), 0, page, 0, 0, 0, 1},
+	    {reinterpret_cast<void*>(base + page * 2), 0, page, 0, 0, 0, 1},
+	}};
+	CheckOk(test, KernelBatchMap(unmap_entries.data(), unmap_entries.size(), &processed), "KernelBatchMap(coalesced unmap)");
+	Check(test, processed == 2, "coalesced unmap did not report 2 entries");
+	ExpectUnmapped(test, base + page * 1);
+	ExpectUnmapped(test, base + page * 2);
+	Check(test, static_cast<uint8_t*>(reservation)[0] == 0xA0, "page 0 corrupted after middle coalesced unmap");
+	Check(test, static_cast<uint8_t*>(reservation)[3 * page] == 0xA3, "page 3 corrupted after middle coalesced unmap");
+
+	// 4. Partial failure inside a contiguous MAP_OP_MAP_DIRECT run falls back and preserves exact processed count.
+	// Re-reserve pages 1..2, then attempt a 3-page contiguous map where the 3rd page has an unallocated direct offset.
+	void* mid_res = reinterpret_cast<void*>(base + page * 1);
+	CheckOk(test, KernelReserveVirtualRange(&mid_res, page * 2, 0x10, page), "KernelReserveVirtualRange(mid)");
+	std::array<KernelBatchMapEntry, 3> fail_run {{
+	    {reinterpret_cast<void*>(base + page * 1), static_cast<uint64_t>(physical) + page * 1, page, SceKernelProtCpuRw, 0, 0, 0},
+	    {reinterpret_cast<void*>(base + page * 2), static_cast<uint64_t>(physical) + page * 2, page, SceKernelProtCpuRw, 0, 0, 0},
+	    {reinterpret_cast<void*>(base + page * 3), static_cast<uint64_t>(physical) + page * 3, page * 2, SceKernelProtCpuRw, 0, 0, 0},
+	}};
+	// Entry 2 has length=2*page extending past the 4*page direct allocation -> coalesced call fails, fallback succeeds on 0 & 1 and fails on 2.
+	Check(test, KernelBatchMap(fail_run.data(), fail_run.size(), &processed) != OK && processed == 2,
+	      "coalesced map fallback did not preserve exact processed count (2)");
+	Check(test, static_cast<uint8_t*>(reservation)[1 * page] == 0xA1, "page 1 data lost after fallback remap");
+	Check(test, static_cast<uint8_t*>(reservation)[2 * page] == 0xA2, "page 2 data lost after fallback remap");
+
+	CheckOk(test, KernelMunmap(base, page * 4), "KernelMunmap(all)");
+	CheckOk(test, KernelReleaseDirectMemory(physical, page * 4), "KernelReleaseDirectMemory");
+	std::printf("[host]    %-48s ok\n", test);
+}
+
 void TestDirectMapValidationBeforeOwnerMutation() {
 	const char* test    = "DirectMapValidationBeforeOwnerMutation";
 	int64_t     invalid = -1;
@@ -4946,6 +5014,7 @@ int main(int argc, char** argv) {
 #endif
 	RunTest(TestDirectMappingNamesTypesAndValidation);
 	RunTest(TestBatchMappingOperationsAndPartialFailure);
+	RunTest(TestBatchMappingCoalescingAndFallback);
 	RunTest(TestDirectMapValidationBeforeOwnerMutation);
 	RunTest(TestDirectReleaseRollbackRestoresOwnerMapping);
 	RunTest(TestDirectReleaseContracts);
