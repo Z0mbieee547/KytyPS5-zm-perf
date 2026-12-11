@@ -1239,7 +1239,10 @@ void BindlessTable::RemapTableSlot(uint32_t binding, uint32_t slot, ImageId imag
 	m_table_image_slots[ImageKey(image)].emplace_back(binding, slot);
 	m_table_stats.remapped++;
 	m_table_slot_epoch++; // every table that holds the slot lists its images again
-	for (auto* owner: info.owners) owner->images_dirty = true; // the slot journal: only those
+	for (auto* owner: info.owners) {
+		owner->images_dirty    = true;
+		owner->images_remapped = true;
+	} // the slot journal: only those
 }
 
 void BindlessTable::DropTableSlot(uint32_t binding, uint32_t slot) {
@@ -1543,6 +1546,31 @@ void BindlessTable::UpdateTableOwners(Table& table, std::span<const std::pair<ui
 		}
 	}
 	table.images_dirty = true;
+}
+
+void BindlessTable::AttachTableSlot(Table& table, uint32_t slot, uint32_t generation) {
+	if (!m_slot_owners_on) return;
+	auto& infos = m_table_slot_info[table.view.binding];
+	if (slot >= infos.size()) return;
+	auto& info = infos[slot];
+	if (!info.live || info.generation != generation) return;
+	if (std::find(info.owners.begin(), info.owners.end(), &table) == info.owners.end()) {
+		info.owners.push_back(&table);
+		if (info.fast_listed && table.fast_list) {
+			table.fast_slots.emplace_back(slot, info.generation);
+			m_table_stats.fast_listed++;
+		}
+	}
+}
+
+void BindlessTable::DetachTableSlot(Table& table, uint32_t slot, uint32_t generation) {
+	if (!m_slot_owners_on) return;
+	auto& infos = m_table_slot_info[table.view.binding];
+	if (slot >= infos.size()) return;
+	auto& info = infos[slot];
+	if (!info.live || info.generation != generation) return;
+	std::erase(info.owners, &table);
+	LeaveFastSlot(table, info);
 }
 
 void BindlessTable::DetachTable(Table& table) {

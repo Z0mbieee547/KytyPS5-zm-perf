@@ -644,6 +644,12 @@ private:
 	std::vector<uint32_t>                      m_diff_seen;  // per slot, the stamp of the difference translation that listed it
 	std::vector<ImageId>                       m_diff_touch; // their images to touch (differential tables step 2)
 	std::vector<std::pair<uint32_t, uint32_t>> m_diff_slots;
+	struct DiffChange {
+		uint32_t old_slot;
+		uint32_t new_slot;
+		bool     was_dead;
+	};
+	std::vector<DiffChange>                    m_diff_changed;
 	uint64_t                              m_table_frame         = 0;
 	uint64_t                              m_table_release_frame = 0;
 	PreparedBindings                     m_compute_bindings;
