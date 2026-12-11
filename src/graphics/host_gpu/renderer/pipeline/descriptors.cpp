@@ -3072,26 +3072,29 @@ int RenderExecutor::TranslateTableDiff(BindlessTable::Table& table, uint32_t cov
 	const bool     integer           = BindlessTable::IntegerClass(table.view.numeric_class);
 	const bool     tallies           = classes && !integer && table.field_tallies.size() == table.fields.size();
 	const uint32_t binding           = table.view.binding;
-	// The slots that died since the last translation: their entries resolve again (the full translation's taken slot test
-	// fails for them: not live, or live again with another key).
+	// Phase 5 Step 3 (Discovery B): O(K) incremental diff translation (eliminates O(N + 3*S) slot/owner/image rebuilds).
 	const size_t capacity = bindless.TableSlotCount(binding);
-	m_diff_dead.assign(capacity, 0);
-	for (const auto slot: table.dead_list)
-		if (slot < capacity) m_diff_dead[slot] = 1;
-	const uint64_t generation = bindless.TableGeneration();
-	m_diff_new.clear();
+	const bool   has_dead = !table.dead_list.empty();
+	if (has_dead) {
+		m_diff_dead.assign(capacity, 0);
+		for (const auto slot: table.dead_list)
+			if (slot < capacity) m_diff_dead[slot] = 1;
+	}
+	const uint64_t generation  = bindless.TableGeneration();
+	const uint32_t dead_before = table.dead_slots;
+	const size_t   desc_bytes  = static_cast<size_t>(descriptor_dwords) * sizeof(uint32_t);
+	m_diff_changed.clear();
 	for (size_t i = 0; i < table.diff_entries.size(); i++) {
 		const uint32_t  entry         = table.diff_entries[i];
 		const uint32_t* now           = m_table_words.data() + entry;
 		uint32_t*       src           = table.src_words.data() + entry;
-		const bool      words_changed = !std::equal(now, now + descriptor_dwords, src);
+		const bool      words_changed = std::memcmp(now, src, desc_bytes) != 0;
 		const uint32_t  old_slot      = table.values[entry];
-		const bool      slot_dead     = old_slot < capacity && m_diff_dead[old_slot] != 0;
-		if (!words_changed && !slot_dead) continue; // the full translation takes the previous slot (same words, live)
+		const bool      slot_dead     = has_dead && old_slot < capacity && m_diff_dead[old_slot] != 0;
+		if (!words_changed && !slot_dead) continue;
 		std::array<uint32_t, 8> words {};
-		std::copy_n(now, descriptor_dwords, words.begin());
+		std::memcpy(words.data(), now, desc_bytes);
 		if (words_changed && tallies) {
-			// The field's tally without the old record and with the new one (the full translation counts every record).
 			auto&                                   tally = table.field_tallies[table.diff_fields[i]];
 			ShaderRecompiler::IR::BindlessFieldTally before {}, after {};
 			ShaderRecompiler::IR::TallyBindlessFieldDescriptor(src, descriptor_dwords == 4u, binding, before);
@@ -3105,38 +3108,79 @@ int RenderExecutor::TranslateTableDiff(BindlessTable::Table& table, uint32_t cov
 		const uint32_t slot     = ResolveTableDescriptor(table, words, frame);
 		table.values[entry]     = slot;
 		table.src_values[entry] = slot;
-		if (!bindless.IsPlaceholderSlot(slot)) m_diff_new.push_back(slot);
-		std::copy_n(now, descriptor_dwords, src);
+		std::memcpy(src, now, desc_bytes);
+		m_diff_changed.push_back({old_slot, slot, slot_dead});
 		stats.fields++;
 	}
-	// The distinct slots in naming order, as the full translation lists them.
-	if (++m_table_stamp == 0u) m_table_stamp = 1u;
-	m_diff_slots.clear();
-	// A slot already listed is skipped by its dense mark (the stamps of earlier translations are older) before its record
-	// is read (the record's stamp is set by this loop only, so the list is the same).
-	if (m_diff_seen.size() < capacity) m_diff_seen.resize(capacity, 0u);
-	for (const uint32_t entry: table.diff_entries) {
-		const uint32_t slot = table.values[entry];
-		if (bindless.IsPlaceholderSlot(slot)) continue;
-		if (slot < capacity) {
-			if (m_diff_seen[slot] == m_table_stamp) continue;
-			m_diff_seen[slot] = m_table_stamp;
-		}
-		auto& info = bindless.GetTableSlot(binding, slot);
-		if (info.stamp == m_table_stamp) continue;
-		info.stamp = m_table_stamp;
-		m_diff_slots.emplace_back(slot, info.generation);
+	if (m_diff_changed.empty() && !has_dead && table.region != 0) {
+		table.src_frame       = frame;
+		table.covered         = covered;
+		table.hash            = hash;
+		table.translated_tick = m_context.GetCommandScheduler().CurrentTick();
+		if (bindless.TableSlotsAliveFast(table)) table.generation = bindless.TableGeneration();
+		stats.unchanged++;
+		if (timed)
+			stats.translate_ns += static_cast<uint64_t>(
+			    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+		return 1;
 	}
-	// A lookup dropped an image meanwhile (the full translation's second round): entry by entry then.
 	if (bindless.TableGeneration() != generation) {
-		for (const auto& [slot, slot_generation]: m_diff_slots) {
-			const auto& info = bindless.GetTableSlot(binding, slot);
-			if (!info.live || info.generation != slot_generation) return fail(6);
+		if (table.dead_slots > dead_before) return fail(6);
+		for (const auto& c: m_diff_changed) {
+			if (bindless.IsPlaceholderSlot(c.new_slot)) continue;
+			if (!bindless.GetTableSlot(binding, c.new_slot).live) return fail(6);
 		}
 	}
-	m_table_old_slots.assign(table.slots.begin(), table.slots.end());
-	table.slots.swap(m_diff_slots);
-	bindless.UpdateTableOwners(table, m_table_old_slots, m_table_stamp, true);
+	const size_t new_capacity = bindless.TableSlotCount(binding);
+	if (table.diff_slot_refs.size() < new_capacity) table.diff_slot_refs.resize(new_capacity, 0u);
+	if (table.diff_slot_pos.size() < new_capacity) table.diff_slot_pos.resize(new_capacity, UINT32_MAX);
+	m_diff_new.clear();
+	bool any_left = false;
+	if (has_dead) {
+		for (const uint32_t dead_slot: table.dead_list) {
+			if (dead_slot >= table.diff_slot_pos.size()) continue;
+			const uint32_t pos = table.diff_slot_pos[dead_slot];
+			if (pos != UINT32_MAX && pos < table.slots.size()) {
+				const auto back  = table.slots.back();
+				table.slots[pos] = back;
+				table.slots.pop_back();
+				if (pos < table.slots.size()) table.diff_slot_pos[back.first] = pos;
+				table.diff_slot_pos[dead_slot] = UINT32_MAX;
+				any_left = true;
+			}
+			table.diff_slot_refs[dead_slot] = 0u;
+		}
+	}
+	for (const auto& c: m_diff_changed) {
+		if (c.old_slot == c.new_slot && !c.was_dead) continue;
+		if (!c.was_dead && !bindless.IsPlaceholderSlot(c.old_slot) && c.old_slot < table.diff_slot_refs.size() &&
+		    table.diff_slot_refs[c.old_slot] > 0u) {
+			if (--table.diff_slot_refs[c.old_slot] == 0u) {
+				const uint32_t pos = table.diff_slot_pos[c.old_slot];
+				if (pos != UINT32_MAX && pos < table.slots.size()) {
+					const auto [s, gen] = table.slots[pos];
+					const auto back     = table.slots.back();
+					table.slots[pos]    = back;
+					table.slots.pop_back();
+					if (pos < table.slots.size()) table.diff_slot_pos[back.first] = pos;
+					table.diff_slot_pos[c.old_slot] = UINT32_MAX;
+					bindless.DetachTableSlot(table, s, gen);
+					any_left = true;
+				}
+			}
+		}
+		if (!bindless.IsPlaceholderSlot(c.new_slot)) {
+			if (table.diff_slot_refs[c.new_slot]++ == 0u) {
+				const auto&    info = bindless.GetTableSlot(binding, c.new_slot);
+				const uint32_t pos  = static_cast<uint32_t>(table.slots.size());
+				table.slots.emplace_back(c.new_slot, info.generation);
+				table.diff_slot_pos[c.new_slot] = pos;
+				bindless.AttachTableSlot(table, c.new_slot, info.generation);
+				m_diff_new.push_back(c.new_slot);
+			}
+		}
+	}
+	table.dead_slots = 0u;
 	table.dead_list.clear();
 	table.src_frame       = frame;
 	table.covered         = covered;
@@ -3144,19 +3188,35 @@ int RenderExecutor::TranslateTableDiff(BindlessTable::Table& table, uint32_t cov
 	table.translated_tick = m_context.GetCommandScheduler().CurrentTick();
 	if (bindless.TableSlotsAliveFast(table)) table.generation = bindless.TableGeneration();
 	if (table.fast_list && table.refreshed_frame != 0) {
-		// A listed table (differential tables step 2; 7.11 town walk: 4,702 checked full refreshes, 209 million slots, none left due
-		// and none GPU-written off the list; +1.5% fps, two live A/B runs): the slots it took are refreshed at the next
-		// refresh (RefreshTableSlots, as the full pass after a translation refreshes them) and the slots that left go from
-		// the table's lists (the full pass rebuilds both lists from the table's slots, stamped by this translation).
-		for (const uint32_t slot: m_diff_new) table.diff_new_slots.emplace_back(slot, bindless.GetTableSlot(binding, slot).generation);
-		const auto left = [&](const std::pair<uint32_t, uint32_t>& e) {
-			const auto& info = bindless.GetTableSlot(binding, e.first);
-			return info.stamp != m_table_stamp || info.generation != e.second;
-		};
-		std::erase_if(table.fast_slots, left);
-		std::erase_if(table.gpu_slots, left);
+		for (const uint32_t slot: m_diff_new)
+			table.diff_new_slots.emplace_back(slot, bindless.GetTableSlot(binding, slot).generation);
+		if (any_left) {
+			const auto left = [&](const std::pair<uint32_t, uint32_t>& e) {
+				if (e.first >= table.diff_slot_pos.size()) return true;
+				const uint32_t pos = table.diff_slot_pos[e.first];
+				return pos == UINT32_MAX || pos >= table.slots.size() || table.slots[pos].second != e.second;
+			};
+			std::erase_if(table.fast_slots, left);
+			std::erase_if(table.gpu_slots, left);
+		}
 	} else {
-		table.refreshed_frame = 0; // its slots are looked up and its images listed before the draw
+		table.refreshed_frame = 0;
+	}
+	if (table.walked && !table.images_remapped) {
+		for (const uint32_t slot: m_diff_new) {
+			const auto& info = bindless.GetTableSlot(binding, slot);
+			if (!info.live) continue;
+			const uint64_t k = (uint64_t {info.image.generation} << 32u) | info.image.index;
+			if (!table.image_set.Contains(k)) {
+				table.image_set.Insert(k);
+				table.unwatched.push_back(info.image);
+			}
+		}
+		if (!m_diff_new.empty()) table.images_version++;
+		const size_t drift_cap = table.slots.size() + (table.slots.size() >> 2u) + 1024u;
+		table.images_dirty     = table.image_set.Size() > drift_cap;
+	} else {
+		table.images_dirty = true;
 	}
 	stats.translated++;
 	const bool stored = bindless.StoreTableRegion(table);
@@ -3291,9 +3351,25 @@ bool RenderExecutor::TranslateBindlessTableFull(BindlessTable::Table& table, uin
 	table.diff_ready     = large && src_taken && table.fields.size() < 65536u;
 	table.diff_signature = TableFieldsSignature(table);
 	table.dead_list.clear();
-	if (!large) {
-		table.diff_entries.clear();
-		table.diff_fields.clear();
+	if (table.diff_ready) {
+		const size_t cap = bindless.TableSlotCount(table.view.binding);
+		table.diff_slot_refs.assign(cap, 0u);
+		table.diff_slot_pos.assign(cap, UINT32_MAX);
+		for (const uint32_t entry: table.diff_entries) {
+			const uint32_t slot = table.values[entry];
+			if (!bindless.IsPlaceholderSlot(slot) && slot < cap) table.diff_slot_refs[slot]++;
+		}
+		for (uint32_t idx = 0; idx < static_cast<uint32_t>(table.slots.size()); idx++) {
+			const uint32_t slot = table.slots[idx].first;
+			if (slot < cap) table.diff_slot_pos[slot] = idx;
+		}
+	} else {
+		table.diff_slot_refs.clear();
+		table.diff_slot_pos.clear();
+		if (!large) {
+			table.diff_entries.clear();
+			table.diff_fields.clear();
+		}
 	}
 	const uint64_t translations = g_ttd_translations.fetch_add(1, std::memory_order_relaxed) + 1u;
 	g_ttd_entries.fetch_add(entries, std::memory_order_relaxed);
@@ -3733,8 +3809,9 @@ void RenderExecutor::RefreshTableSlots(BindlessTable::Table& table, uint64_t fra
 		table.images_epoch = bindless.TableSlotEpoch();
 		table.images_version++; // KYTY_PERF_BINDLESS_CLASSES: a draw that appended the list before appends it again
 		// Refresh events: a list rebuilt with the same images needs no full listing again.
-		table.images_hash  = XXH3_64bits(table.images.data(), table.images.size() * sizeof(ImageId));
-		table.images_dirty = false;
+		table.images_hash     = XXH3_64bits(table.images.data(), table.images.size() * sizeof(ImageId));
+		table.images_dirty    = false;
+		table.images_remapped = false;
 		if (large_timed) {
 			stats.large_list_ns += large_since(list_start);
 			stats.large_lists++;
