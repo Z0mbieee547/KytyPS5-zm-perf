@@ -101,12 +101,18 @@ static bool IsGpuAddressRange(uint64_t vaddr, uint64_t size) {
 	return Graphics::GuestRange {vaddr, size}.Valid();
 }
 
+static thread_local Graphics::RangeSet t_batch_preunmapped;
+static thread_local bool               t_batch_preunmapped_active = false;
+
 static void MapGpuRange(uint64_t vaddr, uint64_t size) {
 #if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
 	if (g_test_gpu_range != nullptr) g_test_gpu_range(true, vaddr, size);
 #endif
 	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size)) {
 		return;
+	}
+	if (t_batch_preunmapped_active && !t_batch_preunmapped.Empty()) {
+		t_batch_preunmapped.Subtract(vaddr, size);
 	}
 	GetGpuResources().MapMemory(vaddr, size);
 }
@@ -294,6 +300,13 @@ static void UnmapGpuRange(uint64_t vaddr, uint64_t size, UnmapCaller caller) {
 #endif
 	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size)) {
 		return;
+	}
+	if (t_batch_preunmapped_active && !t_batch_preunmapped.Empty()) {
+		if (t_batch_preunmapped.Contains(vaddr, size)) {
+			t_batch_preunmapped.Subtract(vaddr, size);
+			return;
+		}
+		t_batch_preunmapped.Subtract(vaddr, size);
 	}
 	GetGpuResources().UnmapMemory(vaddr, size);
 }
@@ -569,24 +582,23 @@ public:
 		char             name[KERNEL_MAXIMUM_NAME_LENGTH];
 	};
 
+	using RangeMap = std::map<uint64_t, Range>;
+	using RangeIt  = RangeMap::iterator;
+	using RangeCIt = RangeMap::const_iterator;
+
 	bool Add(uint64_t start, uint64_t size, uint64_t offset, int protection, int memory_type,
 	         VirtualRangeType type, const char* name, bool disallow_merge = false) {
 		Common::LockGuard lock(m_mutex);
 		const ChangeScope change(*this);
-
-		// A range that wraps past the end of the address space is rejected (upstream f7ae86c98).
-		if (start == 0 || size == 0 || size > UINT64_MAX - start) {
-			return false;
-		}
-		auto position = LowerBound(start);
+		if (start == 0 || size == 0 || size > UINT64_MAX - start) return false;
+		auto position = m_ranges.lower_bound(start);
 		if ((position != m_ranges.end() &&
-		     VirtualRangesOverlap(start, size, position->start, position->size)) ||
+		     VirtualRangesOverlap(start, size, position->second.start, position->second.size)) ||
 		    (position != m_ranges.begin() &&
-		     VirtualRangesOverlap(start, size, std::prev(position)->start,
-		                          std::prev(position)->size))) {
+		     VirtualRangesOverlap(start, size, std::prev(position)->second.start,
+		                          std::prev(position)->second.size))) {
 			return false;
 		}
-
 		Range r {};
 		r.start          = start;
 		r.size           = size;
@@ -596,12 +608,9 @@ public:
 		r.type           = type;
 		r.disallow_merge = disallow_merge;
 		CopyVirtualRangeName(r.name, name);
-		const auto index = static_cast<size_t>(position - m_ranges.begin());
-		m_ranges.insert(position, r);
-		MergeAroundUnlocked(index);
-		if (IsCommittedRangeType(type)) {
-			m_committed.Set(start, size, true);
-		}
+		auto inserted = m_ranges.emplace_hint(position, start, r);
+		MergeAroundUnlocked(inserted);
+		if (IsCommittedRangeType(type)) m_committed.Set(start, size, true);
 		return true;
 	}
 
@@ -609,34 +618,33 @@ public:
 		Common::LockGuard lock(m_mutex);
 		const ChangeScope change(*this);
 		m_committed.Set(start, size, false);
-
-		auto position = LowerBound(start);
-		if (position != m_ranges.end() && position->start == start && position->size == size) {
+		auto position = m_ranges.lower_bound(start);
+		if (position != m_ranges.end() && position->second.start == start && position->second.size == size) {
 			m_ranges.erase(position);
 			return true;
 		}
-		size_t at      = 0;
-		auto   removed = RemoveUnlocked(start, size, &at);
-		// The full merge that followed can only find a pair at the pieces left of the removed span (every other pair
-		// was merged when it was made).
-		MergeSpanUnlocked(at == 0 ? 0 : at - 1, at + 2);
+		auto at      = m_ranges.end();
+		auto removed = RemoveUnlocked(start, size, &at);
+		if (removed && !m_ranges.empty()) {
+			auto merge_begin = at;
+			if (merge_begin != m_ranges.begin()) --merge_begin;
+			auto merge_end = at;
+			for (int step = 0; step < 2 && merge_end != m_ranges.end(); ++step) ++merge_end;
+			MergeSpanUnlocked(merge_begin, merge_end);
+		}
 		return removed;
 	}
 
 	bool HasOverlap(uint64_t start, uint64_t size) {
 		Common::LockGuard lock(m_mutex);
-
 		return FindOverlap(start, size) != nullptr;
 	}
 
 	bool QueryOverlap(uint64_t start, uint64_t size, Range* out) {
 		EXIT_IF(out == nullptr);
 		Common::LockGuard lock(m_mutex);
-
 		const auto* overlap = FindOverlap(start, size);
-		if (overlap == nullptr) {
-			return false;
-		}
+		if (overlap == nullptr) return false;
 		*out = *overlap;
 		return true;
 	}
@@ -644,11 +652,9 @@ public:
 	bool ReleaseReserved(uint64_t start, uint64_t size) {
 		Common::LockGuard lock(m_mutex);
 		const ChangeScope change(*this);
-
-		// Starts are unique (the ranges never overlap and are never empty): the one range starting at `start`.
-		auto position = LowerBound(start);
-		if (position != m_ranges.end() && position->start == start && position->size == size &&
-		    IsReservedRangeType(position->type)) {
+		auto position = m_ranges.lower_bound(start);
+		if (position != m_ranges.end() && position->second.start == start && position->second.size == size &&
+		    IsReservedRangeType(position->second.type)) {
 			m_ranges.erase(position);
 		}
 		return true;
@@ -659,25 +665,15 @@ public:
 	                 const char* name, bool disallow_merge = false) {
 		Common::LockGuard lock(m_mutex);
 		const ChangeScope change(*this);
-
-		if (start == 0 || size == 0 || size > UINT64_MAX - start) {
-			return false;
-		}
-
-		auto current = start;
-		const auto end = start + size;
+		if (start == 0 || size == 0 || size > UINT64_MAX - start) return false;
+		auto       current = start;
+		const auto end     = start + size;
 		while (current < end) {
-			// The one range containing `current` (the ranges never overlap), found by binary search.
 			const Range* candidate = ContainingUnlocked(current);
-			if (candidate != nullptr && candidate->type != expected_type) {
-				candidate = nullptr;
-			}
-			if (candidate == nullptr) {
-				return false;
-			}
+			if (candidate != nullptr && candidate->type != expected_type) candidate = nullptr;
+			if (candidate == nullptr) return false;
 			current = std::min(end, End(candidate->start, candidate->size));
 		}
-
 #if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
 		if (g_test_fail_next_range_replace) {
 			g_test_fail_next_range_replace = false;
@@ -694,10 +690,8 @@ public:
 		replacement.disallow_merge = disallow_merge;
 		CopyVirtualRangeName(replacement.name, name);
 		RemoveUnlocked(start, size);
-		auto position = LowerBound(start);
-		const auto index = static_cast<size_t>(position - m_ranges.begin());
-		m_ranges.insert(position, replacement);
-		MergeAroundUnlocked(index);
+		auto inserted = m_ranges.emplace(start, replacement).first;
+		MergeAroundUnlocked(inserted);
 		m_committed.Set(start, size, IsCommittedRangeType(type));
 		return true;
 	}
@@ -705,11 +699,10 @@ public:
 	void Rename(uint64_t start, uint64_t size, const char* name) {
 		Common::LockGuard lock(m_mutex);
 		const ChangeScope change(*this);
-
-		auto position = LowerBound(start);
-		if (position != m_ranges.end() && position->start == start && position->size == size) {
-			CopyVirtualRangeName(position->name, name);
-			MergeAroundUnlocked(static_cast<size_t>(position - m_ranges.begin()));
+		auto position = m_ranges.lower_bound(start);
+		if (position != m_ranges.end() && position->second.start == start && position->second.size == size) {
+			CopyVirtualRangeName(position->second.name, name);
+			MergeAroundUnlocked(position);
 			return;
 		}
 		EditUnlocked(start, size, [name](Range* r) { CopyVirtualRangeName(r->name, name); });
@@ -718,73 +711,65 @@ public:
 	void Protect(uint64_t start, uint64_t size, int protection) {
 		Common::LockGuard lock(m_mutex);
 		const ChangeScope change(*this);
-
 		EditUnlocked(start, size, [protection](Range* r) { r->protection = protection; });
 	}
 
 	bool Query(uint64_t addr, int flags, Range* out) {
 		EXIT_IF(out == nullptr);
-
 		Common::LockGuard lock(m_mutex);
-
-		auto next = std::upper_bound(
-		    m_ranges.begin(), m_ranges.end(), addr,
-		    [](uint64_t value, const Range& range) { return value < range.start; });
+		auto next = m_ranges.upper_bound(addr);
 		if (next != m_ranges.begin()) {
 			auto current = std::prev(next);
-			if (addr < End(current->start, current->size)) {
-				*out = *current;
+			if (addr < End(current->second.start, current->second.size)) {
+				*out = current->second;
 				return true;
 			}
 		}
-		if (flags != 1 || next == m_ranges.end()) {
-			return false;
-		}
-
-		*out = *next;
+		if (flags != 1 || next == m_ranges.end()) return false;
+		*out = next->second;
 		return true;
 	}
 
 	bool QuerySpan(uint64_t start, uint64_t size, std::vector<Range>* out) {
 		EXIT_IF(out == nullptr);
-
 		Common::LockGuard lock(m_mutex);
 		out->clear();
-		if (start == 0 || size == 0 || size > UINT64_MAX - start) {
-			return false;
-		}
-
-		// From the range containing `start` (or the one before it): every earlier range ends before `start`.
-		auto first = std::upper_bound(m_ranges.begin(), m_ranges.end(), start,
-		                              [](uint64_t value, const Range& range) { return value < range.start; });
-		if (first != m_ranges.begin()) {
-			--first;
-		}
+		if (start == 0 || size == 0 || size > UINT64_MAX - start) return false;
+		auto first = m_ranges.upper_bound(start);
+		if (first != m_ranges.begin()) --first;
 		return QuerySpanFrom(m_ranges, first, start, size, out);
 	}
 
+	void QueryCommittedSubranges(uint64_t start, uint64_t size, std::vector<Graphics::GuestRange>* out) {
+		EXIT_IF(out == nullptr);
+		if (start == 0 || size == 0 || size > UINT64_MAX - start) return;
+		Common::LockGuard lock(m_mutex);
+		const auto        end = start + size;
+		auto              it  = m_ranges.upper_bound(start);
+		if (it != m_ranges.begin()) --it;
+		for (; it != m_ranges.end() && it->second.start < end; ++it) {
+			const auto& r = it->second;
+			if (!IsCommittedRangeType(r.type)) continue;
+			const auto r_end   = End(r.start, r.size);
+			const auto s_start = std::max(start, r.start);
+			const auto s_end   = std::min(end, r_end);
+			if (s_start < s_end) out->push_back(Graphics::GuestRange {s_start, s_end - s_start});
+		}
+	}
 	// Like ClampRangeSize, over every range type (reserved included), without the committed-run cache.
 	uint64_t ClampReservedRangeSize(uint64_t virtual_addr, uint64_t size) {
-		if (virtual_addr == 0 || size == 0 || size > UINT64_MAX - virtual_addr) {
-			return 0;
-		}
+		if (virtual_addr == 0 || size == 0 || size > UINT64_MAX - virtual_addr) return 0;
 		Common::LockGuard lock(m_mutex);
-		auto vma = std::upper_bound(
-		    m_ranges.begin(), m_ranges.end(), virtual_addr,
-		    [](uint64_t value, const Range& range) { return value < range.start; });
-		if (vma == m_ranges.begin()) {
-			return 0;
-		}
+		auto              vma = m_ranges.upper_bound(virtual_addr);
+		if (vma == m_ranges.begin()) return 0;
 		--vma;
-		const auto vma_end = End(vma->start, vma->size);
-		if (virtual_addr < vma->start || virtual_addr >= vma_end) {
-			return 0;
-		}
+		const auto vma_end = End(vma->second.start, vma->second.size);
+		if (virtual_addr < vma->second.start || virtual_addr >= vma_end) return 0;
 		uint64_t clamped_size = std::min(size, vma_end - virtual_addr);
 		uint64_t expected     = virtual_addr + clamped_size;
 		++vma;
-		while (vma != m_ranges.end() && vma->start == expected && clamped_size < size) {
-			const auto chunk = std::min(size - clamped_size, vma->size);
+		while (vma != m_ranges.end() && vma->second.start == expected && clamped_size < size) {
+			const auto chunk = std::min(size - clamped_size, vma->second.size);
 			clamped_size += chunk;
 			expected += chunk;
 			++vma;
@@ -793,46 +778,31 @@ public:
 	}
 
 	uint64_t ClampRangeSize(uint64_t virtual_addr, uint64_t size) {
-		if (virtual_addr == 0 || size == 0 || size > UINT64_MAX - virtual_addr) {
-			return 0;
-		}
-		// The GPU threads clamp every buffer they bind: the page map answers without the lock whenever it covers the range.
+		if (virtual_addr == 0 || size == 0 || size > UINT64_MAX - virtual_addr) return 0;
 		const auto run = m_committed.CommittedRun(virtual_addr, size);
 		return run != CommittedPageMap::Unknown ? run : ClampRangeSizeLocked(virtual_addr, size);
 	}
 
 	uint64_t ClampRangeSizeLocked(uint64_t virtual_addr, uint64_t size) {
 		Common::LockGuard lock(m_mutex);
-
-		auto vma = std::upper_bound(
-		    m_ranges.begin(), m_ranges.end(), virtual_addr,
-		    [](uint64_t value, const Range& range) { return value < range.start; });
-		if (vma == m_ranges.begin()) {
-			return 0;
-		}
+		auto              vma = m_ranges.upper_bound(virtual_addr);
+		if (vma == m_ranges.begin()) return 0;
 		--vma;
-
-		const auto vma_end = End(vma->start, vma->size);
-		if (virtual_addr < vma->start || virtual_addr >= vma_end ||
-		    !IsCommittedRangeType(vma->type)) {
-			return 0;
-		}
-
+		const auto vma_end = End(vma->second.start, vma->second.size);
+		if (virtual_addr < vma->second.start || virtual_addr >= vma_end ||
+		    !IsCommittedRangeType(vma->second.type)) return 0;
 		uint64_t clamped_size = std::min(size, vma_end - virtual_addr);
 		uint64_t expected     = virtual_addr + clamped_size;
 		++vma;
-
-		while (vma != m_ranges.end() && vma->start == expected && IsCommittedRangeType(vma->type) &&
+		while (vma != m_ranges.end() && vma->second.start == expected && IsCommittedRangeType(vma->second.type) &&
 		       clamped_size < size) {
-			const auto chunk = std::min(size - clamped_size, vma->size);
+			const auto chunk = std::min(size - clamped_size, vma->second.size);
 			clamped_size += chunk;
 			expected += chunk;
 			++vma;
 		}
-
 		return clamped_size;
 	}
-
 	// The resolve thread's lookups (any thread): ClampRangeSize's search, under the lock and without its memo, and the
 	// generation of the ranges it searched (every change bumps it under the lock first). Project 15 (the only path since
 	// 10.11: 612M answers checked, 0 different; live A/B in the noise): first the page map's answer without the lock
@@ -896,22 +866,17 @@ public:
 	// m_mutex held.
 	uint64_t ClampRangeSizeSearch(uint64_t virtual_addr, uint64_t size, uint64_t& generation) {
 		generation = m_generation.load(std::memory_order_relaxed);
-		auto vma   = std::upper_bound(m_ranges.begin(), m_ranges.end(), virtual_addr,
-		                              [](uint64_t value, const Range& range) { return value < range.start; });
-		if (vma == m_ranges.begin()) {
-			return 0;
-		}
+		auto vma   = m_ranges.upper_bound(virtual_addr);
+		if (vma == m_ranges.begin()) return 0;
 		--vma;
-		const auto vma_end = End(vma->start, vma->size);
-		if (virtual_addr < vma->start || virtual_addr >= vma_end || !IsCommittedRangeType(vma->type)) {
-			return 0;
-		}
+		const auto vma_end = End(vma->second.start, vma->second.size);
+		if (virtual_addr < vma->second.start || virtual_addr >= vma_end || !IsCommittedRangeType(vma->second.type)) return 0;
 		uint64_t clamped_size = std::min(size, vma_end - virtual_addr);
 		uint64_t expected     = virtual_addr + clamped_size;
 		++vma;
-		while (vma != m_ranges.end() && vma->start == expected && IsCommittedRangeType(vma->type) &&
+		while (vma != m_ranges.end() && vma->second.start == expected && IsCommittedRangeType(vma->second.type) &&
 		       clamped_size < size) {
-			const auto chunk = std::min(size - clamped_size, vma->size);
+			const auto chunk = std::min(size - clamped_size, vma->second.size);
 			clamped_size += chunk;
 			expected += chunk;
 			++vma;
@@ -923,29 +888,20 @@ public:
 
 	uint64_t CountPageTableEntries(bool gpu) {
 		Common::LockGuard lock(m_mutex);
-
 		uint64_t used = 0;
-		for (const auto& r: m_ranges) {
-			if (!IsCommittedRangeType(r.type) || r.size == 0) {
-				continue;
-			}
-
-			const bool has_cpu_access =
-			    (r.protection & (PROT_CPU_READ | PROT_CPU_WRITE | PROT_CPU_EXEC)) != 0;
+		for (const auto& [start_key, r]: m_ranges) {
+			(void)start_key;
+			if (!IsCommittedRangeType(r.type) || r.size == 0) continue;
+			const bool has_cpu_access = (r.protection & (PROT_CPU_READ | PROT_CPU_WRITE | PROT_CPU_EXEC)) != 0;
 			const bool has_gpu_access = (r.protection & (PROT_GPU_READ | PROT_GPU_WRITE)) != 0;
-			if (gpu ? !has_gpu_access : !has_cpu_access) {
-				continue;
-			}
-
+			if (gpu ? !has_gpu_access : !has_cpu_access) continue;
 			const auto end         = End(r.start, r.size);
 			const auto first_entry = r.start / PAGE_TABLE_GRANULARITY;
 			const auto last_entry  = (end - 1) / PAGE_TABLE_GRANULARITY;
 			used += last_entry - first_entry + 1;
 		}
-
 		return used;
 	}
-
 private:
 	static uint64_t End(uint64_t start, uint64_t size) {
 		return (UINT64_MAX - start < size ? UINT64_MAX : start + size);
@@ -962,225 +918,169 @@ private:
 		       std::strncmp(left.name, right.name, KERNEL_MAXIMUM_NAME_LENGTH) == 0;
 	}
 
-	std::vector<Range>::iterator LowerBound(uint64_t start) {
-		return std::lower_bound(
-		    m_ranges.begin(), m_ranges.end(), start,
-		    [](const Range& range, uint64_t value) { return range.start < value; });
-	}
-
-	void MergeAroundUnlocked(size_t index) {
-		if (index >= m_ranges.size()) {
-			return;
-		}
-		if (index != 0) {
-			auto& previous = m_ranges[index - 1];
-			auto& current  = m_ranges[index];
-			if (End(previous.start, previous.size) == current.start &&
-			    SameMergeKey(previous, current)) {
-				previous.size += current.size;
-				m_ranges.erase(m_ranges.begin() + static_cast<std::ptrdiff_t>(index));
-				index--;
+	void MergeAroundUnlocked(RangeIt it) {
+		if (it == m_ranges.end()) return;
+		if (it != m_ranges.begin()) {
+			auto previous = std::prev(it);
+			if (End(previous->second.start, previous->second.size) == it->second.start &&
+			    SameMergeKey(previous->second, it->second)) {
+				previous->second.size += it->second.size;
+				m_ranges.erase(it);
+				it = previous;
 			}
 		}
-		while (index + 1 < m_ranges.size()) {
-			auto& current = m_ranges[index];
-			auto& next    = m_ranges[index + 1];
-			if (End(current.start, current.size) != next.start || !SameMergeKey(current, next)) {
-				break;
-			}
-			current.size += next.size;
-			m_ranges.erase(m_ranges.begin() + static_cast<std::ptrdiff_t>(index + 1));
+		for (auto next = std::next(it); next != m_ranges.end();) {
+			if (End(it->second.start, it->second.size) != next->second.start ||
+			    !SameMergeKey(it->second, next->second)) break;
+			it->second.size += next->second.size;
+			next = m_ranges.erase(next);
 		}
 	}
 
-	// The ranges are kept sorted by start, never overlap and are never empty, and every change merges the pairs it
-	// creates; so the ranges a change touches are consecutive, found by binary search, and edited in place. Before,
-	// every remove/edit copied all ranges into new vectors and sorted and merged the whole list: with
-	// ~60,000 ranges and hundreds of changes a second while the game streams in (torii save), that was ~5 GB/s of
-	// fresh memory (1.4 M demand-zero page faults a second) for ~35 s of a start.
-
+	// The ranges are stored in a std::map keyed by start (never overlapping, never empty) so every
+	// insert/remove/split/merge is O(log N) with zero tail memmove even at ~60,000 ranges during streaming.
 	static Range Piece(const Range& source, uint64_t start, uint64_t end) {
 		Range piece = source;
 		piece.start = start;
 		piece.size  = end - start;
-		if (piece.type == VirtualRangeType::Direct) {
-			piece.offset += start - source.start;
-		}
+		if (piece.type == VirtualRangeType::Direct) piece.offset += start - source.start;
 		return piece;
 	}
 
-	// The first range overlapping [start, start + size), m_ranges.size() when none.
-	size_t FirstOverlapIndex(uint64_t start, uint64_t size) const {
-		auto it = std::upper_bound(m_ranges.begin(), m_ranges.end(), start,
-		                           [](uint64_t value, const Range& range) { return value < range.start; });
-		if (it != m_ranges.begin() && VirtualRangesOverlap(start, size, std::prev(it)->start, std::prev(it)->size)) {
-			--it;
+	RangeIt FirstOverlapIter(uint64_t start, uint64_t size) {
+		auto it = m_ranges.upper_bound(start);
+		if (it != m_ranges.begin() &&
+		    VirtualRangesOverlap(start, size, std::prev(it)->second.start, std::prev(it)->second.size)) --it;
+		if (it == m_ranges.end() || !VirtualRangesOverlap(start, size, it->second.start, it->second.size)) {
+			return m_ranges.end();
 		}
-		if (it == m_ranges.end() || !VirtualRangesOverlap(start, size, it->start, it->size)) {
-			return m_ranges.size();
-		}
-		return static_cast<size_t>(it - m_ranges.begin());
+		return it;
 	}
 
-	// One past the last range overlapping [start, start + size), from the first one.
-	size_t OverlapEndIndex(size_t first, uint64_t start, uint64_t size) const {
+	RangeIt OverlapEndIter(RangeIt first, uint64_t start, uint64_t size) {
 		auto last = first;
-		while (last < m_ranges.size() && VirtualRangesOverlap(start, size, m_ranges[last].start, m_ranges[last].size)) {
-			last++;
+		while (last != m_ranges.end() && VirtualRangesOverlap(start, size, last->second.start, last->second.size)) {
+			++last;
 		}
 		return last;
 	}
 
 	const Range* ContainingUnlocked(uint64_t addr) const {
-		auto next = std::upper_bound(m_ranges.begin(), m_ranges.end(), addr,
-		                             [](uint64_t value, const Range& range) { return value < range.start; });
-		if (next == m_ranges.begin()) {
-			return nullptr;
-		}
-		const auto& current = *std::prev(next);
+		auto next = m_ranges.upper_bound(addr);
+		if (next == m_ranges.begin()) return nullptr;
+		const auto& current = std::prev(next)->second;
 		return addr < End(current.start, current.size) ? &current : nullptr;
 	}
 
-	// m_ranges[first, last) becomes pieces[0, count) (one move of the tail at most).
-	void ReplaceRangesUnlocked(size_t first, size_t last, const Range* pieces, size_t count) {
-		const size_t replaced = last - first;
-		const size_t common   = std::min(replaced, count);
-		for (size_t i = 0; i < common; i++) {
-			m_ranges[first + i] = pieces[i];
-		}
-		if (replaced > count) {
-			m_ranges.erase(m_ranges.begin() + static_cast<std::ptrdiff_t>(first + count),
-			               m_ranges.begin() + static_cast<std::ptrdiff_t>(last));
-		} else if (count > replaced) {
-			m_ranges.insert(m_ranges.begin() + static_cast<std::ptrdiff_t>(last), pieces + replaced, pieces + count);
-		}
-	}
-
-	// Merges, left to right, the adjacent pairs with the same key among m_ranges[first..last] (as the full merge did).
-	void MergeSpanUnlocked(size_t first, size_t last) {
-		if (m_ranges.empty()) {
-			return;
-		}
-		last = std::min(last, m_ranges.size() - 1);
-		auto index = first;
-		while (index < last) {
-			auto&       current = m_ranges[index];
-			const auto& next    = m_ranges[index + 1];
-			if (End(current.start, current.size) == next.start && SameMergeKey(current, next)) {
-				current.size += next.size;
-				m_ranges.erase(m_ranges.begin() + static_cast<std::ptrdiff_t>(index + 1));
-				last--;
+	void MergeSpanUnlocked(RangeIt first, RangeIt last_exclusive) {
+		if (first == last_exclusive || first == m_ranges.end()) return;
+		auto it = first;
+		while (it != last_exclusive) {
+			auto next = std::next(it);
+			if (next == last_exclusive || next == m_ranges.end()) break;
+			if (End(it->second.start, it->second.size) == next->second.start &&
+			    SameMergeKey(it->second, next->second)) {
+				it->second.size += next->second.size;
+				m_ranges.erase(next);
 			} else {
-				index++;
+				it = next;
 			}
 		}
 	}
 
 	template <typename EditFunc>
 	void EditUnlocked(uint64_t start, uint64_t size, EditFunc edit) {
-		if (size == 0) {
-			return;
+		if (size == 0) return;
+		auto first = FirstOverlapIter(start, size);
+		if (first == m_ranges.end()) return;
+		auto       last     = OverlapEndIter(first, start, size);
+		const auto edit_end = End(start, size);
+		std::vector<Range> pieces;
+		for (auto it = first; it != last; ++it) {
+			const Range& r         = it->second;
+			const auto   r_end     = End(r.start, r.size);
+			const auto   mid_start = std::max(start, r.start);
+			const auto   mid_end   = std::min(edit_end, r_end);
+			if (r.start < mid_start) pieces.push_back(Piece(r, r.start, mid_start));
+			Range mid = Piece(r, mid_start, mid_end);
+			edit(&mid);
+			pieces.push_back(mid);
+			if (mid_end < r_end) pieces.push_back(Piece(r, mid_end, r_end));
 		}
-		const auto first = FirstOverlapIndex(start, size);
-		if (first != m_ranges.size()) {
-			const auto last     = OverlapEndIndex(first, start, size);
-			const auto edit_end = End(start, size);
-			std::vector<Range> pieces;
-			pieces.reserve(last - first + 2u);
-			for (auto index = first; index < last; index++) {
-				const Range r         = m_ranges[index];
-				const auto  r_end     = End(r.start, r.size);
-				const auto  mid_start = std::max(start, r.start);
-				const auto  mid_end   = std::min(edit_end, r_end);
-				if (r.start < mid_start) {
-					pieces.push_back(Piece(r, r.start, mid_start));
-				}
-				Range mid = Piece(r, mid_start, mid_end);
-				edit(&mid);
-				pieces.push_back(mid);
-				if (mid_end < r_end) {
-					pieces.push_back(Piece(r, mid_end, r_end));
-				}
-			}
-			ReplaceRangesUnlocked(first, last, pieces.data(), pieces.size());
-			// The full merge that followed: the range before the span, its pieces and the range after them.
-			MergeSpanUnlocked(first == 0 ? 0 : first - 1, first + pieces.size());
+		auto after          = m_ranges.erase(first, last);
+		auto first_inserted = after;
+		for (size_t i = 0; i < pieces.size(); ++i) {
+			auto ins = m_ranges.emplace_hint(after, pieces[i].start, pieces[i]);
+			if (i == 0) first_inserted = ins;
 		}
+		auto merge_begin = first_inserted;
+		if (merge_begin != m_ranges.begin()) --merge_begin;
+		auto merge_end = after;
+		if (merge_end != m_ranges.end()) ++merge_end;
+		MergeSpanUnlocked(merge_begin, merge_end);
 	}
 
-	// Removes [start, start + size) from the ranges; `at` (if not null) gets the index where what is left of the first
-	// and the last overlapping range now stands.
-	bool RemoveUnlocked(uint64_t start, uint64_t size, size_t* at = nullptr) {
+	bool RemoveUnlocked(uint64_t start, uint64_t size, RangeIt* at = nullptr) {
 		if (size == 0) {
+			if (at != nullptr) *at = m_ranges.end();
 			return false;
 		}
-		const auto first = FirstOverlapIndex(start, size);
-		if (at != nullptr) {
-			*at = first;
-		}
-		if (first == m_ranges.size()) {
+		auto first = FirstOverlapIter(start, size);
+		if (first == m_ranges.end()) {
+			if (at != nullptr) *at = m_ranges.end();
 			return false;
 		}
-		const auto last    = OverlapEndIndex(first, start, size);
-		const auto rem_end = End(start, size);
-		// Only the first range can keep a part before the span and only the last one a part after it.
+		auto                 last    = OverlapEndIter(first, start, size);
+		const auto           rem_end = End(start, size);
 		std::array<Range, 2> pieces {};
 		size_t               count = 0;
-		const auto&          head  = m_ranges[first];
-		if (head.start < start) {
-			pieces[count++] = Piece(head, head.start, start);
-		}
-		const auto& tail     = m_ranges[last - 1];
+		const Range          head  = first->second;
+		if (head.start < start) pieces[count++] = Piece(head, head.start, start);
+		const Range tail     = std::prev(last)->second;
 		const auto  tail_end = End(tail.start, tail.size);
-		if (rem_end < tail_end) {
-			pieces[count++] = Piece(tail, rem_end, tail_end);
+		if (rem_end < tail_end) pieces[count++] = Piece(tail, rem_end, tail_end);
+		auto after          = m_ranges.erase(first, last);
+		auto first_inserted = after;
+		for (size_t i = 0; i < count; ++i) {
+			auto ins = m_ranges.emplace_hint(after, pieces[i].start, pieces[i]);
+			if (i == 0) first_inserted = ins;
 		}
-		ReplaceRangesUnlocked(first, last, pieces.data(), count);
+		if (at != nullptr) *at = first_inserted;
 		return true;
 	}
 
-	static bool QuerySpanFrom(const std::vector<Range>& ranges, std::vector<Range>::const_iterator from,
+	static bool QuerySpanFrom(const RangeMap& ranges, RangeCIt from,
 	                          uint64_t start, uint64_t size, std::vector<Range>* out) {
 		out->clear();
 		const auto end     = start + size;
 		auto       current = start;
 		for (auto it = from; it != ranges.end(); ++it) {
-			const auto& range     = *it;
+			const auto& range     = it->second;
 			const auto  range_end = End(range.start, range.size);
-			if (range_end <= current) {
-				continue;
-			}
-			if (range.start > current) {
-				break;
-			}
-
+			if (range_end <= current) continue;
+			if (range.start > current) break;
 			Range part = range;
 			part.start = current;
 			part.size  = std::min(end, range_end) - current;
-			if (part.type == VirtualRangeType::Direct) {
-				part.offset += current - range.start;
-			}
+			if (part.type == VirtualRangeType::Direct) part.offset += current - range.start;
 			out->push_back(part);
 			current += part.size;
-			if (current == end) {
-				return true;
-			}
+			if (current == end) return true;
 		}
-
 		out->clear();
 		return false;
 	}
 
 	Range* FindOverlap(uint64_t start, uint64_t size) {
-		auto position = LowerBound(start);
+		auto position = m_ranges.lower_bound(start);
 		if (position != m_ranges.end() &&
-		    VirtualRangesOverlap(start, size, position->start, position->size)) {
-			return &*position;
+		    VirtualRangesOverlap(start, size, position->second.start, position->second.size)) {
+			return &position->second;
 		}
 		if (position != m_ranges.begin()) {
 			auto previous = std::prev(position);
-			if (VirtualRangesOverlap(start, size, previous->start, previous->size)) {
-				return &*previous;
+			if (VirtualRangesOverlap(start, size, previous->second.start, previous->second.size)) {
+				return &previous->second;
 			}
 		}
 		return nullptr;
@@ -1210,7 +1110,7 @@ private:
 		return (next.fetch_add(1, std::memory_order_relaxed) + 1) << 40u;
 	}
 
-	std::vector<Range>    m_ranges;
+	RangeMap              m_ranges;
 	Common::Mutex         m_mutex;
 	std::atomic<uint64_t> m_generation {NextGenerationBase()};
 	CommittedPageMap      m_committed;
@@ -5377,6 +5277,53 @@ int KYTY_SYSV_ABI KernelMtypeprotect(const void* addr, size_t len, int type, int
 	return ProtectMemory(addr, len, prot);
 }
 
+struct BatchGpuUnmapScope {
+	bool active = false;
+
+	explicit BatchGpuUnmapScope(const KernelBatchMapEntry* entries, int num_entries, int flags) {
+		if (g_gpu_resources == nullptr || num_entries <= 1 || t_batch_preunmapped_active) return;
+		constexpr int GUEST_MAP_FIXED = 0x10;
+		const bool    fixed           = (flags & GUEST_MAP_FIXED) != 0;
+		Graphics::RangeSet merged;
+		for (int i = 0; i < num_entries; ++i) {
+			const auto& e = entries[i];
+			if (e.length == 0 || e.operation < 0 || e.operation > 4) break;
+			if (e.operation == 1 || (e.operation == 0 && fixed && e.start != nullptr)) {
+				const auto start = reinterpret_cast<uint64_t>(e.start);
+				if (IsGpuAddressRange(start, e.length)) merged.Add(start, e.length);
+			}
+		}
+		if (merged.Empty()) return;
+		std::vector<Graphics::GuestRange> ranges;
+		merged.ForEach([&](uint64_t start, uint64_t end) {
+			if (end > start) ranges.push_back(Graphics::GuestRange {start, end - start});
+		});
+		if (ranges.empty()) return;
+		GetGpuResources().UnmapMemoryBatch(ranges);
+		t_batch_preunmapped        = std::move(merged);
+		t_batch_preunmapped_active = true;
+		active                     = true;
+	}
+
+	~BatchGpuUnmapScope() {
+		if (!active) return;
+		t_batch_preunmapped_active = false;
+		if (!t_batch_preunmapped.Empty() && g_gpu_resources != nullptr && g_virtual_ranges != nullptr) {
+			std::vector<Graphics::GuestRange> restore;
+			t_batch_preunmapped.ForEach([&](uint64_t start, uint64_t end) {
+				if (end > start) g_virtual_ranges->QueryCommittedSubranges(start, end - start, &restore);
+			});
+			for (const auto& r: restore) {
+				if (IsGpuAddressRange(r.address, r.size)) GetGpuResources().MapMemory(r.address, r.size);
+			}
+		}
+		t_batch_preunmapped.Clear();
+	}
+
+	BatchGpuUnmapScope(const BatchGpuUnmapScope&)            = delete;
+	BatchGpuUnmapScope& operator=(const BatchGpuUnmapScope&) = delete;
+};
+
 int KYTY_SYSV_ABI KernelBatchMap2(KernelBatchMapEntry* entries, int num_entries,
                                   int* num_entries_out, int flags) {
 	PRINT_NAME();
@@ -5398,13 +5345,32 @@ int KYTY_SYSV_ABI KernelBatchMap2(KernelBatchMapEntry* entries, int num_entries,
 		MAP_OP_TYPE_PROTECT = 4,
 	};
 
-	if (entries == nullptr || num_entries < 0) {
-		return KERNEL_ERROR_EINVAL;
-	}
+	if (entries == nullptr || num_entries < 0) return KERNEL_ERROR_EINVAL;
+
+	BatchGpuUnmapScope gpu_unmap_scope(entries, num_entries, flags);
+
+	constexpr int GUEST_MAP_FIXED = 0x10;
+	const bool    fixed           = (flags & GUEST_MAP_FIXED) != 0;
+
+	auto execute_single = [&](KernelBatchMapEntry* entry) -> int {
+		switch (entry->operation) {
+			case MAP_OP_MAP_DIRECT:
+				return MapDirectMemory(&entry->start, entry->length, entry->protection, flags,
+				                       static_cast<int64_t>(entry->offset), 0, "anon");
+			case MAP_OP_UNMAP:
+				return UnmapMemory(reinterpret_cast<uint64_t>(entry->start), entry->length);
+			case MAP_OP_PROTECT:
+			case MAP_OP_TYPE_PROTECT:
+				return ProtectMemory(entry->start, entry->length, entry->protection);
+			case MAP_OP_MAP_FLEXIBLE:
+				return MapFlexibleMemory(&entry->start, entry->length, entry->protection, flags, "anon");
+			default: return KERNEL_ERROR_EINVAL;
+		}
+	};
 
 	int processed = 0;
 
-	for (int i = 0; i < num_entries; i++, processed++) {
+	for (int i = 0; i < num_entries;) {
 		auto* entry = &entries[i];
 
 		LOGF("\t [%d] start = %p, offset = 0x%016" PRIx64 ", length = 0x%016" PRIx64
@@ -5418,37 +5384,81 @@ int KYTY_SYSV_ABI KernelBatchMap2(KernelBatchMapEntry* entries, int num_entries,
 			break;
 		}
 
-		int result = OK;
-		switch (entry->operation) {
-			case MAP_OP_MAP_DIRECT:
-				result = MapDirectMemory(&entry->start, entry->length, entry->protection, flags,
-				                         static_cast<int64_t>(entry->offset), 0, "anon");
-				break;
-			case MAP_OP_UNMAP:
-				result = UnmapMemory(reinterpret_cast<uint64_t>(entry->start), entry->length);
-				break;
-			case MAP_OP_PROTECT:
-			case MAP_OP_TYPE_PROTECT:
-				result = ProtectMemory(entry->start, entry->length, entry->protection);
-				break;
-			case MAP_OP_MAP_FLEXIBLE:
-				result = MapFlexibleMemory(&entry->start, entry->length, entry->protection, flags,
-				                           "anon");
-				break;
-			default: result = KERNEL_ERROR_EINVAL; break;
+		int      run_end   = i + 1;
+		uint64_t run_start = reinterpret_cast<uint64_t>(entry->start);
+		uint64_t total_len = entry->length;
+
+		if (entry->operation == MAP_OP_UNMAP) {
+			while (run_end < num_entries) {
+				const auto& next = entries[run_end];
+				if (next.operation != MAP_OP_UNMAP || next.length == 0 ||
+				    total_len > UINT64_MAX - next.length || run_start > UINT64_MAX - total_len ||
+				    reinterpret_cast<uint64_t>(next.start) != run_start + total_len) break;
+				total_len += next.length;
+				++run_end;
+			}
+		} else if (entry->operation == MAP_OP_MAP_DIRECT && fixed && entry->start != nullptr) {
+			while (run_end < num_entries) {
+				const auto& next = entries[run_end];
+				if (next.operation != MAP_OP_MAP_DIRECT || next.length == 0 ||
+				    next.protection != entry->protection || next.type != entry->type ||
+				    total_len > UINT64_MAX - next.length || run_start > UINT64_MAX - total_len ||
+				    entry->offset > UINT64_MAX - total_len ||
+				    reinterpret_cast<uint64_t>(next.start) != run_start + total_len ||
+				    next.offset != entry->offset + total_len) break;
+				total_len += next.length;
+				++run_end;
+			}
+		} else if (entry->operation == MAP_OP_PROTECT || entry->operation == MAP_OP_TYPE_PROTECT) {
+			while (run_end < num_entries) {
+				const auto& next = entries[run_end];
+				if ((next.operation != MAP_OP_PROTECT && next.operation != MAP_OP_TYPE_PROTECT) ||
+				    next.length == 0 || next.protection != entry->protection ||
+				    total_len > UINT64_MAX - next.length || run_start > UINT64_MAX - total_len ||
+				    reinterpret_cast<uint64_t>(next.start) != run_start + total_len) break;
+				total_len += next.length;
+				++run_end;
+			}
 		}
 
-		if (result != OK) {
-			if (num_entries_out != nullptr) {
-				*num_entries_out = processed;
+		const int run_len = run_end - i;
+		int       result  = OK;
+		if (run_len > 1) {
+			if (entry->operation == MAP_OP_UNMAP) {
+				result = UnmapMemory(run_start, total_len);
+			} else if (entry->operation == MAP_OP_MAP_DIRECT) {
+				void* run_ptr = entry->start;
+				result        = MapDirectMemory(&run_ptr, total_len, entry->protection, flags,
+				                                static_cast<int64_t>(entry->offset), 0, "anon");
+			} else {
+				result = ProtectMemory(entry->start, total_len, entry->protection);
 			}
+			if (result == OK) {
+				i = run_end;
+				processed += run_len;
+				continue;
+			}
+			for (int j = i; j < run_end; ++j, ++processed) {
+				result = execute_single(&entries[j]);
+				if (result != OK) {
+					if (num_entries_out != nullptr) *num_entries_out = processed;
+					return result;
+				}
+			}
+			i = run_end;
+			continue;
+		}
+
+		result = execute_single(entry);
+		if (result != OK) {
+			if (num_entries_out != nullptr) *num_entries_out = processed;
 			return result;
 		}
+		++i;
+		++processed;
 	}
 
-	if (num_entries_out != nullptr) {
-		*num_entries_out = processed;
-	}
+	if (num_entries_out != nullptr) *num_entries_out = processed;
 
 	return (processed == num_entries ? OK : KERNEL_ERROR_EINVAL);
 }

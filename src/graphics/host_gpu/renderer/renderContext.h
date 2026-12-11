@@ -23,6 +23,7 @@
 #include <memory>
 #include <optional>
 #include <shared_mutex>
+#include <span>
 #include <vector>
 
 namespace Libs::VideoOut {
@@ -74,6 +75,7 @@ public:
 	[[nodiscard]] bool IsMapped(uint64_t vaddr, uint64_t size) const noexcept;
 	void               MapMemory(uint64_t vaddr, uint64_t size);
 	void               UnmapMemory(uint64_t vaddr, uint64_t size);
+	void               UnmapMemoryBatch(std::span<const GuestRange> ranges);
 	void               PrepareBda();
 	void               RunGarbageCollector();
 

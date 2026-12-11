@@ -316,6 +316,95 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 	m_gpu->SendCommandSync(unmap);
 }
 
+void RenderContext::UnmapMemoryBatch(std::span<const GuestRange> ranges) {
+	if (ranges.empty()) {
+		return;
+	}
+	if (ranges.size() == 1) {
+		UnmapMemory(ranges[0].address, ranges[0].size);
+		return;
+	}
+	if (CommandScheduler::InDeferredOperation()) {
+		EXIT("unsupported memory unmap batch from an asynchronous GPU completion, "
+		     "count=%zu first=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
+		     ranges.size(), ranges[0].address, ranges[0].size);
+	}
+	const auto unmap = [this, ranges] {
+		bool deferred = false;
+		if (m_command_scheduler.Active()) {
+			bool any_images                 = false;
+			bool any_heap_keys              = false;
+			bool any_registered_or_priority = m_command_scheduler.HasPendingPriorityOperations();
+			for (const auto& range: ranges) {
+				if (m_texture_cache.IsRegionRegistered(range.address, range.size)) {
+					any_images                 = true;
+					any_registered_or_priority = true;
+					if (!any_heap_keys &&
+					    m_texture_cache.AnyUnmapImage(range.address, range.size,
+					                                  [&](ImageId id) { return m_bindless_table.HasImageKeys(id); })) {
+						any_heap_keys = true;
+					}
+				} else if (!any_registered_or_priority && m_buffer_cache.IsRegionRegistered(range.address, range.size)) {
+					any_registered_or_priority = true;
+				}
+			}
+			if (any_registered_or_priority) {
+				const auto              tick = m_command_scheduler.CurrentTick();
+				SyncTimeline::SiteScope timeline_site(SyncTimeline::Site::Unmap);
+				if (any_heap_keys) {
+					m_command_scheduler.Finish();
+					m_command_scheduler.WaitPriorityOperations(tick);
+					m_bindless_table.unmap_defer.keys++;
+					ReportUnmapDefer(m_bindless_table.unmap_defer);
+					deferred = false;
+				} else {
+					if (any_images && !m_command_scheduler.Current().IsInvalid()) {
+						m_command_scheduler.Flush();
+					}
+					uint64_t max_publish = 0;
+					for (const auto& range: ranges) {
+						if (const uint64_t publish = m_buffer_cache.PendingGuestWriteTick(range.address, range.size);
+						    publish > max_publish) {
+							max_publish = publish;
+						}
+					}
+					if (max_publish != 0) {
+						m_command_scheduler.Wait(max_publish);
+						m_command_scheduler.WaitPriorityOperations(max_publish);
+					}
+					if (any_images) {
+						m_bindless_table.unmap_defer.defer++;
+						ReportUnmapDefer(m_bindless_table.unmap_defer);
+					}
+					deferred = any_images;
+				}
+			}
+		}
+		for (const auto& range: ranges) {
+			if (m_command_scheduler.Active()) m_buffer_cache.UnmapDirect(range.address, range.size);
+			m_buffer_cache.InvalidateMemory(range.address, range.size);
+			m_buffer_cache.ClearFallback(range.address, range.size);
+			if (range.Valid()) {
+				m_page_manager.DisarmImageRead(range.address, range.size);
+			}
+		}
+		m_bindless_table.SetUnmapDeferred(deferred);
+		for (const auto& range: ranges) {
+			m_texture_cache.UnmapMemory(range.address, range.size);
+		}
+		m_bindless_table.SetUnmapDeferred(false);
+		std::lock_guard lock(m_mapped_ranges_mutex);
+		for (const auto& range: ranges) {
+			m_mapped_ranges.Subtract(range.address, range.size);
+		}
+	};
+	if (m_gpu == nullptr || m_gpu->IsStopping()) {
+		unmap();
+		return;
+	}
+	m_gpu->SendCommandSync(unmap);
+}
+
 void RenderContext::PrepareBda() {
 	const Common::SlowFrame::Scope slow_frame_scope(Common::SlowFrame::Bda); // KYTY_TRACE_SLOW_FRAMES
 	const ChunkLead::FloorTimer floor_bda(ChunkLead::FpBda); // KYTY_TRACE_PEEK_CENSUS (project 15 N3.0)
