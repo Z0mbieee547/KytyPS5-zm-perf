@@ -178,6 +178,7 @@ public:
 	// N4.2b (KYTY_CHECK_PLAN_BUFFERS=2, diagnostic): the running draw's plan entries; every acquisition with an entry of
 	// its key is checked against it (the entry's proof, today's path quiet and with the same buffer and offset).
 	static void SetPlanBuffers(std::vector<PlanBuffer>* entries);
+	[[nodiscard]] static bool HasPlanBuffers() noexcept;
 	[[nodiscard]] static bool PlanBufferCheck();
 	// Project 15 way B P1: the running draw's plan entry of a stage's read-only buffer resource (the first unused one of that
 	// program and resource from the shared cursor; null without a plan). The only path since batch 1 (10.11).
@@ -281,6 +282,10 @@ public:
 	static constexpr uint64_t AppendMinPoolBytes = 1024u * 1024u;
 	// RebindBuffers of a dispatch with tagged pools: their counters (own marks, not foreign writes), cleared after.
 	void AppendSetDispatchCounters(std::vector<uint64_t> counters) { m_append_self_counters = std::move(counters); }
+	std::vector<uint64_t>& AppendDispatchCountersBuffer() noexcept {
+		m_append_self_counters.clear();
+		return m_append_self_counters;
+	}
 	// NativeStorageBuffer, before ObtainBuffer marks a tagged pool: opens the pool's cycle (bytes GPU-dirty now are kept).
 	void AppendBeforePoolMark(uint64_t vaddr, uint64_t size);
 	void AppendSetTaggedObtain(bool on) { m_append_tagged_obtain = on; }

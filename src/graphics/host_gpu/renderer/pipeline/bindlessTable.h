@@ -312,6 +312,9 @@ public:
 	[[nodiscard]] std::mutex& BinderMutex() noexcept { return m_binder_mutex; }
 	[[nodiscard]] size_t DrawHeapCount() const noexcept { return m_draw_heaps.size(); }
 	[[nodiscard]] size_t DrawTableCount() const noexcept { return m_draw_tables.size(); }
+	[[nodiscard]] bool HasPendingCommitWork() const noexcept {
+		return m_has_pending_commit_work.load(std::memory_order_acquire);
+	}
 	[[nodiscard]] uint64_t HeapFailures() const noexcept { return m_heap_failures; }
 	[[nodiscard]] uint64_t HeapEvictions() const noexcept { return m_heap_evictions; }
 
@@ -781,6 +784,7 @@ private:
 		uint64_t tick    = 0; // command-buffer tick of the drop
 	};
 	std::vector<DroppedSlot>                          m_table_slots_dropped; // freed after a commit in a later tick
+	std::atomic<bool>                                 m_has_pending_commit_work {false};
 	// A guest unmap: whether its drops are deferred, and the slots it dropped whose deferred point has not come yet
 	// (binding << 32 | slot).
 	void                         DeferUnmapDrop(uint32_t binding, uint32_t slot, vk::ImageView placeholder);

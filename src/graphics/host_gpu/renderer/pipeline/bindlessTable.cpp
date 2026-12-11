@@ -734,6 +734,7 @@ void BindlessTable::MarkInDraw(Heap& heap) {
 		heap.in_draw++;
 		heap.in_draw_plan = m_plan_serial;
 		m_draw_heaps.push_back(&heap);
+		m_has_pending_commit_work.store(true, std::memory_order_release);
 		m_plan_heap_pushes++;
 	}
 }
@@ -795,6 +796,10 @@ void BindlessTable::MarkDrawHeapsCommitted(uint64_t tick, size_t heaps_end, size
 			free_slots(slots);
 		}
 	}
+	const bool still_pending = !m_draw_heaps.empty() || !m_draw_tables.empty() ||
+	                           m_table_retiring_committed < m_table_retiring.size() ||
+	                           !m_table_slots_dropped.empty();
+	m_has_pending_commit_work.store(still_pending, std::memory_order_release);
 }
 
 uint32_t BindlessTable::LargestFreeRange() const {
@@ -1276,6 +1281,7 @@ void BindlessTable::DropTableSlot(uint32_t binding, uint32_t slot) {
 		WriteSlot(binding, slot, placeholder, vk::ImageLayout::eShaderReadOnlyOptimal);
 	}
 	m_table_slots_dropped.push_back({binding, slot, m_scheduler != nullptr ? m_scheduler->CurrentTick() : 0u});
+	m_has_pending_commit_work.store(true, std::memory_order_release);
 	m_table_generation++;
 	m_table_slot_epoch++;
 }
@@ -1336,6 +1342,7 @@ void BindlessTable::MarkTableInDraw(Table& table) {
 		table.in_draw++;
 		table.in_draw_plan = m_plan_serial;
 		m_draw_tables.push_back(&table);
+		m_has_pending_commit_work.store(true, std::memory_order_release);
 		m_plan_table_pushes++;
 	}
 }
@@ -1376,6 +1383,7 @@ void BindlessTable::RetireTableRange(uint32_t start, uint32_t length, uint64_t t
 	if (start == 0 || length == 0) return;
 	// Its final tick is set by the next MarkDrawHeapsCommitted (a draw being prepared may read it).
 	m_table_retiring.push_back({start, length, tick, m_plan_serial});
+	m_has_pending_commit_work.store(true, std::memory_order_release);
 }
 
 void BindlessTable::ReclaimTableRanges() {

@@ -1535,9 +1535,8 @@ struct PipelineCache::ProgramCache {
 		for (uint32_t i = 0; i < results.count; i++) {
 			auto& r     = results.stages[i];
 			auto& entry = *static_cast<SourceEntry*>(r.entry);
-			ShaderRecompiler::IR::ApplyNullFormattedShare(*r.plan, r.null_share_kinds, r.specialization);
+			const bool shared      = ShaderRecompiler::IR::ApplyNullFormattedShare(*r.plan, r.null_share_kinds, r.specialization);
 			auto*      permutation = static_cast<Permutation*>(r.permutation);
-			const bool shared      = std::ranges::find(r.null_share_kinds, uint8_t {1}) != r.null_share_kinds.end();
 			if (permutation == nullptr || shared || !permutation->program.bindings.PushStartMatches(cursor)) {
 				t_adopt_refinds++; // KYTY_CHECK_PEEK=2 (S2d)
 				permutation = entry.FindPermutation<false>(cursor, r.specialization);
