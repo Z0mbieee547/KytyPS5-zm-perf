@@ -221,6 +221,7 @@ void FileMatchReport(const PrecompileStageRecord& record, uint64_t game_hash, si
 		case ShaderType::Compute: BuildStageStaticKey(record.compute, key); break;
 		default: BuildStageStaticKey(record.vertex, key); break;
 	}
+	AppendNativeRayTracingKey(record.stage, key);
 	std::string buffers;
 	for (const auto& b: record.specialization.buffers) {
 		if (buffers.size() > 240u) break;
@@ -673,6 +674,7 @@ bool Deserialize(std::span<const uint32_t> words, PrecompileStageRecord& record,
 	record.revision   = r.U64();
 	if (!r.ok || !r.AtEnd() || (record.code.empty() && !hint)) return false;
 	BuildStageStaticKey(record.compute, record.static_key);
+	AppendNativeRayTracingKey(ShaderType::Compute, record.static_key);
 	return true;
 }
 
@@ -723,6 +725,7 @@ bool DeserializeStage(std::span<const uint32_t> words, PrecompileStageRecord& re
 	} else {
 		BuildStageStaticKey(record.vertex, record.static_key);
 	}
+	AppendNativeRayTracingKey(record.stage, record.static_key);
 	return true;
 }
 
@@ -1614,6 +1617,7 @@ bool PrecompileHintsImport(const GraphicContext& graphics, const std::filesystem
 			// The host's subgroup size, as the program lookup sets it (GetComputeProgram).
 			record.compute.host_subgroup_size = subgroup;
 			BuildStageStaticKey(record.compute, record.static_key);
+			AppendNativeRayTracingKey(ShaderType::Compute, record.static_key);
 			compute_records.push_back(std::move(record));
 		} else {
 			stage_records.push_back(std::move(record));
