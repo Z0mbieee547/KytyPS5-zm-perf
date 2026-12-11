@@ -1795,11 +1795,13 @@ static Graphics::ShaderRecompiler::IR::FastVerifyResult FastVerifyLoggedReads(
 		return !(v != nullptr && v[0] == '0' && v[1] == '\0');
 	}();
 	struct FvCleanPageSlot {
-		uint64_t       page    = ~uint64_t {0};
-		const uint8_t* backing = nullptr;
-		uint64_t       gen     = 0;
+		uint64_t       page       = ~uint64_t {0};
+		const uint8_t* backing    = nullptr;
+		uint64_t       ranges_gen = ~uint64_t {0};
+		uint64_t       clean_gen  = 0;
 	};
-	thread_local FvCleanPageSlot t_fv_cache[64] {};
+	constexpr size_t             kFvCacheSlots       = 1024;
+	thread_local FvCleanPageSlot t_fv_cache[kFvCacheSlots] {};
 	thread_local uint64_t        t_fv_gen            = 1;
 	thread_local uint64_t        t_fv_last_ranges    = ~uint64_t {0};
 	thread_local uint64_t        t_fv_last_gpu_clock = ~uint64_t {0};
@@ -1810,7 +1812,7 @@ static Graphics::ShaderRecompiler::IR::FastVerifyResult FastVerifyLoggedReads(
 	if (!direct_empty || cur_ranges_gen != t_fv_last_ranges || cur_gpu_clock != t_fv_last_gpu_clock) {
 		++t_fv_gen;
 		if (t_fv_gen == 0) {
-			for (auto& s: t_fv_cache) s.gen = 0;
+			for (auto& s: t_fv_cache) s.clean_gen = 0;
 			t_fv_gen = 1;
 		}
 		t_fv_last_ranges    = cur_ranges_gen;
@@ -1852,24 +1854,31 @@ static Graphics::ShaderRecompiler::IR::FastVerifyResult FastVerifyLoggedReads(
 			const uint64_t first_page = head.address & ~uint64_t {0xfff};
 			const uint64_t end_page   = (head.address + run_size - 1u) & ~uint64_t {0xfff};
 			if (first_page == end_page) {
-				auto& fv_slot = t_fv_cache[(first_page >> 12u) & 63u];
+				auto& fv_slot = t_fv_cache[((first_page >> 12u) ^ (first_page >> 22u)) & (kFvCacheSlots - 1u)];
 				const uint8_t* ptr = nullptr;
-				if (fv_slot.gen == active_fv_gen && fv_slot.page == first_page) {
+				if (fv_slot.clean_gen == active_fv_gen && fv_slot.page == first_page) {
 					ptr = fv_slot.backing;
 				} else if (IsGpuAddressRange(first_page, 4096u) &&
 				           !buffers.IsRegionGpuModified(first_page, 4096u) &&
 				           !buffers.HasPendingReadback(first_page, 4096u) &&
 				           (direct_empty || buffers.DirectRangeQuiet(first_page, 4096u)) &&
 				           !GuestImageReadArmed(first_page, 4096u)) {
-					uint64_t backing_off = 0;
-					if (g_guest_address_space->BackingOffset(first_page, 4096u, &backing_off)) {
-						ptr     = reinterpret_cast<const uint8_t*>(backing_base + backing_off);
-						fv_slot = {first_page, ptr, active_fv_gen};
+					if (fv_slot.page == first_page && fv_slot.ranges_gen == cur_ranges_gen &&
+					    fv_slot.backing != nullptr) {
+						ptr               = fv_slot.backing;
+						fv_slot.clean_gen = active_fv_gen;
+					} else {
+						uint64_t backing_off = 0;
+						if (g_guest_address_space->BackingOffset(first_page, 4096u, &backing_off)) {
+							ptr     = reinterpret_cast<const uint8_t*>(backing_base + backing_off);
+							fv_slot = {first_page, ptr, cur_ranges_gen, active_fv_gen};
+						}
 					}
 				}
 				if (ptr != nullptr) {
-					if (std::memcmp(ptr + (head.address & 0xfffu), log.bytes.data() + head.first,
-					                static_cast<size_t>(run_size)) != 0) {
+					if (!GuestBackingStore::FastMemEqual(ptr + (head.address & 0xfffu),
+					                                     log.bytes.data() + head.first,
+					                                     static_cast<size_t>(run_size))) {
 						const auto flushed = flush();
 						if (flushed != Result::Unchanged) {
 							return flushed;
