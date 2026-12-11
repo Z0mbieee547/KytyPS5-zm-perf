@@ -1,3 +1,4 @@
+#include "common/shaderBench.h" // KYTY_TRACE_SHADER_BENCH (diagnostic)
 #include "common/slowFrame.h" // KYTY_TRACE_SLOW_FRAMES (diagnostic)
 #include "common/stallWatchdog.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
@@ -4630,6 +4631,7 @@ bool RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 		NoteUpstreamIndirectRecords();
 		return false;
 	}
+	Common::ShaderBench::Scope      shader_bench(Common::ShaderBench::Kind::DrawIndex); // KYTY_TRACE_SHADER_BENCH
 	const DrawCensusScope           draw_census; // KYTY_TRACE_DRAW_CENSUS
 	std::optional<DispatchSubTimer> census_pre(std::in_place, DispatchSub::DrawPre); // KYTY_TRACE_DRAW_CENSUS
 	DrawEntryStart(buffer);
@@ -4738,6 +4740,8 @@ bool RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 		ResetBindings();
 		return true;
 	}
+	shader_bench.SetHash(state.programs.VertexStageCount() > 0 ? state.vertex_info[0].stage.program->shader_hash : 0ull,
+	                     state.ps_active && state.ps_input_info.stage.program != nullptr ? state.ps_input_info.stage.program->shader_hash : 0ull);
 	census_pre.reset();
 
 	LogDrawStateIfNeeded(buffer, draw, state, args.index_type_and_size,
@@ -4774,6 +4778,7 @@ bool RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
 		NoteUpstreamIndirectRecords();
 		return false;
 	}
+	Common::ShaderBench::Scope  shader_bench(Common::ShaderBench::Kind::DrawAuto); // KYTY_TRACE_SHADER_BENCH
 	const DrawCensusScope       draw_census; // KYTY_TRACE_DRAW_CENSUS
 	DrawEntryStart(buffer);
 	KYTY_PROFILER_FUNCTION();
@@ -4846,6 +4851,8 @@ bool RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
 		ResetBindings();
 		return true;
 	}
+	shader_bench.SetHash(state.programs.VertexStageCount() > 0 ? state.vertex_info[0].stage.program->shader_hash : 0ull,
+	                     state.ps_active && state.ps_input_info.stage.program != nullptr ? state.ps_input_info.stage.program->shader_hash : 0ull);
 
 	const bool rect_list = Prospero::IsRectList(ucfg.GetPrimType());
 	if (rect_list && state.vertex_info[0].buffers_num == 0 &&
@@ -4894,6 +4901,7 @@ bool RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
 const char* RenderExecutor::DrawIndirectGpu(uint64_t submit_id, CommandBuffer& buffer,
                                             const DrawIndirectGpuArgs& args) {
 	const Common::SlowFrame::Scope slow_frame_scope(Common::SlowFrame::DrawIndirect); // KYTY_TRACE_SLOW_FRAMES
+	Common::ShaderBench::Scope     shader_bench(Common::ShaderBench::Kind::DrawIndirect); // KYTY_TRACE_SHADER_BENCH
 	// The checks that need only the registers and the packet (none of the draw's programs): IndirectEarlyChecks (N7.2: the
 	// same function builds a helper's plan).
 	IndirectEarly early;
@@ -4973,6 +4981,8 @@ const char* RenderExecutor::DrawIndirectGpu(uint64_t submit_id, CommandBuffer& b
 		ResetBindings();
 		return nullptr;
 	}
+	shader_bench.SetHash(state.programs.VertexStageCount() > 0 ? state.vertex_info[0].stage.program->shader_hash : 0ull,
+	                     state.ps_active && state.ps_input_info.stage.program != nullptr ? state.ps_input_info.stage.program->shader_hash : 0ull);
 	if (state.programs.VertexStageCount() != 1u ||
 	    state.vertex_info[0].stage.program->stage != ShaderType::Vertex) {
 		ResetBindings();
