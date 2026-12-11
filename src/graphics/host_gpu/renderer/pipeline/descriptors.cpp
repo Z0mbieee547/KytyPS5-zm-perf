@@ -2624,7 +2624,8 @@ namespace {
 // its heap"); a key lands there only if a shader's field list missed a field.
 constexpr uint32_t TableOutsideEntry = 1u;
 // Tables over 1 MiB (the particle and mist tables) take the list path of RefreshTableSlots.
-constexpr uint64_t TableMaxBytes = uint64_t {1} << 20u;
+constexpr uint64_t TableMaxBytes     = uint64_t {1} << 20u;
+constexpr uint64_t TableDiffMinBytes = uint64_t {8} << 10u;
 
 // Everything of the shader's image resource that changes the view ResolveTexture makes of a descriptor.
 BindlessTable::TableView MakeTableView(const ShaderRecompiler::IR::ImageResource& resource) {
@@ -2808,7 +2809,7 @@ bool RenderExecutor::PrepareBindlessTable(uint64_t shader_hash, const ShaderReco
 	                                       retranslate || table.region == 0);
 	// Tables over 1 MiB: guest bytes equal in place to those of the last check (whose hash is the translation's) need no
 	// copy and hash: the hash would be the same.
-	const bool in_place_check = check_due && large;
+	const bool in_place_check = check_due && covered >= TableDiffMinBytes;
 	bool       in_place       = false;
 	if (in_place_check && table.region != 0 && covered == table.covered && !fields_changed &&
 	    !retranslate && table.hash != 0u && table.check_hash == table.hash && table.check_words.size() == covered / 4u) {
@@ -3024,7 +3025,7 @@ bool RenderExecutor::TranslateBindlessTable(BindlessTable::Table& table, uint32_
 	// A table over 1 MiB translates by difference from its last translation when it can (6.11, checked against
 	// the entry-by-entry translation: 2,559 translations of the town walk, 0 different values, slots and field tallies;
 	// walk +4.6% fps, two runs); every other translation entry by entry.
-	if (covered > TableMaxBytes) {
+	if (covered >= TableDiffMinBytes) {
 		const int result = TranslateTableDiff(table, covered, hash, frame);
 		if (result >= 0) return result == 1;
 	}
@@ -3234,7 +3235,7 @@ int RenderExecutor::TranslateTableDiff(BindlessTable::Table& table, uint32_t cov
 bool RenderExecutor::TranslateBindlessTableFull(BindlessTable::Table& table, uint32_t covered, uint64_t hash,
                                                 uint64_t frame, uint64_t shader_hash) {
 	auto&          bindless = m_context.GetBindlessTable();
-	const bool     large    = covered > TableMaxBytes; // its entries are listed for the difference translation
+	const bool     diff_eligible = covered >= TableDiffMinBytes; // its entries are listed for the difference translation
 	auto&          stats    = bindless.GetTableStats();
 	const bool     timed    = PerfEnabled();
 	const auto     start    = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
@@ -3316,7 +3317,7 @@ bool RenderExecutor::TranslateBindlessTableFull(BindlessTable::Table& table, uin
 					slot = ResolveTableDescriptor(table, words, frame);
 				}
 				table.values[entry] = slot;
-				if (large) {
+				if (diff_eligible) {
 					table.diff_entries.push_back(entry);
 					table.diff_fields.push_back(static_cast<uint16_t>(index));
 				}
@@ -3349,7 +3350,7 @@ bool RenderExecutor::TranslateBindlessTableFull(BindlessTable::Table& table, uin
 		src_taken         = true;
 	}
 	// The next translation may go by difference from this one.
-	table.diff_ready     = large && src_taken && table.fields.size() < 65536u;
+	table.diff_ready     = diff_eligible && src_taken && table.fields.size() < 65536u;
 	table.diff_signature = TableFieldsSignature(table);
 	table.dead_list.clear();
 	if (table.diff_ready) {
@@ -3367,7 +3368,7 @@ bool RenderExecutor::TranslateBindlessTableFull(BindlessTable::Table& table, uin
 	} else {
 		table.diff_slot_refs.clear();
 		table.diff_slot_pos.clear();
-		if (!large) {
+		if (!diff_eligible) {
 			table.diff_entries.clear();
 			table.diff_fields.clear();
 		}
@@ -3598,13 +3599,14 @@ void RenderExecutor::RefreshTableSlots(BindlessTable::Table& table, uint64_t fra
 	// 1 MiB lists the slots that may need more than the trusted skip (journal-named, refreshed without a replay) and visits
 	// only those and its gpu_slots - the rest would only be skipped and LRU-touched, now answered by the owners' last full
 	// refresh (table.used_frame). After a translation (refreshed_frame 0) every slot once, then the list is built.
-	const bool large = table.covered > TableMaxBytes;
+	const bool large         = table.covered > TableMaxBytes;
+	const bool use_fast_list = table.covered >= TableDiffMinBytes;
 	if (full) table.used_frame = frame; // the use of every slot it owns (ReleaseUnusedTableSlots)
-	if (!large && table.fast_list) {    // no longer large: no list kept (a large one starts again with a full refresh)
+	if (!use_fast_list && table.fast_list) { // below threshold: no list kept (starts again with a full refresh)
 		table.fast_list = false;
 		table.fast_slots.clear();
 	}
-	const bool on_list = large && table.fast_list && table.refreshed_frame != 0u;
+	const bool on_list = use_fast_list && table.fast_list && table.refreshed_frame != 0u;
 	// The run's lock, released when this scope ends.
 	TableRefreshBatch batch {m_context.GetTextureCache()};
 	// A slot refresh of any table: one it leaves without a replay goes on its owners' lists (NoteFastSlot).
@@ -3778,7 +3780,7 @@ void RenderExecutor::RefreshTableSlots(BindlessTable::Table& table, uint64_t fra
 		}
 		table.gpu_epoch = bindless.TableGpuEpoch();
 		// A table over 1 MiB: its list, built once every slot has been refreshed (a translation, a table new to the size).
-		if (large && full) {
+		if (use_fast_list && full) {
 			table.fast_slots.clear();
 			for (const auto& [slot, generation]: table.slots) {
 				const auto& info = bindless.GetTableSlot(table.view.binding, slot);
