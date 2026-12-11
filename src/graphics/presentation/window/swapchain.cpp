@@ -1,3 +1,4 @@
+#include "common/shaderBench.h" // KYTY_TRACE_SHADER_BENCH (diagnostic)
 #include "common/slowFrame.h" // KYTY_TRACE_SLOW_FRAMES (diagnostic)
 #include "common/assert.h"
 #include "common/common.h"
@@ -1213,6 +1214,7 @@ static void TraceFrameTime(uint32_t frame) {
 		std::fprintf(stderr, "PGO_PROFILE_WRITTEN frame=%u result=%d\n", frame, result);
 	}
 #endif
+	Common::ShaderBench::OnFrame(frame); // KYTY_TRACE_SHADER_BENCH
 	static const bool on = [] {
 		const char* value = std::getenv("KYTY_TRACE_FRAMETIME");
 		return value != nullptr && value[0] == '1';

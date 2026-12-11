@@ -70,6 +70,9 @@ inline uint32_t Threshold() {
 }
 // Set by the execution thread at its start: only its time is counted.
 inline thread_local bool t_exec = false;
+// Optional per-shader accumulator attached by Common::ShaderBench::Scope (zero overhead when null).
+inline thread_local uint64_t* t_bench_ns    = nullptr;
+inline thread_local uint32_t* t_bench_calls = nullptr;
 
 struct Acc {
 	std::atomic<uint64_t> ns[Count] {};
@@ -87,21 +90,29 @@ inline uint64_t NowNs() {
 
 class Scope {
 public:
-	explicit Scope(Part part): m_part(part), m_on(t_exec && Threshold() != 0u) {
-		if (m_on) m_start = NowNs();
+	explicit Scope(Part part): m_part(part), m_slow(t_exec && Threshold() != 0u), m_bench(t_bench_ns != nullptr) {
+		if (m_slow || m_bench) m_start = NowNs();
 	}
 	~Scope() {
-		if (!m_on) return;
-		auto& acc = Current();
-		acc.ns[m_part].fetch_add(NowNs() - m_start, std::memory_order_relaxed);
-		acc.calls[m_part].fetch_add(1, std::memory_order_relaxed);
+		if (!m_slow && !m_bench) return;
+		const uint64_t dt = NowNs() - m_start;
+		if (m_slow) {
+			auto& acc = Current();
+			acc.ns[m_part].fetch_add(dt, std::memory_order_relaxed);
+			acc.calls[m_part].fetch_add(1, std::memory_order_relaxed);
+		}
+		if (m_bench && t_bench_ns != nullptr) {
+			t_bench_ns[m_part] += dt;
+			t_bench_calls[m_part]++;
+		}
 	}
 	Scope(const Scope&)            = delete;
 	Scope& operator=(const Scope&) = delete;
 
 private:
 	Part     m_part;
-	bool     m_on;
+	bool     m_slow;
+	bool     m_bench;
 	uint64_t m_start = 0;
 };
 
