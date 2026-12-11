@@ -613,8 +613,7 @@ private:
 		uint64_t             hash    = 0;
 		uint64_t             layouts = 0;
 	};
-	std::array<BindlessLayoutMemo, 8> m_bindless_layout_memos {};
-	uint32_t                          m_bindless_layout_memo_next = 0;
+	std::array<BindlessLayoutMemo, 64> m_bindless_layout_memos {};
 	// A running hash of this draw's image binds (BindImage / BindRenderTarget: id and order), reset by ResetBindings.
 	uint64_t                          m_bound_hash = 0;
 	// Uniform const buffers (ShaderIR.h): words padded to whole uvec4 elements before an upload read as a uniform buffer.

@@ -3769,8 +3769,16 @@ void PlanBufferReport() {
 }
 } // namespace
 
+namespace {
+thread_local const void* g_plan_no_entry_program = nullptr;
+} // namespace
+
+bool BufferCache::HasPlanBuffers() noexcept {
+	return g_plan_buffers != nullptr && !g_plan_buffers->empty();
+}
+
 PlanBuffer* BufferCache::PlanStageEntry(const void* program, uint32_t resource) {
-	if (g_plan_buffers == nullptr) return nullptr;
+	if (g_plan_buffers == nullptr || program == g_plan_no_entry_program) return nullptr;
 	auto&        entries = *g_plan_buffers;
 	const size_t n       = entries.size();
 	if (n == 0u) return nullptr;
@@ -3782,14 +3790,19 @@ PlanBuffer* BufferCache::PlanStageEntry(const void* program, uint32_t resource) 
 		}
 		if (cur.resource > resource) return nullptr;
 	}
+	bool saw_program = false;
 	for (size_t k = 0; k < n; k++) {
 		auto& entry = entries[i];
-		if (!entry.used && entry.kind == 0 && entry.program == program && entry.resource == resource) {
-			g_plan_cursor = i + 1u;
-			return &entry;
+		if (!entry.used && entry.kind == 0 && entry.program == program) {
+			saw_program = true;
+			if (entry.resource == resource) {
+				g_plan_cursor = i + 1u;
+				return &entry;
+			}
 		}
 		if (++i == n) i = 0u;
 	}
+	if (!saw_program) g_plan_no_entry_program = program;
 	return nullptr;
 }
 
@@ -3806,8 +3819,9 @@ bool BufferCache::PlanAnswerBinding(PlanBuffer& entry, uint64_t vaddr, uint64_t 
 }
 
 void BufferCache::SetPlanBuffers(std::vector<PlanBuffer>* entries) {
-	g_plan_buffers = entries;
-	g_plan_cursor  = 0;
+	g_plan_buffers          = entries;
+	g_plan_cursor           = 0;
+	g_plan_no_entry_program = nullptr;
 }
 
 

@@ -1822,14 +1822,24 @@ static vk::DescriptorBufferInfo NativeUpload(RenderContext&            context,
 			uint32_t   bytes      = 0;
 			uint32_t   words[64] {};
 		};
-		thread_local std::array<UploadDedupSlot, 64> t_upload_dedup {};
+		const auto words_equal = [](const uint32_t* a, const uint32_t* b, size_t count) noexcept -> bool {
+			size_t i = 0;
+			for (; i + 1u < count; i += 2u) {
+				uint64_t va = 0, vb = 0;
+				std::memcpy(&va, a + i, sizeof(va));
+				std::memcpy(&vb, b + i, sizeof(vb));
+				if (va != vb) return false;
+			}
+			return i == count || a[i] == b[i];
+		};
+		thread_local std::array<UploadDedupSlot, 256> t_upload_dedup {};
 		const uint64_t tick       = scheduler.CurrentTick();
 		const uint64_t wrap_epoch = buffer.WrapEpoch();
 		const uint64_t hash       = XXH3_64bits(data.data(), bytes);
-		auto&          slot       = t_upload_dedup[static_cast<size_t>(hash & 63u)];
+		auto&          slot       = t_upload_dedup[static_cast<size_t>(hash & 255u)];
 		if (slot.tick == tick && slot.wrap_epoch == wrap_epoch && slot.hash == hash &&
 		    slot.bytes == bytes && slot.handle == buffer.Handle() &&
-		    std::memcmp(slot.words, data.data(), bytes) == 0) {
+		    words_equal(slot.words, data.data(), data.size())) {
 			return {slot.handle, slot.offset, bytes};
 		}
 		const auto offset = buffer.Copy(data.data(), bytes, 256);
@@ -5067,10 +5077,15 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 			prepared.plan_entries.clear();
 			continue;
 		}
-		prepared.plan_entries.assign(buf_bindings, nullptr);
-		const uint64_t buf_epoch  = DrawRepeat::g_buffer_registry_epoch.load(std::memory_order_relaxed);
-		const uint64_t ranges_gen = Libs::LibKernel::Memory::RangesGeneration();
-		const bool     plan_check = BufferCache::PlanBufferCheck();
+		const bool has_plan = BufferCache::HasPlanBuffers();
+		if (has_plan) {
+			prepared.plan_entries.assign(buf_bindings, nullptr);
+		} else {
+			prepared.plan_entries.clear();
+		}
+		const uint64_t buf_epoch  = has_plan ? DrawRepeat::g_buffer_registry_epoch.load(std::memory_order_relaxed) : 0u;
+		const uint64_t ranges_gen = has_plan ? Libs::LibKernel::Memory::RangesGeneration() : 0u;
+		const bool     plan_check = has_plan && BufferCache::PlanBufferCheck();
 		// P1.2: a read-only binding with a plan entry whose record source still holds (the
 		// registry and the virtual ranges unchanged - BufferSourceHolds' checks; the helper checked the words on the same
 		// record) takes its source from the entry; KYTY_CHECK_PLAN_BUFFERS=2 compares it with today's source.
@@ -5079,7 +5094,7 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 			if (metadata.descriptor_index == UINT32_MAX) continue;
 			auto& source = prepared.buffer_sources[metadata.descriptor_index];
 			PlanBuffer* plan_entry = nullptr;
-			if (!metadata.written) {
+			if (has_plan && !metadata.written) {
 				plan_entry = BufferCache::PlanStageEntry(&program, resource);
 				if (plan_entry != nullptr &&
 				    (plan_entry->source_epoch != buf_epoch || plan_entry->ranges_generation != ranges_gen)) {
@@ -5207,9 +5222,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	if (std::ranges::any_of(program.info.buffers, [](const auto& b) {
 		    return b.append_counter != ShaderRecompiler::IR::BufferResource::NoAppendCounter;
 	    })) {
-		std::vector<uint64_t> counters;
-		CollectAppendBindings(prepared, &counters, nullptr, nullptr);
-		m_context.GetBufferCache().AppendSetDispatchCounters(std::move(counters));
+		CollectAppendBindings(prepared, &m_context.GetBufferCache().AppendDispatchCountersBuffer(), nullptr, nullptr);
 		append_scope.on = true;
 	}
 	// The upload batch: the read-only synchronizations below (ObtainBdaRange, ObtainBuffer) only claim their pages;
@@ -5404,10 +5417,18 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	const auto upload_uniform = [&](std::span<const uint32_t> words, vk::DescriptorBufferInfo* storage_view,
 	                                vk::DescriptorBufferInfo* uniform_view) {
 		std::span<const uint32_t> upload_span = words;
+		std::array<uint32_t, 64>  stack_padded;
 		if ((words.size() & 3u) != 0u) {
-			m_uniform_words.assign(words.begin(), words.end());
-			m_uniform_words.resize((words.size() + 3u) & ~size_t {3}, 0u);
-			upload_span = m_uniform_words;
+			const size_t padded_count = (words.size() + 3u) & ~size_t {3};
+			if (padded_count <= stack_padded.size()) {
+				std::memcpy(stack_padded.data(), words.data(), words.size_bytes());
+				for (size_t i = words.size(); i < padded_count; ++i) stack_padded[i] = 0u;
+				upload_span = std::span<const uint32_t>(stack_padded.data(), padded_count);
+			} else {
+				m_uniform_words.assign(words.begin(), words.end());
+				m_uniform_words.resize(padded_count, 0u);
+				upload_span = m_uniform_words;
+			}
 		}
 		const auto view = NativeUpload(m_context, upload_span);
 		if (storage_view != nullptr) *storage_view = {view.buffer, view.offset, words.size_bytes()};
@@ -5437,7 +5458,17 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 				}
 			}
 			for (const auto& [index, value]: m_gpu_word_patches) srt[index] = value; // KYTY_PERF_SRT_GPU_WORDS
-			upload_srt(srt);
+			if (srt_uniform && (srt.size() & 3u) != 0u) {
+				const size_t orig_bytes = srt.size() * sizeof(uint32_t);
+				srt.resize((srt.size() + 3u) & ~size_t {3}, 0u);
+				const auto view                = NativeUpload(m_context, srt);
+				prepared.flattened_srt         = {view.buffer, view.offset, orig_bytes};
+				prepared.flattened_srt_uniform = {
+				    view.buffer, view.offset,
+				    std::min<vk::DeviceSize>(view.range, ShaderRecompiler::IR::UniformBufferMaxBytes)};
+			} else {
+				upload_srt(srt);
+			}
 		}
 	}
 	sub_timer.emplace(DispatchSub::DataUpload);
@@ -6114,10 +6145,13 @@ uint32_t FillCommitPacket(RenderContext& context, uint8_t* out, std::span<Prepar
 			switch (kind) {
 				case BindingKind::Buffers: {
 					EXIT_IF(descriptors.buffers.size() != count);
-					uint32_t at = start;
 					for (const auto& view: descriptors.buffers) {
 						EXIT_IF(view.buffer == nullptr);
-						put_buffer(at++, view);
+					}
+					if (count != 0u) {
+						std::memcpy(out + static_cast<size_t>(start) * CommitPacketStride,
+						            descriptors.buffers.data(),
+						            static_cast<size_t>(count) * CommitPacketStride);
 					}
 					break;
 				}
@@ -6204,18 +6238,21 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	vk::ShaderStageFlags push_stages = pipeline_bind_point == vk::PipelineBindPoint::eGraphics
 	                                       ? vk::ShaderStageFlagBits::eFragment
 	                                       : vk::ShaderStageFlags {};
+	const bool packet = RecordPacketsCommit();
 	bool has_scalar_reads = false;
 	for (const auto* prepared: prepared_bindings) {
 		EXIT_IF(prepared == nullptr || prepared->runtime == nullptr || !*prepared->runtime);
 		const auto& program = *prepared->runtime->program;
 		has_scalar_reads |= !prepared->runtime->resources->specialization_reads.empty();
 		write_count += std::popcount(program.bindings.descriptor_mask);
-		for (auto mask = program.bindings.descriptor_mask; mask != 0; mask &= mask - 1) {
-			const auto index = std::countr_zero(mask);
-			const auto count = program.bindings.descriptor_counts[index];
-			if (index >= ShaderRecompiler::IR::FirstImageBinding &&
-			    index <= static_cast<size_t>(BindingKind::Samplers)) {
-				image_descriptor_count += count;
+		if (!packet) {
+			for (auto mask = program.bindings.descriptor_mask; mask != 0; mask &= mask - 1) {
+				const auto index = std::countr_zero(mask);
+				const auto count = program.bindings.descriptor_counts[index];
+				if (index >= ShaderRecompiler::IR::FirstImageBinding &&
+				    index <= static_cast<size_t>(BindingKind::Samplers)) {
+					image_descriptor_count += count;
+				}
 			}
 		}
 		const auto shader_stage = NativeShaderStage(program.stage);
@@ -6402,7 +6439,6 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		EXIT("scalar resource reads overlap a shader buffer write\n");
 	};
 	// The record packets, with the recording thread's heap sets.
-	const bool packet = RecordPacketsCommit();
 	census_part.emplace(DispatchSub::BScan);
 	std::optional<ChunkLead::FloorTimer> floor_scan(std::in_place, ChunkLead::FpScanTransit); // KYTY_TRACE_PEEK_CENSUS (W0 A13)
 	// v40: Commit::OverlapScan is a diagnostic EXIT check (0 hits across all sessions since D6 K5);
@@ -6418,11 +6454,13 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	}
 		census_part.emplace(DispatchSub::BDesc);
 	floor_scan.reset();
-	if (m_descriptor_images.size() < image_descriptor_count) {
-		m_descriptor_images.resize(image_descriptor_count);
+	if (!packet) {
+		if (m_descriptor_images.size() < image_descriptor_count) {
+			m_descriptor_images.resize(image_descriptor_count);
+		}
+		m_descriptor_writes.clear();
+		m_descriptor_writes.reserve(write_count);
 	}
-	m_descriptor_writes.clear();
-	m_descriptor_writes.reserve(write_count);
 	size_t image_cursor = 0;
 	std::array<vk::DescriptorBufferInfo, 2> address_buffers;
 
@@ -6454,12 +6492,10 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				list_hash = (list_hash ^ (static_cast<uint64_t>(id.index) * 0xBF58476D1CE4E5B9ull)) * 0x100000001B3ull;
 			}
 			const uint64_t layouts = g_bindless_layout_epoch.load(std::memory_order_relaxed);
-			for (const auto& memo: m_bindless_layout_memos) {
-				if (memo.layouts == layouts && memo.hash == list_hash &&
-				    memo.ids.size() == descriptors.bindless_images.size() && memo.ids == descriptors.bindless_images) {
-					layout_known = true;
-					break;
-				}
+			const auto&    memo    = m_bindless_layout_memos[list_hash & (m_bindless_layout_memos.size() - 1u)];
+			if (memo.layouts == layouts && memo.hash == list_hash &&
+			    memo.ids.size() == descriptors.bindless_images.size() && memo.ids == descriptors.bindless_images) {
+				layout_known = true;
 			}
 		}
 		if (!layout_known) {
@@ -6476,7 +6512,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				}
 			}
 			if (!descriptors.bindless_images.empty()) {
-				auto& memo    = m_bindless_layout_memos[m_bindless_layout_memo_next++ % m_bindless_layout_memos.size()];
+				auto& memo   = m_bindless_layout_memos[list_hash & (m_bindless_layout_memos.size() - 1u)];
 				memo.hash    = list_hash;
 				memo.layouts = g_bindless_layout_epoch.load(std::memory_order_relaxed);
 				memo.ids.assign(descriptors.bindless_images.begin(), descriptors.bindless_images.end());
@@ -6732,10 +6768,9 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	}
 	census_part.reset();
 	// The bindless heaps prepared for this draw are read by the commands recorded at this tick.
-	{
+	if (auto& bindless_table = m_context.GetBindlessTable(); bindless_table.HasPendingCommitWork()) {
 		// The worker may be preparing the next draw's bindless heaps meanwhile.
-		auto&            bindless_table = m_context.GetBindlessTable();
-		const auto       tick           = m_context.GetCommandScheduler().CurrentTick();
+		const auto       tick = m_context.GetCommandScheduler().CurrentTick();
 		const BinderLock binder_lock(bindless_table.BinderMutex());
 		bindless_table.MarkDrawHeapsCommitted(tick, m_commit_bindless_heaps, m_commit_bindless_tables, m_commit_bindless_plan,
 		                                      true);

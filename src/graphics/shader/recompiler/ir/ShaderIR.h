@@ -1169,12 +1169,18 @@ struct ResourcePlan {
 	// The null formatted share: last live {format, swizzle} of each formatted buffer binding, shared by every
 	// thread that materializes this plan (execution and resolve threads); {0, 0} = no live V# seen yet.
 	struct NullFormattedLive {
-		std::mutex                           mutex;
-		std::vector<std::array<uint32_t, 2>> live;
+		std::mutex                               mutex;
+		std::vector<std::array<uint32_t, 2>>     live;
+		// Lock-free mirror of `live`: each entry packs `(uint64_t(swizzle) << 32) | format`.
+		// Allocated once under `mutex` to `program.info.buffers.size()` and published with release semantics.
+		std::unique_ptr<std::atomic<uint64_t>[]> live_atomic_storage;
+		std::atomic<std::atomic<uint64_t>*>      live_atomic {nullptr};
+		size_t                                   live_atomic_size {0};
+		std::atomic<uint32_t>                    unchecked_journal {0};
 		// The null share journal: the journal's last live values ({0, 0}: none; empty: no record of the program),
 		// and per binding whether this session has had a live V# of it (its first is checked against the journal).
-		std::vector<std::array<uint32_t, 2>> journal;
-		std::vector<uint8_t>                 journal_checked;
+		std::vector<std::array<uint32_t, 2>>     journal;
+		std::vector<uint8_t>                     journal_checked;
 	};
 	std::shared_ptr<NullFormattedLive> null_formatted_live = std::make_shared<NullFormattedLive>();
 };
