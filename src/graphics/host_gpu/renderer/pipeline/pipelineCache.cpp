@@ -102,7 +102,7 @@ struct ResolvedStage {
 	bool                                         taken      = false;
 	ShaderRecompiler::IR::ResourceSnapshot       resources;
 	ShaderRecompiler::IR::ResourceSpecialization specialization;
-	std::vector<uint8_t>                         null_share_kinds;
+	std::vector<ShaderRecompiler::IR::ResourcePlan::Scratch::NullShareEntry> null_share_kinds;
 	StageF::ResolveRecordPtr                     record; // FindBuffers' sources, found ahead
 	std::vector<uint8_t>                         active_sources; // KYTY_CHECK_RESOLVE=2 only: the plan's, for the comparison
 };
@@ -1573,7 +1573,7 @@ struct PipelineCache::ProgramCache {
 			const auto& r           = results.stages[i];
 			const auto& entry       = *static_cast<const SourceEntry*>(r.entry);
 			const auto* permutation = static_cast<const Permutation*>(r.permutation);
-			const bool  shared      = std::ranges::find(r.null_share_kinds, uint8_t {1}) != r.null_share_kinds.end();
+			const bool  shared      = std::ranges::any_of(r.null_share_kinds, [](const auto& e) { return e.kind == 1u; });
 			const bool  push_same   = permutation != nullptr && permutation->program.bindings.PushStartMatches(cursor);
 			out.flags |= ((permutation == nullptr ? 1u : 0u) | (shared ? 2u : 0u) | (permutation != nullptr && !push_same ? 4u : 0u))
 			             << (3u * std::min(i, 3u));
