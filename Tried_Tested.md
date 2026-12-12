@@ -311,3 +311,10 @@
   - However, eads (the edited target) **regressed +14.7% per call** (650 -> 746 ns/call, +0.84 ms/frame, 4.24 -> 5.08 ms), cancelling out the PGO-v8 gains (66.97 -> 67.32 ms matched).
 - **Root Cause:** Out-of-line __declspec(noinline) FastVerifyLoggedReadsSlow call overhead + extra branch/state (last_fv_page/last_fv_ptr) and reordered checks inside the hot inner loop hurt branch prediction / icache / register allocation compared to 12's unified FastVerifyLoggedReads.
 - **Retry Condition:** Do not split FastVerifyLoggedReads or add intra-call page-cache branches without VTune assembly-level branch-miss / retired-instruction verification showing net cycle reduction.
+
+### [BUFFER CACHE] Skip SynchronizeBuffer When m_gpu_modified_ranges.Contains(vaddr, size) - REVERTED
+- **Source / Commits:** Applied 67910553 | Reverted to 39a2f9fa (12 code)
+- **Functions & Files:** src/graphics/host_gpu/renderer/cache/bufferCache.cpp (ObtainBufferPath)
+- **Result (kyty-20261211-215912.log):** Matched 3,000-4,000 draw bin mean 66.11 ms vs 66.97 ms (mostly from PGO-v8: commit -26.7%, disp_op -9.8%, ebind_buf -5.5%, prep_today -5.4%), sync_buf did NOT drop (2.25 -> 2.41 ms), AND **caused vertex/geometry visual glitches/explosions** during gameplay.
+- **Root Cause:** Skipping SynchronizeBuffer bypassed CommitUploadBatch(BatchCommit::Sync) and ForEachUploadRange ordering invariants for written ranges overlapping or racing with batched uploads/buffer state transitions.
+- **Retry Condition:** Do not bypass SynchronizeBuffer on m_gpu_modified_ranges.Contains without preserving CommitUploadBatch and proving zero ValidateGpuDirtyPages/aliasing edge cases.
