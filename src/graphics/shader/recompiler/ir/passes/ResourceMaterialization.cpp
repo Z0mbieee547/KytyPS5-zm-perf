@@ -2459,7 +2459,7 @@ static bool MaterializeResourcesImpl(const ResourcePlan& program, const SrtRunti
 		return MaterializeFailAt(__LINE__);
 	}
 	MatBegin(); // KYTY_TRACE_CHUNK_LEAD (N2.0b)
-	if (RecordsNullShare()) program.ThreadScratch().null_share_kinds.assign(program.info.buffers.size(), 0u);
+	if (RecordsNullShare()) program.ThreadScratch().null_share_kinds.clear();
 	const bool capture_reads = program.capture_specialization_reads || !program.source_reads.empty();
 	auto& reads = snapshot.specialization_reads;
 	// A linked call's function code is a captured read of every materialization.
@@ -2605,14 +2605,14 @@ static bool MaterializeResourcesImpl(const ResourcePlan& program, const SrtRunti
 		    program.null_formatted_live != nullptr && RecordsNullShare()) {
 			// The resolve thread: only what the GPU thread applies in order (ApplyNullFormattedShare).
 			auto& kinds = program.ThreadScratch().null_share_kinds;
-			if (kinds.size() < program.info.buffers.size()) kinds.resize(program.info.buffers.size(), 0u);
 			const bool all_zero = std::ranges::all_of(std::span(descriptor_value.dwords).first(4),
 			                                          [](uint32_t word) { return word == 0u; });
 			if (buffer.zero_stride_oob && all_zero) {
-				kinds[i] = 1u;
+				kinds.push_back({static_cast<uint32_t>(i), 1u, 0ull});
 			} else if (!buffer.zero_stride_oob && (buffer.packed_stride >> 31u) != 0u &&
 			           buffer.descriptor_format != Prospero::BufferFormat::kInvalid) {
-				kinds[i] = 2u;
+				kinds.push_back({static_cast<uint32_t>(i), 2u,
+				                 PackNullLive(static_cast<uint32_t>(buffer.descriptor_format), buffer.descriptor_swizzle)});
 			}
 			continue;
 		}
@@ -2852,60 +2852,64 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 //  * sticky_buffer_formats is state kept across calls and the reference walker numbers instructions inside
 //    the shared Inst objects, so a flag or a plan that needs either is refused.
 // ApplyNullFormattedShare's update of `live` (held under its lock).
-static bool ApplyNullShareTo(const ResourcePlan& program, const std::vector<uint8_t>& kinds, size_t start_index,
+static bool ApplyNullShareTo(const ResourcePlan& program,
+                             const std::vector<ResourcePlan::Scratch::NullShareEntry>& kinds, size_t start_pos,
                              std::vector<std::array<uint32_t, 2>>& live, ResourceSpecialization& specialization,
                              ResourcePlan::NullFormattedLive* journal_note) {
 	if (live.size() < program.info.buffers.size()) live.resize(program.info.buffers.size(), {0u, 0u});
-	auto*      fast     = journal_note != nullptr ? EnsureLiveAtomicLocked(*journal_note, program.info.buffers.size()) : nullptr;
-	const bool note     = journal_note != nullptr;
-	bool       modified = false;
-	for (size_t i = start_index; i < kinds.size() && i < specialization.buffers.size() && i < live.size(); i++) {
-		const uint8_t k = kinds[i];
-		if (k == 0u) continue;
-		auto& buffer = specialization.buffers[i];
-		if (k == 1u) {
+	auto*        fast     = journal_note != nullptr ? EnsureLiveAtomicLocked(*journal_note, program.info.buffers.size()) : nullptr;
+	const bool   note     = journal_note != nullptr;
+	bool         modified = false;
+	const size_t spec_n   = specialization.buffers.size();
+	const size_t live_n   = live.size();
+	for (size_t pos = start_pos; pos < kinds.size(); ++pos) {
+		const auto&  e = kinds[pos];
+		const size_t i = e.index;
+		if (i >= spec_n || i >= live_n) continue;
+		if (e.kind == 1u) {
 			if (note) NoteNullShareJournalNull(*journal_note, i);
 			if (live[i][0] != 0u) {
+				auto& buffer              = specialization.buffers[i];
 				buffer.packed_stride      = (buffer.packed_stride & ~0x3fffu) | (1u << 31u) | 1u;
 				buffer.zero_stride_oob    = false;
 				buffer.descriptor_format  = static_cast<Prospero::BufferFormat>(live[i][0]);
 				buffer.descriptor_swizzle = live[i][1];
 				modified                  = true;
 			}
-		} else if (k == 2u) {
-			const auto fmt = static_cast<uint32_t>(buffer.descriptor_format);
-			const auto swz = buffer.descriptor_swizzle;
+		} else if (e.kind == 2u) {
+			const auto fmt = static_cast<uint32_t>(e.packed);
+			const auto swz = static_cast<uint32_t>(e.packed >> 32u);
 			if (note) NoteNullShareJournalLive(program, *journal_note, i, live[i], fmt, swz);
 			live[i] = {fmt, swz};
 			if (fast != nullptr && i < journal_note->live_atomic_size) {
-				fast[i].store(PackNullLive(fmt, swz), std::memory_order_relaxed);
+				fast[i].store(e.packed, std::memory_order_relaxed);
 			}
 		}
 	}
 	return modified;
 }
 
-bool ApplyNullFormattedShare(const ResourcePlan& program, const std::vector<uint8_t>& kinds,
+bool ApplyNullFormattedShare(const ResourcePlan& program,
+                             const std::vector<ResourcePlan::Scratch::NullShareEntry>& kinds,
                              ResourceSpecialization& specialization) {
-	if (program.null_formatted_live == nullptr || kinds.empty()) [[likely]] return false;
-	const size_t n        = std::min(kinds.size(), specialization.buffers.size());
+	if (kinds.empty() || program.null_formatted_live == nullptr) [[likely]] return false;
 	auto&        shared   = *program.null_formatted_live;
 	auto* const  fast     = shared.live_atomic.load(std::memory_order_acquire);
 	const bool   can_fast = fast != nullptr && shared.unchecked_journal.load(std::memory_order_relaxed) == 0u;
+	const size_t spec_n   = specialization.buffers.size();
 	bool         modified = false;
-	for (size_t i = 0; i < n; ++i) {
-		const uint8_t k = kinds[i];
-		if (k == 0u) [[likely]] continue;
+	for (size_t pos = 0; pos < kinds.size(); ++pos) {
+		const auto&  e = kinds[pos];
+		const size_t i = e.index;
+		if (i >= spec_n) continue;
 		if (can_fast && i < shared.live_atomic_size) {
-			auto& buffer = specialization.buffers[i];
-			if (k == 2u) {
-				const uint64_t packed =
-				    PackNullLive(static_cast<uint32_t>(buffer.descriptor_format), buffer.descriptor_swizzle);
-				if (fast[i].load(std::memory_order_relaxed) == packed) [[likely]] continue;
-			} else if (k == 1u) {
+			if (e.kind == 2u) {
+				if (fast[i].load(std::memory_order_relaxed) == e.packed) [[likely]] continue;
+			} else if (e.kind == 1u) {
 				const uint64_t v   = fast[i].load(std::memory_order_relaxed);
 				const uint32_t fmt = static_cast<uint32_t>(v);
 				if (fmt != 0u) {
+					auto& buffer              = specialization.buffers[i];
 					buffer.packed_stride      = (buffer.packed_stride & ~0x3fffu) | (1u << 31u) | 1u;
 					buffer.zero_stride_oob    = false;
 					buffer.descriptor_format  = static_cast<Prospero::BufferFormat>(fmt);
@@ -2916,20 +2920,21 @@ bool ApplyNullFormattedShare(const ResourcePlan& program, const std::vector<uint
 			}
 		}
 		std::scoped_lock lock(shared.mutex);
-		return ApplyNullShareTo(program, kinds, i, shared.live, specialization, &shared) || modified;
+		return ApplyNullShareTo(program, kinds, pos, shared.live, specialization, &shared) || modified;
 	}
 	return modified;
 }
 
-void PeekNullFormattedShare(const ResourcePlan& program, const std::vector<uint8_t>& kinds,
+void PeekNullFormattedShare(const ResourcePlan& program,
+                            const std::vector<ResourcePlan::Scratch::NullShareEntry>& kinds,
                             ResourceSpecialization& specialization) {
-	if (program.null_formatted_live == nullptr || kinds.empty()) return;
+	if (kinds.empty() || program.null_formatted_live == nullptr) return;
 	auto&        shared = *program.null_formatted_live;
-	const size_t n      = std::min(kinds.size(), specialization.buffers.size());
+	const size_t spec_n = specialization.buffers.size();
 	if (auto* const fast = shared.live_atomic.load(std::memory_order_acquire); fast != nullptr) {
-		const size_t limit = std::min(n, shared.live_atomic_size);
-		for (size_t i = 0; i < limit; i++) {
-			if (kinds[i] != 1u) continue;
+		for (const auto& e: kinds) {
+			const size_t i = e.index;
+			if (e.kind != 1u || i >= spec_n || i >= shared.live_atomic_size) continue;
 			const uint64_t v   = fast[i].load(std::memory_order_relaxed);
 			const uint32_t fmt = static_cast<uint32_t>(v);
 			if (fmt == 0u) continue;
@@ -2943,8 +2948,9 @@ void PeekNullFormattedShare(const ResourcePlan& program, const std::vector<uint8
 	}
 	std::scoped_lock lock(shared.mutex);
 	const auto&      live = shared.live;
-	for (size_t i = 0; i < n; i++) {
-		if (kinds[i] != 1u || i >= live.size() || live[i][0] == 0u) continue;
+	for (const auto& e: kinds) {
+		const size_t i = e.index;
+		if (e.kind != 1u || i >= spec_n || i >= live.size() || live[i][0] == 0u) continue;
 		auto& buffer              = specialization.buffers[i];
 		buffer.packed_stride      = (buffer.packed_stride & ~0x3fffu) | (1u << 31u) | 1u;
 		buffer.zero_stride_oob    = false;

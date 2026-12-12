@@ -1162,7 +1162,13 @@ struct ResourcePlan {
 		// the null formatted share on the resolve thread: per buffer, 1 = a null formatted V#
 		// that takes the binding's last live specialization, 2 = a live one that sets it. The worker neither reads
 		// nor writes the shared state (it is order-dependent); ApplyNullFormattedShare does it in order.
-		std::vector<uint8_t>                 null_share_kinds;
+		struct NullShareEntry {
+			uint32_t index  = 0;
+			uint32_t kind   = 0;
+			uint64_t packed = 0;
+			bool     operator==(const NullShareEntry&) const = default;
+		};
+		std::vector<NullShareEntry>          null_share_kinds;
 	};
 	mutable std::array<Scratch, ResourceScratchSlots> scratch;
 	[[nodiscard]] Scratch& ThreadScratch() const { return scratch[t_resource_scratch_slot]; }
