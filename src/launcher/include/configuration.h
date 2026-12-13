@@ -15,7 +15,7 @@
 #include <QVariant>
 
 #define KYTY_CFG_SET(n) s->setValue(#n, QVariant::fromValue(n).toString());
-#define KYTY_CFG_GET(n) n = s->value(#n).value<decltype(n)>();
+#define KYTY_CFG_GET(n) do { if (s->contains(#n)) { n = s->value(#n).value<decltype(n)>(); } } while (false)
 
 template <class T>
 inline QStringList EnumToList() {

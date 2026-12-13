@@ -2112,6 +2112,8 @@ QProcessEnvironment MainDialogPrivate::GameEnvironment(const Configuration& info
 	env.insert(QStringLiteral("KYTY_SHADER_PRECOMPILE"), QStringLiteral("1"));
 	if (!g_precompile_on_start) {
 		env.insert(QStringLiteral("KYTY_SHADER_PRECOMPILE_WAIT"), QStringLiteral("0"));
+	} else {
+		env.remove(QStringLiteral("KYTY_SHADER_PRECOMPILE_WAIT"));
 	}
 	const int precompile_threads = g_precompile_threads > 0 ? g_precompile_threads : DefaultPrecompileThreads();
 	env.insert(QStringLiteral("KYTY_SHADER_PRECOMPILE_THREADS"), QString::number(precompile_threads));
@@ -2119,17 +2121,14 @@ QProcessEnvironment MainDialogPrivate::GameEnvironment(const Configuration& info
 		env.insert(QStringLiteral("KYTY_DLSS_FG"), QStringLiteral("1"));
 		const int mult = std::clamp(info.dlss_fg_multiplier, 2, 4);
 		env.insert(QStringLiteral("KYTY_DLSS_FG_MULT"), QString::number(mult));
-		if (!info.streamline_dir.trimmed().isEmpty()) {
-			env.insert(QStringLiteral("KYTY_STREAMLINE_DIR"), info.streamline_dir.trimmed());
-		}
+	} else {
+		env.remove(QStringLiteral("KYTY_DLSS_FG"));
+		env.remove(QStringLiteral("KYTY_DLSS_FG_MULT"));
 	}
 	if (info.dlss_sr_enabled) {
 		env.insert(QStringLiteral("KYTY_DLSS_SR"), QStringLiteral("1"));
 		env.insert(QStringLiteral("KYTY_DLSS_SR_MODE"),
 		           info.dlss_sr_mode.isEmpty() ? QStringLiteral("quality") : info.dlss_sr_mode);
-		if (!info.streamline_dir.trimmed().isEmpty()) {
-			env.insert(QStringLiteral("KYTY_STREAMLINE_DIR"), info.streamline_dir.trimmed());
-		}
 		switch (info.screen_resolution) {
 			case Configuration::Resolution::R1280X720:
 			case Configuration::Resolution::R1920X1080:
@@ -2147,11 +2146,20 @@ QProcessEnvironment MainDialogPrivate::GameEnvironment(const Configuration& info
 		env.remove(QStringLiteral("KYTY_DLSS_SR_MODE"));
 		env.remove(QStringLiteral("KYTY_VIDEOOUT_RESOLUTION"));
 	}
+	if ((info.dlss_fg_enabled || info.dlss_sr_enabled) && !info.streamline_dir.trimmed().isEmpty()) {
+		env.insert(QStringLiteral("KYTY_STREAMLINE_DIR"), info.streamline_dir.trimmed());
+	} else {
+		env.remove(QStringLiteral("KYTY_STREAMLINE_DIR"));
+	}
 	if (info.wave32_compute_enabled) {
 		env.insert(QStringLiteral("KYTY_WAVE32_COMPUTE"), QStringLiteral("1"));
+	} else {
+		env.remove(QStringLiteral("KYTY_WAVE32_COMPUTE"));
 	}
 	if (info.gpl_enabled) {
 		env.insert(QStringLiteral("KYTY_GPL"), QStringLiteral("1"));
+	} else {
+		env.remove(QStringLiteral("KYTY_GPL"));
 	}
 	env.insert(QStringLiteral("KYTY_PIPELINE_FAST_FIRST_COMPUTE"),
 	           info.compute_fast_first_enabled ? QStringLiteral("1") : QStringLiteral("0"));
@@ -2164,18 +2172,20 @@ QProcessEnvironment MainDialogPrivate::GameEnvironment(const Configuration& info
 		env.remove(QStringLiteral("KYTY_TRACE_STARTUP"));
 		env.remove(QStringLiteral("KYTY_TRACE_VK_LABELS"));
 		env.remove(QStringLiteral("KYTY_DLSS_VERBOSE"));
+	} else {
+		env.remove(QStringLiteral("KYTY_ZERO_DEBUG"));
 	}
 	if (info.ir_dom_loads_enabled) {
 		env.insert(QStringLiteral("KYTY_PERF_IR_DOM_LOADS"), QStringLiteral("1"));
+	} else {
+		env.remove(QStringLiteral("KYTY_PERF_IR_DOM_LOADS"));
 	}
 	env.insert(QStringLiteral("KYTY_VRAM_BUDGET_MB"), QString::number(std::clamp(info.vram_budget_mb, 0, 32768)));
 	env.insert(QStringLiteral("KYTY_VRAM_HEADROOM_PCT"), QString::number(std::clamp(info.vram_headroom_pct, 5, 40)));
 	env.insert(QStringLiteral("KYTY_PERF_SHADER_REUSE_MB"), QString::number(std::clamp(info.ram_shader_cache_mb, 512, 16384)));
 	env.insert(QStringLiteral("KYTY_SSD_TEMP_CACHE_MB"), QString::number(std::clamp(info.ssd_temp_cache_mb, 0, 32768)));
 	const QString cpu_sched = info.cpu_scheduling.isEmpty() ? QStringLiteral("auto") : info.cpu_scheduling;
-	if (!env.contains(QStringLiteral("KYTY_CPU_SCHEDULING"))) {
-		env.insert(QStringLiteral("KYTY_CPU_SCHEDULING"), cpu_sched);
-	}
+	env.insert(QStringLiteral("KYTY_CPU_SCHEDULING"), cpu_sched);
 	if (!env.contains(QStringLiteral("KYTY_SHADER_BG_ECORES"))) {
 		const bool bg_off = (cpu_sched == QLatin1String("off"));
 		env.insert(QStringLiteral("KYTY_SHADER_BG_ECORES"), (!bg_off && (HostInfo::HasHybridEfficiencyCpus() || cpu_sched == QLatin1String("x3d") || cpu_sched == QLatin1String("auto"))) ? QStringLiteral("1") : QStringLiteral("0"));
