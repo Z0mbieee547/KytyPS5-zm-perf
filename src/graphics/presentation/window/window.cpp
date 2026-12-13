@@ -798,9 +798,24 @@ static void WindowCreate(WindowContext& context) {
 
 	// --precompile-only: the window is never shown (the device and the swapchain are made as for the game, nothing is
 	// presented; the launcher shows the progress).
-	uint32_t window_flags = WindowContext::InitialWindowFlags(Config::FullscreenEnabled() && !Config::PrecompileOnly());
+	const bool fullscreen   = Config::FullscreenEnabled() && !Config::PrecompileOnly();
+	uint32_t   window_flags = WindowContext::InitialWindowFlags(fullscreen);
 	if (Config::PrecompileOnly()) {
 		window_flags |= static_cast<uint32_t>(SDL_WINDOW_HIDDEN);
+	} else if (!fullscreen) {
+		SDL_Rect            usable {};
+		const SDL_DisplayID display = SDL_GetPrimaryDisplay();
+		if (display != 0 && SDL_GetDisplayUsableBounds(display, &usable) && usable.w > 0 && usable.h > 0) {
+			const int max_w = std::max(320, usable.w - 32);
+			const int max_h = std::max(240, usable.h - 64);
+			if (width > max_w || height > max_h) {
+				const double scale = std::min(static_cast<double>(max_w) / static_cast<double>(width),
+				                              static_cast<double>(max_h) / static_cast<double>(height));
+				width  = std::max(320, static_cast<int>(static_cast<double>(width) * scale + 0.5));
+				height = std::max(240, static_cast<int>(static_cast<double>(height) * scale + 0.5));
+				LOGF("WindowCreate(): clamped windowed size to %dx%d (usable %dx%d)\n", width, height, usable.w, usable.h);
+			}
+		}
 	}
 #if defined(__APPLE__)
 	// SDL loads Vulkan while creating a Vulkan window, so select the bundled
