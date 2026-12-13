@@ -327,3 +327,17 @@ ebind_buf -5.5%, prep_today -5.4%), sync_buf did NOT drop (2.25 -> 2.41 ms), AND
 - **Evidence:** Hardware-sampled VTune Hotspots (`vtune_v12_pgo8_hw`, `10.12s` on `v12 + PGO-v8`) showed `ApplyNullFormattedShare` inside `PipelineCache::AdoptResolvedPrograms` burning `~0.14s` self time (`CPI 37.0` at `0x14115697b`) scanning dense zero-filled `null_share_kinds` vectors and loading `r.specialization.buffers[i]` on cross-core L3 misses.
 - **Change:** Replaced dense `std::vector<uint8_t> null_share_kinds` with sparse `std::vector<NullShareEntry>` (`{index, kind, packed}`) so non-formatted shaders stay empty (0 allocs/copies/L3 misses) and `kind == 2` live entries compare `fast[i] == e.packed` without touching `r.specialization.buffers`.
 - **Result (`kyty-20261213-154104.log`, 3,600 app frames):** `GpuPipelineTests` passed; user confirmed smooth heavy-area gameplay, higher heavy-area FPS, and zero visual glitches.
+
+### Step 4 (`6e50ed5a`) + PGO-v9 (`yotei-zm-perf-v9.profdata`): Pre-extract & sort non-zero `srt_gpu_word_addrs` on Resolve Helper -- KEPT (2026-12-13)
+- **Evidence:** Hardware-sampled VTune Hotspots (`vtune_v12_pgo8_hw`) showed `0x14107777c` burning `0.110s` (`27%` of all `RebindBuffers`) on one instruction loading `snapshot.flattened_srt[word.hi]/[word.slot]` across cores, skipping `address == 0`, and re-sorting `m_gpu_word_addresses` on `Thread_GpuExecute` -- duplicating work already done in `PeekStageBuffers`.
+- **Change:** Added `std::vector<std::pair<uint64_t, uint32_t>> srt_gpu_word_addrs` to `ResourceSnapshot.h`, populated and sorted once in `ResourceMaterialization.cpp` right after `RefreshFlatBuffer` (L1-hot on Resolve Helper). Both `PeekStageBuffers` and `RebindBuffers` in `descriptors.cpp` stream directly through `snapshot.srt_gpu_word_addrs` (zero `flattened_srt` L3 misses, zero per-word zero/bounds checks, zero `std::sort` on `Thread_GpuExecute`).
+- **Build & Profile:** Fresh **PGO-v9** (`yotei-zm-perf-v9.profdata`, `17,402` functions, `136.2B` total counts) built cleanly with **0** PGO hash-mismatch warnings (`kyty_emulator.exe` `38,149,632 B`); `GpuPipelineTests: all tests passed`.
+- **Clean Gameplay Result (`kyty-20261213-161515.log`, 2,880 app frames / 4,250 DLSS-FG presented):** Zero crashes/errors, `DCC_GPU_CHECK fallback=0/0/0/0/0/0`, `append_range copy_failed=0`, `>100 ms` frames dropped to **18** (vs 33 on `155016`).
+- **Camera-Independent Per-Shader A/B (`shader_bench_v13_6e50ed5a_pgo9.csv` vs `shader_bench_phase6_s12_fixed.csv`, 1,915 matched shaders, 99.0% coverage):**
+  - `RebindBuf`: `22,110.72 -> 19,175.10 ms` (**-13.3%**)
+  - `Commit`: `3,478.46 -> 2,490.02 ms` (**-28.4%**)
+  - `FindBuf`: `4,990.49 -> 4,632.23 ms` (**-7.2%**)
+  - `GPU comm/wait`: `13,733.53 -> 11,129.06 ms` (**-19.0%**)
+  - `CPU-only`: `95,340.56 -> 93,005.49 ms` (**-2.4%**), `Total (avg)`: **-2.2%**, `Total (p50)`: **-1.1%**.
+- **Traced `SLOW_FRAME` Matched 3,000-4,000 Draws (`kyty-20261213-161841.log` [N=557, avgDraws=3,635, with SHADER_BENCH] vs `v12` `kyty-20261211-210408.log` [N=323, avgDraws=3,207]):**
+  - Mean `66.58 ms` vs `66.97 ms` (**-0.39 ms** even with `SHADER_BENCH` + 428 more draws/frame); per-call wins across `commit` (`-34.2%`), `refresh_img` (`-36.5%`), `bindless` (`-19.3%`), `draw_ind` (`-13.0%`), `find_view` (`-12.9%`), `rebind_img` (`-10.1%`), `prep_today` (`-8.8%`), `draw_op` (`-7.3%`), `reads` (`-7.1%`), `find_buf` (`-5.2%`).
