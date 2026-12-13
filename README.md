@@ -14,7 +14,7 @@
 Follow these steps in order — it takes just a few minutes and avoids almost every common setup error:
 
 ### Step 1 — Download & Extract to a Short Folder Path
-1. Go to the [**Latest Release**](https://github.com/Z0mbieee547/KytyPS5-zm-perf/releases/latest) page and download **`KytyPS5-zm-perf-v6.1-windows-x64.zip`** (or the newest version listed).
+1. Go to the [**Latest Release**](https://github.com/Z0mbieee547/KytyPS5-zm-perf/releases/latest) page and download **`KytyPS5-zm-perf-v8-windows-x64.zip`** (or the newest version listed).
 2. Right-click the ZIP and extract it into a **clean, short folder path** on an SSD (for example, `C:\Games\KytyPS5\`).
    - Avoid `C:\Program Files` (Windows blocks saving settings there) and avoid deeply nested folder names (Windows has a 260-character path limit that can cause black-screen loading loops).
 3. *(Upgrading from an older build?)* Copy your existing `_SaveData` folder (and `_PipelineCache` if upgrading from `v0.1.6`+) into the new folder. From `v6.1` onward, the launcher can update itself automatically when a new release comes out!
