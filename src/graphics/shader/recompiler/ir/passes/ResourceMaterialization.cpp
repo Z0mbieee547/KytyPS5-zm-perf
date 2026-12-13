@@ -2511,6 +2511,20 @@ static bool MaterializeResourcesImpl(const ResourcePlan& program, const SrtRunti
 	                      : walker->RefreshFlatBuffer(snapshot.flattened_srt))) {
 		return MaterializeFailAt(__LINE__);
 	}
+	snapshot.srt_gpu_word_addrs.clear();
+	if (!program.info.srt_gpu_words.empty()) {
+		const auto& flat  = snapshot.flattened_srt;
+		const auto& words = program.info.srt_gpu_words;
+		for (uint32_t wi = 0; wi < words.size(); ++wi) {
+			const auto& word = words[wi];
+			EXIT_IF(word.slot >= flat.size() || word.hi >= flat.size());
+			const uint64_t address = (uint64_t {flat[word.hi]} << 32u) | flat[word.slot];
+			if (address != 0u) snapshot.srt_gpu_word_addrs.emplace_back(address, wi);
+		}
+		if (!std::ranges::is_sorted(snapshot.srt_gpu_word_addrs)) {
+			std::ranges::sort(snapshot.srt_gpu_word_addrs);
+		}
+	}
 	MatMark(MpFlat);
 	const auto active = std::span<const uint8_t>(program.ThreadScratch().active_sources);
 	snapshot.uniform_fill = {};

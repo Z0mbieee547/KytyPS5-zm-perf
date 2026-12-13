@@ -307,14 +307,23 @@
 - **Functions & Files:** src/kernel/memory.cpp (FastVerifyLoggedReads, FastVerifyLoggedReadsSlow), src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp (ReadsUnchangedFast), src/graphics/host_gpu/pageManager.cpp (ImageReadArmed, ImageReadArmedInRange, ImageReadBypass, UpdateImageRead)
 - **All References Checked:** Full unit test suite (page_manager_tests, memory_tracker_tests, it_array_tests, gpu_pipeline_tests) passed; fresh PGO-v8 (yotei-zm-perf-v8.profdata, 0 PGO hash mismatches) built and verified.
 - **Result (kyty-20261211-210408.log [v12] vs kyty-20261211-213655.log [Step 1 + PGO-v8], matched 3,000-4,000 draw bin):**
-  - Fresh PGO-v8 improved nearly every other hot bucket per call: commit -34.4% (281 -> 184 ns), draw_ind -13.8%, ebind_img -9.1%, efresh_img -7.2%, ind_view -7.0%, indless -5.6%, disp_op -5.0%, draw_op -4.0%, prep_today -2.7%, ebind_buf -1.6%.
-  - However, eads (the edited target) **regressed +14.7% per call** (650 -> 746 ns/call, +0.84 ms/frame, 4.24 -> 5.08 ms), cancelling out the PGO-v8 gains (66.97 -> 67.32 ms matched).
+  - Fresh PGO-v8 improved nearly every other hot bucket per call: commit -34.4% (281 -> 184 ns), draw_ind -13.8%, 
+ebind_img -9.1%, 
+efresh_img -7.2%, ind_view -7.0%, indless -5.6%, disp_op -5.0%, draw_op -4.0%, prep_today -2.7%, 
+ebind_buf -1.6%.
+  - However, 
+eads (the edited target) **regressed +14.7% per call** (650 -> 746 ns/call, +0.84 ms/frame, 4.24 -> 5.08 ms), cancelling out the PGO-v8 gains (66.97 -> 67.32 ms matched).
 - **Root Cause:** Out-of-line __declspec(noinline) FastVerifyLoggedReadsSlow call overhead + extra branch/state (last_fv_page/last_fv_ptr) and reordered checks inside the hot inner loop hurt branch prediction / icache / register allocation compared to 12's unified FastVerifyLoggedReads.
 - **Retry Condition:** Do not split FastVerifyLoggedReads or add intra-call page-cache branches without VTune assembly-level branch-miss / retired-instruction verification showing net cycle reduction.
 
 ### [BUFFER CACHE] Skip SynchronizeBuffer When m_gpu_modified_ranges.Contains(vaddr, size) - REVERTED
 - **Source / Commits:** Applied 67910553 | Reverted to 39a2f9fa (12 code)
 - **Functions & Files:** src/graphics/host_gpu/renderer/cache/bufferCache.cpp (ObtainBufferPath)
-- **Result (kyty-20261211-215912.log):** Matched 3,000-4,000 draw bin mean 66.11 ms vs 66.97 ms (mostly from PGO-v8: commit -26.7%, disp_op -9.8%, ebind_buf -5.5%, prep_today -5.4%), sync_buf did NOT drop (2.25 -> 2.41 ms), AND **caused vertex/geometry visual glitches/explosions** during gameplay.
+- **Result (kyty-20261211-215912.log):** Matched 3,000-4,000 draw bin mean 66.11 ms vs 66.97 ms (mostly from PGO-v8: commit -26.7%, disp_op -9.8%, 
+ebind_buf -5.5%, prep_today -5.4%), sync_buf did NOT drop (2.25 -> 2.41 ms), AND **caused vertex/geometry visual glitches/explosions** during gameplay.
 - **Root Cause:** Skipping SynchronizeBuffer bypassed CommitUploadBatch(BatchCommit::Sync) and ForEachUploadRange ordering invariants for written ranges overlapping or racing with batched uploads/buffer state transitions.
 - **Retry Condition:** Do not bypass SynchronizeBuffer on m_gpu_modified_ranges.Contains without preserving CommitUploadBatch and proving zero ValidateGpuDirtyPages/aliasing edge cases.
+### Step 3 (`96b0b97a`): Sparse pre-packed `NullShareEntry` in `ApplyNullFormattedShare` — KEPT (2026-12-13)
+- **Evidence:** Hardware-sampled VTune Hotspots (`vtune_v12_pgo8_hw`, `10.12s` on `v12 + PGO-v8`) showed `ApplyNullFormattedShare` inside `PipelineCache::AdoptResolvedPrograms` burning `~0.14s` self time (`CPI 37.0` at `0x14115697b`) scanning dense zero-filled `null_share_kinds` vectors and loading `r.specialization.buffers[i]` on cross-core L3 misses.
+- **Change:** Replaced dense `std::vector<uint8_t> null_share_kinds` with sparse `std::vector<NullShareEntry>` (`{index, kind, packed}`) so non-formatted shaders stay empty (0 allocs/copies/L3 misses) and `kind == 2` live entries compare `fast[i] == e.packed` without touching `r.specialization.buffers`.
+- **Result (`kyty-20261213-154104.log`, 3,600 app frames):** `GpuPipelineTests` passed; user confirmed smooth heavy-area gameplay, higher heavy-area FPS, and zero visual glitches.
