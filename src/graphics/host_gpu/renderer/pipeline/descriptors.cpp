@@ -4478,17 +4478,14 @@ void RenderExecutor::PeekStageBuffers(const ShaderRecompiler::IR::CompiledShader
 			entry.distance = distance;
 			entry.peek     = cache.PeekBuffer(range.address, ahead->size, false, false, ahead->id, true);
 		}
-		if (const auto& words = program.info.srt_gpu_words; !words.empty()) {
-			const auto& flat = snapshot.flattened_srt;
+		if (const auto& word_addrs = snapshot.srt_gpu_word_addrs; !word_addrs.empty()) {
 			thread_local std::vector<uint64_t> t_word_addrs;
 			t_word_addrs.clear();
-			for (const auto& word: words) {
-				if (word.slot >= flat.size() || word.hi >= flat.size()) continue;
-				const uint64_t address = (uint64_t {flat[word.hi]} << 32u) | flat[word.slot];
-				if (address == 0u || cache.InDirectRange(address, sizeof(uint32_t))) continue;
+			for (const auto& [address, wi]: word_addrs) {
+				(void)wi;
+				if (cache.InDirectRange(address, sizeof(uint32_t))) continue;
 				t_word_addrs.push_back(address);
 			}
-			if (!std::ranges::is_sorted(t_word_addrs)) std::ranges::sort(t_word_addrs);
 			for (size_t first = 0; first < t_word_addrs.size();) {
 				const uint64_t start = t_word_addrs[first];
 				size_t         last  = first;
@@ -5348,17 +5345,13 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	const auto gw_mix = [&](uint64_t a, uint64_t b) {
 		prepared.gpu_words_key = (prepared.gpu_words_key ^ (a * 0x9E3779B97F4A7C15ull) ^ (b + 0x632BE59BD9B4E019ull)) * 0x100000001B3ull;
 	};
-	if (const auto& words = program.info.srt_gpu_words; !words.empty()) {
-		const auto& flat = snapshot.flattened_srt;
+	if (const auto& word_addrs = snapshot.srt_gpu_word_addrs; !word_addrs.empty()) {
+		const auto& words = program.info.srt_gpu_words;
 		auto&       cache = m_context.GetBufferCache();
 		m_gpu_word_addresses.clear();
 		m_gpu_word_values.clear();
 		const bool  quiet_words = !BufferCache::PlanBufferCheck(); // (batch 1: the fast path; the check run takes today's path)
-		for (const auto& word: words) {
-			EXIT_IF(word.slot >= flat.size() || word.hi >= flat.size());
-			const uint64_t address = (uint64_t {flat[word.hi]} << 32u) | flat[word.slot];
-			if (address == 0u) continue;
-			const auto index = static_cast<uint32_t>(&word - words.data());
+		for (const auto& [address, index]: word_addrs) {
 			if (cache.InDirectRange(address, sizeof(uint32_t))) {
 				// A word in a direct range (host memory; written by the CPU and the command processor, never waited for):
 				// read here as the walker did - GPU writes waited for, pending command-processor writes put over it - and
@@ -5396,7 +5389,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 			}
 			stream.Commit();
 		}
-		if (!std::ranges::is_sorted(m_gpu_word_addresses)) std::ranges::sort(m_gpu_word_addresses); // usually in order
+		// snapshot.srt_gpu_word_addrs is already sorted by (address, index), so m_gpu_word_addresses is sorted.
 		for (size_t first = 0; first < m_gpu_word_addresses.size();) {
 			// One range per run of words no more than 256 bytes apart inside one 64 KiB block.
 			const uint64_t start = m_gpu_word_addresses[first].first;
