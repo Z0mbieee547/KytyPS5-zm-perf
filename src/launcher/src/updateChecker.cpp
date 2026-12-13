@@ -18,12 +18,69 @@
 #include <QProcess>
 #include <QProgressDialog>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QString>
 #include <QUrl>
 #include <QWidget>
 
 namespace {
 constexpr const char* DEFAULT_FEED_URL = FORK_RELEASES_FEED_URL;
+
+struct ParsedReleaseVersion {
+	bool has_version = false;
+	int  major       = 0;
+	int  minor       = 0;
+	int  patch       = 0;
+	int  date_key    = 0;
+};
+
+QString StripGitDescribeSuffix(const QString& raw) {
+	QString tag = raw.trimmed();
+	if (tag.endsWith(QStringLiteral("-dirty"), Qt::CaseInsensitive)) tag.chop(6);
+	static const QRegularExpression describe_suffix(QStringLiteral("-\\d+-g[0-9a-fA-F]+$"));
+	tag.remove(describe_suffix);
+	return tag.trimmed();
+}
+
+ParsedReleaseVersion ParseReleaseVersion(const QString& raw_tag) {
+	ParsedReleaseVersion out;
+	const QString        tag = StripGitDescribeSuffix(raw_tag);
+
+	static const QRegularExpression date_re(QStringLiteral("(?:^|[-_])(\\d{4})-(\\d{2})-(\\d{2})(?:$|[-_])"));
+	if (const auto dm = date_re.match(tag); dm.hasMatch()) {
+		out.date_key = dm.captured(1).toInt() * 10000 + dm.captured(2).toInt() * 100 + dm.captured(3).toInt();
+	}
+
+	static const QRegularExpression ver_re(
+	    QStringLiteral("(?:^|[-_])v(\\d+)(?:\\.(\\d+))?(?:\\.(\\d+))?(?:$|[-_])"),
+	    QRegularExpression::CaseInsensitiveOption);
+	if (const auto vm = ver_re.match(tag); vm.hasMatch()) {
+		out.has_version = true;
+		out.major       = vm.captured(1).toInt();
+		out.minor       = vm.captured(2).isEmpty() ? 0 : vm.captured(2).toInt();
+		out.patch       = vm.captured(3).isEmpty() ? 0 : vm.captured(3).toInt();
+	}
+	return out;
+}
+
+bool IsNewerRelease(const QString& latest_tag, const QString& current_tag) {
+	const QString latest  = StripGitDescribeSuffix(latest_tag);
+	const QString current = StripGitDescribeSuffix(current_tag);
+	if (latest.compare(current, Qt::CaseInsensitive) == 0) return false;
+
+	const auto lv = ParseReleaseVersion(latest);
+	const auto cv = ParseReleaseVersion(current);
+
+	if (lv.has_version && cv.has_version) {
+		if (lv.major != cv.major) return lv.major > cv.major;
+		if (lv.minor != cv.minor) return lv.minor > cv.minor;
+		if (lv.patch != cv.patch) return lv.patch > cv.patch;
+		if (lv.date_key != 0 && cv.date_key != 0 && lv.date_key != cv.date_key) return lv.date_key > cv.date_key;
+		return false;
+	}
+	if (lv.date_key != 0 && cv.date_key != 0) return lv.date_key > cv.date_key;
+	return latest.compare(current, Qt::CaseInsensitive) != 0;
+}
 } // namespace
 
 struct UpdateChecker::UpdateInfo {
@@ -38,6 +95,10 @@ UpdateChecker::UpdateChecker(QWidget* parent): QObject(parent), m_parent(parent)
 
 QString UpdateChecker::CurrentReleaseTag() {
 	if (const QString tag = QString::fromLatin1(KYTY_RELEASE_TAG).trimmed(); !tag.isEmpty()) return tag;
+	if (const QString git_tag = StripGitDescribeSuffix(QString::fromLatin1(KYTY_GIT_VERSION)); !git_tag.isEmpty()) {
+		const auto parsed = ParseReleaseVersion(git_tag);
+		if (parsed.has_version || parsed.date_key != 0) return git_tag;
+	}
 	if (const QString fv = QString::fromLatin1(FORK_VERSION).trimmed(); !fv.isEmpty()) return fv;
 	return QString::fromLatin1(KYTY_GIT_HASH).trimmed();
 }
@@ -111,8 +172,14 @@ void UpdateChecker::ShowUpdateResult(const UpdateInfo& info, bool manual) {
 		return;
 	}
 	const QString current_tag = CurrentReleaseTag();
-	if (info.tag == current_tag) {
-		if (manual) QMessageBox::information(m_parent, tr("Update Check"), tr("You are using the latest version (%1).").arg(info.tag));
+	if (!IsNewerRelease(info.tag, current_tag)) {
+		if (manual) {
+			const QString msg = (info.tag.compare(current_tag, Qt::CaseInsensitive) == 0)
+			                        ? tr("You are using the latest version (%1).").arg(info.tag)
+			                        : tr("You are using %1, which is already up to date with the latest release (%2).")
+			                              .arg(current_tag, info.tag);
+			QMessageBox::information(m_parent, tr("Update Check"), msg);
+		}
 		return;
 	}
 #if defined(_WIN32)
@@ -210,15 +277,31 @@ void UpdateChecker::DownloadAndInstall(const UpdateInfo& info) {
 		            "$stageDir = '%3'\r\n"
 		            "$zipPath = '%4'\r\n"
 		            "$extractDir = Join-Path $stageDir 'extracted'\r\n"
-		            "for ($i = 0; $i -lt 60; $i++) {\r\n"
-		            "  if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }\r\n"
-		            "  Start-Sleep -Milliseconds 250\r\n"
-		            "}\r\n"
-		            "Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force\r\n"
-		            "Copy-Item -Path (Join-Path $extractDir '*') -Destination $appDir -Recurse -Force\r\n"
-		            "Start-Process -FilePath (Join-Path $appDir 'launcher.exe') -WorkingDirectory $appDir\r\n"
-		            "Start-Sleep -Seconds 1\r\n"
-		            "Remove-Item -Path $stageDir -Recurse -Force -ErrorAction SilentlyContinue\r\n")
+		            "$ok = $false\r\n"
+		            "try {\r\n"
+		            "  for ($i = 0; $i -lt 60; $i++) {\r\n"
+		            "    $launcherRunning = Get-Process -Id $pidToWait -ErrorAction SilentlyContinue\r\n"
+		            "    $emuRunning = Get-Process -Name 'kyty_emulator' -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($appDir, [System.StringComparison]::OrdinalIgnoreCase) }\r\n"
+		            "    if (-not $launcherRunning -and -not $emuRunning) { break }\r\n"
+		            "    Start-Sleep -Milliseconds 250\r\n"
+		            "  }\r\n"
+		            "  Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force\r\n"
+		            "  $sourceDir = $extractDir\r\n"
+		            "  $entries = @(Get-ChildItem -Path $extractDir -Force)\r\n"
+		            "  if ($entries.Count -eq 1 -and $entries[0].PSIsContainer) {\r\n"
+		            "    $sourceDir = $entries[0].FullName\r\n"
+		            "  }\r\n"
+		            "  Copy-Item -Path (Join-Path $sourceDir '*') -Destination $appDir -Recurse -Force\r\n"
+		            "  $ok = $true\r\n"
+		            "} catch {\r\n"
+		            "  $_ | Out-String | Set-Content -Path (Join-Path $stageDir 'update_error.log') -Encoding UTF8\r\n"
+		            "} finally {\r\n"
+		            "  Start-Process -FilePath (Join-Path $appDir 'launcher.exe') -WorkingDirectory $appDir\r\n"
+		            "  if ($ok) {\r\n"
+		            "    Start-Sleep -Seconds 1\r\n"
+		            "    Remove-Item -Path $stageDir -Recurse -Force -ErrorAction SilentlyContinue\r\n"
+		            "  }\r\n"
+		            "}\r\n")
 		            .arg(pid)
 		            .arg(QDir::toNativeSeparators(app_dir).replace(QLatin1Char('\''), QStringLiteral("''")))
 		            .arg(QDir::toNativeSeparators(stage_dir).replace(QLatin1Char('\''), QStringLiteral("''")))
