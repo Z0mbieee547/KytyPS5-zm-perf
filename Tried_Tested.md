@@ -407,3 +407,9 @@ ebind_buf -5.5%, prep_today -5.4%), sync_buf did NOT drop (2.25 -> 2.41 ms), AND
 - **Same-Process A/B (`ab_step4a_spin.txt`, 3x5s `--spin`, `LIVE_SET ok=1`):** `A(0)=17.47 FPS (57.25ms, cpu=46.29ms, GPU=67.3% 98.7W)` vs `B(1)=17.33 FPS (57.69ms, cpu=46.26ms, GPU=67.3% 98.9W)` -> **`-0.13 FPS (-0.76%, +0.44 ms/frame)`**, STRICT GATE: **FAIL**.
 - **Per-Shader A/B (`ab_step4a_shader.txt`, 1,063 matched shaders, 6s/6s):** `rebind_buf` `822.50 -> 852.21 ms` (`+3.61%`), `avg_us` `+17.31%`.
 - **Root Cause / DO-NOT-RETRY:** 4x larger memo tables (~8.7 MiB) thrash L2/L3 cache while most `range` misses are genuinely transient ring-buffer addresses; `IsRegionCpuModified` takes `RegionManager::lock` (`shared_lock`) and double-checks ranges that are genuinely CPU-dirty.
+
+### PGO-v10 Refresh (`ea4bcfb8` + `yotei-zm-perf-v10.profdata`, 0 hash mismatches) — **PASS (KEPT)**
+- **Profile:** `yotei-zm-perf-v10.profdata` (`7,081,152` bytes, merged from clean 2-min in-game run `yotei_v10_7468.profraw`), `0` PGO hash-mismatch warnings (down from 53+ across `bufferCache.cpp` and `pipelineCache.cpp`), `gpu_pipeline_tests` passed, `0` log errors.
+- **Verified Clean Benchmark vs Step 0 (`2f381e91`):**
+  - **Standing (`3 x 8.0s`, `pgo_v10_standing.txt`):** `16.62 -> 21.42 FPS` (**`+4.80 FPS, +28.9%`**), `60.15 -> 46.69 ms` (`-13.46 ms`), `p50 59.18 -> 45.73 ms`, `cpu 46.37 -> 37.28 ms` (`-9.09 ms`), `GPU 65.0% -> 76.7%` (`95.0 -> 107.7 W`), range `[21.25, 21.50]`.
+  - **Camera Spin (`3 x 8.0s`, `pgo_v10_spin.txt`):** `16.04 -> 18.33 FPS` (**`+2.29 FPS, +14.3%`**), `62.34 -> 54.55 ms` (`-7.79 ms`), `p50 61.63 -> 53.12 ms`, `cpu 47.26 -> 43.41 ms` (`-3.85 ms`), `GPU 62.5% -> 71.2%` (`95.4 -> 103.1 W`), range `[17.87, 18.75]`.
