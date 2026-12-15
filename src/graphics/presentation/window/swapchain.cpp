@@ -1,3 +1,4 @@
+#include "common/liveControl.h"
 #include "common/shaderBench.h" // KYTY_TRACE_SHADER_BENCH (diagnostic)
 #include "common/slowFrame.h" // KYTY_TRACE_SLOW_FRAMES (diagnostic)
 #include "common/assert.h"
@@ -1215,6 +1216,7 @@ static void TraceFrameTime(uint32_t frame) {
 	}
 #endif
 	Common::ShaderBench::OnFrame(frame); // KYTY_TRACE_SHADER_BENCH
+	Common::LiveControl::NotePresent();
 	static const bool on = [] {
 		const char* value = std::getenv("KYTY_TRACE_FRAMETIME");
 		return value != nullptr && value[0] == '1';
