@@ -127,10 +127,24 @@ struct State {
 	std::once_flag                        start_once;
 	std::string                           control_path;
 	std::thread                           worker;
+	struct PadReplayRecord { int64_t ms = 0; uint32_t buttons = 0; std::array<int, 6> axes {}; };
 	std::atomic<bool>                     pad_active {false};
 	std::mutex                            pad_mutex;
 	PadOverride                           pad_state {};
 	std::chrono::steady_clock::time_point pad_until {};
+	std::atomic<bool>                     pad_rec_active {false};
+	std::mutex                            pad_rec_mutex;
+	FILE*                                 pad_rec_file = nullptr;
+	std::chrono::steady_clock::time_point pad_rec_start {};
+	uint32_t                              pad_rec_last_buttons = 0xffffffffu;
+	std::array<int, 6>                    pad_rec_last_axes {-1, -1, -1, -1, -1, -1};
+	uint64_t                              pad_rec_count = 0;
+	std::atomic<bool>                     pad_replay_active {false};
+	std::mutex                            pad_replay_mutex;
+	std::vector<PadReplayRecord>          pad_replay_records;
+	std::chrono::steady_clock::time_point pad_replay_start {};
+	size_t                                pad_replay_index  = 0;
+	int64_t                               pad_replay_end_ms = 0;
 #if defined(_WIN32)
 	std::mutex render_handle_mutex;
 	HANDLE     render_thread_handle = nullptr;
@@ -300,6 +314,71 @@ void PollLoop() {
 				std::string pgo_path;
 				(void)(iss >> pgo_path);
 				RunPgoDump(pgo_path);
+			} else if (cmd == "pad_record_start") {
+				std::string path;
+				std::getline(iss >> std::ws, path);
+				while (!path.empty() && (path.back() == '\r' || path.back() == ' ' || path.back() == '\t')) path.pop_back();
+				s.pad_rec_active.store(false, std::memory_order_release);
+				bool ok = false;
+				{
+					std::lock_guard lock(s.pad_rec_mutex);
+					if (s.pad_rec_file != nullptr) { std::fclose(s.pad_rec_file); s.pad_rec_file = nullptr; }
+					if (!path.empty()) {
+						s.pad_rec_file = std::fopen(path.c_str(), "w");
+						if (s.pad_rec_file != nullptr) {
+							s.pad_rec_start = std::chrono::steady_clock::now();
+							s.pad_rec_last_buttons = 0xffffffffu;
+							s.pad_rec_last_axes = {-1, -1, -1, -1, -1, -1};
+							s.pad_rec_count = 0;
+							ok = true;
+						}
+					}
+				}
+				if (ok) s.pad_rec_active.store(true, std::memory_order_release);
+				std::fprintf(stderr, "LIVE_PAD_RECORD start path=%s ok=%d\n", path.c_str(), ok ? 1 : 0);
+				std::fflush(stderr);
+			} else if (cmd == "pad_record_stop") {
+				s.pad_rec_active.store(false, std::memory_order_release);
+				uint64_t count = 0; int64_t dur_ms = 0;
+				{
+					std::lock_guard lock(s.pad_rec_mutex);
+					if (s.pad_rec_file != nullptr) {
+						dur_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - s.pad_rec_start).count();
+						std::fprintf(s.pad_rec_file, "%lld 0 128 128 128 128 0 0\n", static_cast<long long>(dur_ms));
+						std::fflush(s.pad_rec_file); std::fclose(s.pad_rec_file); s.pad_rec_file = nullptr;
+						count = s.pad_rec_count + 1;
+					}
+				}
+				std::fprintf(stderr, "LIVE_PAD_RECORD stop records=%llu duration_ms=%lld\n", static_cast<unsigned long long>(count), static_cast<long long>(dur_ms));
+				std::fflush(stderr);
+			} else if (cmd == "pad_replay") {
+				std::string path;
+				std::getline(iss >> std::ws, path);
+				while (!path.empty() && (path.back() == '\r' || path.back() == ' ' || path.back() == '\t')) path.pop_back();
+				s.pad_replay_active.store(false, std::memory_order_release);
+				std::vector<State::PadReplayRecord> recs;
+				if (FILE* f = path.empty() ? nullptr : std::fopen(path.c_str(), "r")) {
+					long long ms = 0; unsigned buttons = 0; int a[6] = {};
+					while (std::fscanf(f, "%lld %x %d %d %d %d %d %d", &ms, &buttons, &a[0], &a[1], &a[2], &a[3], &a[4], &a[5]) == 8) {
+						State::PadReplayRecord r; r.ms = ms; r.buttons = buttons;
+						for (int k = 0; k < 6; ++k) r.axes[k] = a[k];
+						recs.push_back(r);
+					}
+					std::fclose(f);
+				}
+				const bool ok = !recs.empty(); const size_t nrec = recs.size(); const int64_t end_ms = ok ? recs.back().ms : 0;
+				if (ok) {
+					std::lock_guard lock(s.pad_replay_mutex);
+					s.pad_replay_records = std::move(recs); s.pad_replay_index = 0; s.pad_replay_end_ms = end_ms;
+					s.pad_replay_start = std::chrono::steady_clock::now();
+					s.pad_replay_active.store(true, std::memory_order_release);
+				}
+				std::fprintf(stderr, "LIVE_PAD_REPLAY start path=%s records=%zu duration_ms=%lld ok=%d\n", path.c_str(), nrec, static_cast<long long>(end_ms), ok ? 1 : 0);
+				std::fflush(stderr);
+			} else if (cmd == "pad_replay_stop") {
+				s.pad_replay_active.store(false, std::memory_order_release);
+				std::fprintf(stderr, "LIVE_PAD_REPLAY stop\n");
+				std::fflush(stderr);
 			}
 		}
 		std::fprintf(stderr, "LIVE_END id=%s\n", last_id.c_str());
@@ -352,8 +431,45 @@ void NotePresent() {
 	}
 }
 
+void RecordPadSample(uint32_t buttons, const int axes[6]) {
+	auto& s = GetState();
+	if (!s.pad_rec_active.load(std::memory_order_relaxed)) return;
+	std::lock_guard lock(s.pad_rec_mutex);
+	if (s.pad_rec_file == nullptr) return;
+	bool same = (buttons == s.pad_rec_last_buttons);
+	for (size_t a = 0; a < 6; ++a) same = same && (axes[a] == s.pad_rec_last_axes[a]);
+	if (same) return;
+	const int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - s.pad_rec_start).count();
+	s.pad_rec_last_buttons = buttons;
+	for (size_t a = 0; a < 6; ++a) s.pad_rec_last_axes[a] = axes[a];
+	std::fprintf(s.pad_rec_file, "%lld %x %d %d %d %d %d %d\n", static_cast<long long>(ms), buttons, axes[0], axes[1], axes[2], axes[3], axes[4], axes[5]);
+	std::fflush(s.pad_rec_file);
+	++s.pad_rec_count;
+}
+
 bool GetPadOverride(PadOverride& out) {
 	auto& s = GetState();
+	if (s.pad_replay_active.load(std::memory_order_acquire)) {
+		std::lock_guard lock(s.pad_replay_mutex);
+		if (s.pad_replay_records.empty()) {
+			s.pad_replay_active.store(false, std::memory_order_release);
+		} else {
+			const int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - s.pad_replay_start).count();
+			if (ms > s.pad_replay_end_ms) {
+				s.pad_replay_active.store(false, std::memory_order_release);
+			} else {
+				while (s.pad_replay_index + 1 < s.pad_replay_records.size() && s.pad_replay_records[s.pad_replay_index + 1].ms <= ms) ++s.pad_replay_index;
+				out.full_replace = true;
+				if (s.pad_replay_records[s.pad_replay_index].ms > ms) {
+					out.lx = out.ly = out.rx = out.ry = 128; out.l2 = out.r2 = 0; out.buttons = 0;
+				} else {
+					const auto& r = s.pad_replay_records[s.pad_replay_index];
+					out.lx = r.axes[0]; out.ly = r.axes[1]; out.rx = r.axes[2]; out.ry = r.axes[3]; out.l2 = r.axes[4]; out.r2 = r.axes[5]; out.buttons = r.buttons;
+				}
+				return true;
+			}
+		}
+	}
 	if (!s.pad_active.load(std::memory_order_acquire)) return false;
 	std::lock_guard lock(s.pad_mutex);
 	if (std::chrono::steady_clock::now() >= s.pad_until) {
