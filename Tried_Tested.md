@@ -400,3 +400,10 @@ ebind_buf -5.5%, prep_today -5.4%), sync_buf did NOT drop (2.25 -> 2.41 ms), AND
 - **Commit:** `136d5833` (reverted cleanly)
 - **Result:** Controlled 3×5s spin FPS A/B: `A(0)=19.60 FPS (cpu=42.83ms)` vs `B(1)=19.53 FPS (cpu=42.84ms)` (`-0.07 FPS`, flat).
 - **Root Cause / DO-NOT-RETRY:** Written BDA ranges are too infrequent relative to `ObtainBuffer(is_written=true)` to move frame time; reverted to keep hot path lean.
+
+### Step 4A — `perf_memo_revalidate` (In-Place CPU-Epoch Revalidation + 4x Larger Obtain/Write Memo Tables) — **FAIL / FLAT (REVERTED)**
+- **Commit:** `050c9998` (reverted cleanly)
+- **What it tried:** Expanded `g_obtain_memo` and `g_write_memo` from 4,096 sets (16K entries, ~2.2 MiB) to 16,384 sets (64K entries, ~8.7 MiB) and added in-place `IsRegionCpuModified` revalidation on 4 MiB `cpu_epoch` mismatches in `ObtainMemoFind`, `WriteMemoFind`, `WideWriteMemoFind`, and `ObtainBdaRangePath`.
+- **Same-Process A/B (`ab_step4a_spin.txt`, 3x5s `--spin`, `LIVE_SET ok=1`):** `A(0)=17.47 FPS (57.25ms, cpu=46.29ms, GPU=67.3% 98.7W)` vs `B(1)=17.33 FPS (57.69ms, cpu=46.26ms, GPU=67.3% 98.9W)` -> **`-0.13 FPS (-0.76%, +0.44 ms/frame)`**, STRICT GATE: **FAIL**.
+- **Per-Shader A/B (`ab_step4a_shader.txt`, 1,063 matched shaders, 6s/6s):** `rebind_buf` `822.50 -> 852.21 ms` (`+3.61%`), `avg_us` `+17.31%`.
+- **Root Cause / DO-NOT-RETRY:** 4x larger memo tables (~8.7 MiB) thrash L2/L3 cache while most `range` misses are genuinely transient ring-buffer addresses; `IsRegionCpuModified` takes `RegionManager::lock` (`shared_lock`) and double-checks ranges that are genuinely CPU-dirty.
