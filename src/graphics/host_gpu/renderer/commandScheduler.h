@@ -48,7 +48,6 @@ public:
 		Count
 	};
 	void           Flush(FlushSite site = FlushSite::Other);
-	[[nodiscard]] bool ShouldFlushForSlice();
 	void           FlushForSlice(FlushSite site);
 	void           FlushIfCoalesced(FlushSite site);
 	void           Flush(SubmitInfo& submit);
