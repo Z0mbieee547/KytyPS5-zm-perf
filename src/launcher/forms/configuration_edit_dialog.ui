@@ -179,6 +179,12 @@
           <property name="text"><string>Auto-hide cursor</string></property>
          </widget>
         </item>
+        <item row="9" column="1">
+         <widget class="QCheckBox" name="checkBox_skip_sony_intro">
+          <property name="toolTip"><string>Skip the startup splash and Sony / studio intro screens when supported by the game (--no-splash --skip-notice-screen)</string></property>
+          <property name="text"><string>Skip Sony intro</string></property>
+         </widget>
+        </item>
        </layout>
       </widget>
      </item>

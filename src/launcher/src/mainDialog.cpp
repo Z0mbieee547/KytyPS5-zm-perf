@@ -1166,6 +1166,7 @@ void MainDialogPrivate::LoadSettingsPages() {
 	const QSignalBlocker block_fullscreen(m_ui->display_fullscreen);
 	const QSignalBlocker block_present(m_ui->display_present);
 	const QSignalBlocker block_overlay(m_ui->display_overlay);
+	const QSignalBlocker block_skip_intro(m_ui->display_skip_sony_intro);
 	const QSignalBlocker block_tessellation(m_ui->graphics_tessellation);
 	const QSignalBlocker block_gpu(m_ui->graphics_gpu);
 	const QSignalBlocker block_dlss_fg(m_ui->graphics_dlss_fg);
@@ -1212,6 +1213,7 @@ void MainDialogPrivate::LoadSettingsPages() {
 	m_ui->display_overlay->addItem(tr("Off"), false);
 	m_ui->display_overlay->addItem(tr("On"), true);
 	m_ui->display_overlay->setCurrentIndex(info->overlay_enabled ? 1 : 0);
+	m_ui->display_skip_sony_intro->setChecked(info->skip_sony_intro);
 
 	m_ui->graphics_tessellation->setChecked(info->tessellation_enabled);
 	m_ui->graphics_dlss_fg->setChecked(info->dlss_fg_enabled);
@@ -1339,6 +1341,8 @@ void MainDialogPrivate::ConnectSettingsPages() {
 	connect(m_ui->display_overlay, &QComboBox::activated, this, [this, apply](int) {
 		apply([this](Configuration& info) { info.overlay_enabled = m_ui->display_overlay->currentData().toBool(); });
 	});
+	connect(m_ui->display_skip_sony_intro, &QCheckBox::toggled, this,
+	        [apply](bool checked) { apply([checked](Configuration& info) { info.skip_sony_intro = checked; }); });
 	connect(m_ui->graphics_tessellation, &QCheckBox::toggled, this,
 	        [apply](bool checked) { apply([checked](Configuration& info) { info.tessellation_enabled = checked; }); });
 	connect(m_ui->graphics_gpu, &QComboBox::activated, this, [this, apply](int) {
@@ -1865,6 +1869,9 @@ static QStringList CreateEmulatorArgs(const Configuration& info) {
 	// (This fork's emulator: trophy toasts on by default, "--no-trophy-notifications" turns them off.)
 	if (!info.trophy_enabled) {
 		args << "--no-trophy-notifications";
+	}
+	if (info.skip_sony_intro) {
+		args << "--no-splash" << "--skip-notice-screen";
 	}
 	// Both ways: the emulator's default is on, so "off" must be said.
 	args << (info.tessellation_enabled ? "--tessellation" : "--no-tessellation");
