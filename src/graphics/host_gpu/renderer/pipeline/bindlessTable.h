@@ -431,6 +431,9 @@ public:
 		uint32_t                region_size     = 0;   // entries of the region (>= covered / 4)
 		uint64_t                generation      = 0;   // m_table_generation its slots were last checked at
 		uint64_t                checked_tick    = 0;   // command-buffer tick of the last check against guest memory
+		uint64_t                clean_cpu_sum   = 0;   // Step 3B: perf_bindless_clean_epoch
+		uint64_t                clean_gpu_sum   = 0;
+		bool                    clean_epoch_ok  = false;
 		uint64_t                translated_tick   = 0; // tick of the last translation (one per tick for dead slots)
 		uint64_t                retranslated_tick = 0; // tick of the last one after a lookup dropped an image (one)
 		uint64_t                refreshed_frame = 0;   // presented frame + 1 its slots were last refreshed in

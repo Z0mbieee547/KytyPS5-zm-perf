@@ -281,6 +281,39 @@ public:
 	// everywhere else), and empties `pending`. Returns the number of regions whose protection changed.
 	uint32_t CommitDeferredProtections(std::vector<RegionManager*>& pending);
 
+	// Step 3B (perf_bindless_clean_epoch): returns true and exact sums of monotonic region epochs
+	// iff every region covering [vaddr, vaddr + size) exists and is currently BOTH CPU-clean and GPU-clean.
+	[[nodiscard]] bool TryCleanRegionEpochSums(uint64_t vaddr, uint64_t size, uint64_t& out_cpu_sum,
+	                                           uint64_t& out_gpu_sum) const noexcept {
+		if (size == 0) return false;
+		ValidateRange(vaddr, size);
+		auto* cpu_epochs = g_cpu_dirty_region_epochs.load(std::memory_order_acquire);
+		auto* gpu_epochs = g_gpu_clean_region_epochs.load(std::memory_order_acquire);
+		if (cpu_epochs == nullptr || gpu_epochs == nullptr) return false;
+		uint64_t remaining = size;
+		uint64_t index     = vaddr / TRACKER_REGION_SIZE;
+		uint64_t offset    = vaddr % TRACKER_REGION_SIZE;
+		uint64_t csum      = 0;
+		uint64_t gsum      = 0;
+		while (remaining != 0) {
+			if (index >= CPU_DIRTY_REGION_COUNT) return false;
+			const auto bytes   = std::min(TRACKER_REGION_SIZE - offset, remaining);
+			auto*      manager = m_regions[index].load(std::memory_order_acquire);
+			if (manager == nullptr || manager->MaybeModified<DirtySource::Cpu>() ||
+			    manager->MaybeModified<DirtySource::Gpu>()) {
+				return false;
+			}
+			csum += cpu_epochs[index].load(std::memory_order_acquire);
+			gsum += gpu_epochs[index].load(std::memory_order_acquire);
+			remaining -= bytes;
+			offset = 0;
+			index++;
+		}
+		out_cpu_sum = csum;
+		out_gpu_sum = gsum;
+		return true;
+	}
+
 	// Step 3A (perf_bda_dirty_filter): emit exact CPU-dirty page runs inside [vaddr, vaddr + size)
 	// without clearing dirty bits or locking per buffer. Untracked regions emit their full slice.
 	template <typename RangeFunc>
