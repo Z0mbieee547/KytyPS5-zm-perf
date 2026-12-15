@@ -1,4 +1,4 @@
-﻿#include "common/shaderBench.h"
+#include "common/shaderBench.h"
 
 #include "common/slowFrame.h"
 
@@ -157,9 +157,13 @@ thread_local std::array<uint32_t, SlowFrame::Count> t_part_calls {};
 
 } // namespace
 
+std::atomic<bool>& LiveEnabledFlag() noexcept {
+	static std::atomic<bool> flag {InitConfig()};
+	return flag;
+}
+
 bool Enabled() noexcept {
-	static const bool on = InitConfig();
-	return on;
+	return LiveEnabledFlag().load(std::memory_order_relaxed);
 }
 
 void Scope::Start() noexcept {
@@ -221,8 +225,7 @@ void OnFrame(uint32_t frame) noexcept {
 	}
 }
 
-void Flush() noexcept {
-	if (!Enabled()) return;
+static size_t FlushInternal() noexcept {
 	auto& st = GetState();
 	struct RowCopy {
 		ShaderKey   key;
@@ -232,14 +235,14 @@ void Flush() noexcept {
 	std::string          out_path;
 	try {
 		std::lock_guard<std::mutex> lock(st.mutex);
-		if (st.map.empty()) return;
+		if (st.map.empty()) return 0;
 		out_path = st.out_path;
 		rows.reserve(st.map.size());
 		for (const auto& [k, v]: st.map) {
 			rows.push_back({k, v});
 		}
 	} catch (...) {
-		return;
+		return 0;
 	}
 
 	std::sort(rows.begin(), rows.end(), [](const RowCopy& a, const RowCopy& b) {
@@ -248,7 +251,7 @@ void Flush() noexcept {
 
 	const std::string tmp_path = out_path + ".tmp";
 	FILE*             f        = std::fopen(tmp_path.c_str(), "wb");
-	if (f == nullptr) return;
+	if (f == nullptr) return 0;
 
 	std::fprintf(f,
 	             "kind,primary_hash,secondary_hash,calls,first_frame,last_frame,total_ms,avg_us,p50_us,p95_us,min_us,max_us,"
@@ -322,6 +325,42 @@ void Flush() noexcept {
 	}
 	std::fprintf(stderr, "SHADER_BENCH flushed %zu unique shaders (%llu calls) -> %s\n",
 	             rows.size(), static_cast<unsigned long long>(total_calls), out_path.c_str());
+	std::fflush(stderr);
+	return rows.size();
+}
+
+void Flush() noexcept {
+	if (!Enabled()) return;
+	(void)FlushInternal();
+}
+
+bool StartLive(const char* out_path) noexcept {
+	if (out_path == nullptr || out_path[0] == '\0') return false;
+	LiveEnabledFlag().store(false, std::memory_order_release);
+	auto& st = GetState();
+	try {
+		std::lock_guard<std::mutex> lock(st.mutex);
+		st.map.clear();
+		st.out_path    = out_path;
+		st.start_frame = 0;
+		st.last_flush_ns.store(UINT64_MAX - 20'000'000'000ull, std::memory_order_relaxed);
+	} catch (...) {
+		return false;
+	}
+	LiveEnabledFlag().store(true, std::memory_order_release);
+	return true;
+}
+
+size_t StopLive() noexcept {
+	LiveEnabledFlag().store(false, std::memory_order_release);
+	const size_t n = FlushInternal();
+	auto&        st = GetState();
+	try {
+		std::lock_guard<std::mutex> lock(st.mutex);
+		st.map.clear();
+	} catch (...) {
+	}
+	return n;
 }
 
 } // namespace Common::ShaderBench
