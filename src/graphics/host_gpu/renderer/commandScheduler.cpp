@@ -304,6 +304,11 @@ void CommandScheduler::Flush(FlushSite site) {
 	Flush(submit);
 }
 
+bool CommandScheduler::ShouldFlushForSlice() {
+	if (!Active() || m_command.IsInvalid()) return false;
+	return GpuIdle() || m_commands_since_submit >= SubmitEveryValue();
+}
+
 void CommandScheduler::FlushForSlice(FlushSite site) {
 	static const bool coalesce = [] {
 		const char* v = std::getenv("KYTY_SLICE_COALESCE");

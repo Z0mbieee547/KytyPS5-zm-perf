@@ -2329,6 +2329,16 @@ void CommandProcessor::BufferFlush(CommandScheduler::FlushSite site) {
 
 void CommandProcessor::BufferFlushForSlice(CommandScheduler::FlushSite site) {
 	EmitCallback([this, site] {
+		static auto& sw = Common::LiveSwitch::Find("perf_slice_prefetch_coalesce", 0);
+		if (sw.load(std::memory_order_relaxed) != 0) {
+			if (GetScheduler().ShouldFlushForSlice()) {
+				m_renderer.GetBufferCache().PrefetchEagerReadbacks();
+				GetScheduler().Flush(site);
+			} else {
+				GetScheduler().FlushForSlice(site);
+			}
+			return;
+		}
 		if (m_renderer.GetBufferCache().PrefetchEagerReadbacks()) {
 			GetScheduler().Flush(site);
 		} else {
