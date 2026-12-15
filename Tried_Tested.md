@@ -390,3 +390,13 @@ ebind_buf -5.5%, prep_today -5.4%), sync_buf did NOT drop (2.25 -> 2.41 ms), AND
   - Camera-Locked Standing Per-Shader A/B (825 matched shaders, 6s/6s): `bda` `-4.72%`, `sync_buf` `-7.38%`, `protect` `-5.36%`, `rebind_buf` `-4.93%`, `avg_us` `4154.74 -> 3936.09 ms` (`-5.26%`), `p50_us` `3598.14 -> 3464.80 ms` (`-3.71%`).
   - Controlled 3×5s Spin FPS A/B: `A(0)=15.67 FPS (63.83ms, cpu=51.18ms, GPU=62.5%)` -> `B(1)=16.07 FPS (62.24ms, cpu=49.76ms, GPU=64.1%)` -> **`+0.40 FPS (+2.55%, -1.59 ms/frame)`**.
   - Visually clean, `0` log errors (`ErrorDeviceLost|FATAL_FRAMES|FAULT_PAGE|BINDLESS_TABLE_REFUSED`), `gpu_pipeline_tests` passed.
+
+### Step 3B — `perf_bindless_clean_epoch` (MemoryTracker Clean-Epoch Skip in `PrepareBindlessTable`) — **FAIL (REVERTED)**
+- **Commit:** `136d5833` (reverted cleanly)
+- **Result:** Controlled 3×5s spin FPS A/B: `A(0)=20.00 FPS (cpu=41.38ms)` vs `B(1)=19.60 FPS (cpu=43.05ms)` (`-0.40 FPS`); per-shader `bindless` `240.31 -> 250.87 ms` (`+4.40%`).
+- **Root Cause / DO-NOT-RETRY:** Ghost of Yotei's bindless descriptor tables live in guest memory regions that are either untracked by `BufferCache::m_memory_tracker` or constantly CPU-dirty, so `TryCleanRegionEpochSums` rarely hits and adds check overhead without skipping `CompareBacking`.
+
+### Step 3C — `perf_bda_write_memo` (Shared WriteMemo on `ObtainBdaRangePath`) — **FAIL / FLAT (REVERTED)**
+- **Commit:** `136d5833` (reverted cleanly)
+- **Result:** Controlled 3×5s spin FPS A/B: `A(0)=19.60 FPS (cpu=42.83ms)` vs `B(1)=19.53 FPS (cpu=42.84ms)` (`-0.07 FPS`, flat).
+- **Root Cause / DO-NOT-RETRY:** Written BDA ranges are too infrequent relative to `ObtainBuffer(is_written=true)` to move frame time; reverted to keep hot path lean.
