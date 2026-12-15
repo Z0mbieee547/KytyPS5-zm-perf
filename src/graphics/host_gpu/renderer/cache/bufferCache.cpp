@@ -5945,7 +5945,7 @@ void BufferCache::SynchronizeBuffersInRange(uint64_t vaddr, uint64_t size, Buffe
 			}
 		}
 	};
-	static auto& dirty_filter_sw = Common::LiveSwitch::Find("perf_bda_dirty_filter", 0);
+	static auto& dirty_filter_sw = Common::LiveSwitch::Find("perf_bda_dirty_filter", 1);
 	if (dirty_filter_sw.load(std::memory_order_relaxed) != 0) {
 		thread_local std::vector<std::pair<uint64_t, uint64_t>> dirty_runs;
 		dirty_runs.clear();
