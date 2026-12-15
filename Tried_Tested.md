@@ -368,3 +368,15 @@ ebind_buf -5.5%, prep_today -5.4%), sync_buf did NOT drop (2.25 -> 2.41 ms), AND
 - **Same-Process A/B (`ab_step2a_adopt_merge.txt`, standing `3 x 5.0s`, `LIVE_SET ok=1`):** `A(0)=19.87 FPS (50.34 ms, p50=49.49 ms, cpu=40.13 ms, GPU=67.0% 99.6W)` vs `B(1)=19.73 FPS (50.68 ms, p50=50.47 ms, cpu=41.55 ms, GPU=68.4% 99.7W)` -> **`-0.13 FPS (-0.67%, +0.34 ms/frame, p50 +0.98 ms, cpu +1.42 ms)`**, **STRICT GATE (`every B > every A`): FAIL**.
 - **Camera-Spin (`ab_step2a_adopt_merge_spin.txt`, `3 x 5.0s`, `--spin`):** `A(0)=16.93 FPS` (A1 had 252 ms streaming spike) vs `B(1)=17.60 FPS` (`A2=18.00 > B2=17.40`), **STRICT GATE: FAIL**.
 - **Root Cause:** Worker-thread `ReadLog::Compact()` added ~7,500 sort+byte-copy passes/frame competing for L3/memory bandwidth, while `FastVerifyLoggedReads` already hits `t_fv_cache` in L1 (~1 cycle) on small 16–32B chunks; net result was `+0.98 ms p50` slower on standing. Reverted cleanly.
+
+
+### Step 2B (`07f97583`): `perf_ow_fast_walk` + `WideWriteMemo` (Single-region `ForEachUploadRange`, `SetRangeChanged`, 3-64 region `WideWriteMemo`) — **PASS (KEPT, default=1)**
+- **Touched:** `src/common/bitArray.h` (`SetRangeChanged`), `src/graphics/host_gpu/regionManager.h` (`MarkGpuDirtyAfterCpuClean`), `src/graphics/host_gpu/memoryTracker.h` (`ForEachUploadRange`), `src/graphics/host_gpu/renderer/cache/bufferCache.cpp` (`WideWriteMemo`).
+- **Per-Shader A/B (Heavy+Light Walk, 1,058 matched shaders, 12s/12s, `ab_step2b_shader.txt`):**
+  - `sync_buf_avg_us`: `441.70 -> 343.44 ms` (`-98.26 ms`, **`-22.25%`**)
+  - `protect_avg_us`: `526.10 -> 398.99 ms` (`-127.11 ms`, **`-24.16%`**)
+  - `rebind_buf_avg_us`: `1501.16 -> 1397.67 ms` (`-103.49 ms`, **`-6.89%`**)
+  - Weighted `p50_us`: `5601.93 -> 5460.52 ms` (`-141.41 ms`, **`-2.52%`**); `cpu_only_avg_us`: `7337.74 -> 6610.64 ms` (**`-9.91%`**).
+- **Per-Shader A/B (Standing Still, 751 matched shaders, 6s/6s, `ab_step2b_shader_still.txt`):**
+  - Weighted `p50_us`: `3408.35 -> 3230.54 ms` (`-177.81 ms`, **`-5.22%`**); `avg_us`: `3919.57 -> 3820.14 ms` (`-99.43 ms`, **`-2.54%`**).
+- **Spin A/B (`ab_step2b_ow_fast_walk_spin.txt`, 3x5s):** `A(0)=20.53 FPS (48.70ms, cpu=39.32ms)` vs `B(1)=20.93 FPS (47.77ms, cpu=38.64ms)` -> **`+0.40 FPS (+1.95%, -0.93 ms/frame)`**. Visually clean, `0` log errors.

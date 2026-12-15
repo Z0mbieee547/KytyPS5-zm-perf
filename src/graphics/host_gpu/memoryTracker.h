@@ -166,7 +166,7 @@ public:
 	}
 
 	static bool OwFastWalkEnabled() noexcept {
-		static auto& sw = Common::LiveSwitch::Find("perf_ow_fast_walk", 0);
+		static auto& sw = Common::LiveSwitch::Find("perf_ow_fast_walk", 1);
 		return sw.load(std::memory_order_relaxed) != 0;
 	}
 
