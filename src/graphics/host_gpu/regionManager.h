@@ -565,6 +565,18 @@ public:
 		}
 	}
 
+	// Fast GPU-dirty mark after CPU-dirty bits in [vaddr, vaddr+size) were already cleared (lock held):
+	// skips 128B RegionBits copies, global g_gpu_dirty_clock LOCK XADD, and UpdateProtection when already GPU-dirty.
+	void MarkGpuDirtyAfterCpuClean(uint64_t vaddr, uint64_t size) {
+		const auto [start, end] = GetPageRange(vaddr, size);
+		if (!m_gpu_dirty.SetRangeChanged(start, end)) {
+			return;
+		}
+		GetSummary<DirtySource::Gpu>().store(true, std::memory_order_release);
+		g_gpu_dirty_clock.fetch_add(1, std::memory_order_release);
+		UpdateProtection<true, true>();
+	}
+
 	// MemoryTracker::ReleaseGpuToCpu, with the lock held: ChangeState<Gpu, false>
 	// followed by ChangeState<Cpu, true> on [vaddr, vaddr + size) (BufferCache::ReadMemory's write request after the
 	// page's GPU bytes were published or dropped), with the same bookkeeping in the same order, but the opening halves of

@@ -117,6 +117,36 @@ public:
 		m_data[last_word] |= end_mask;
 	}
 
+	constexpr bool SetRangeChanged(size_t start, size_t end) {
+		if (start >= end || end > N) {
+			return false;
+		}
+		const auto first_word = start / BITS_PER_WORD;
+		const auto last_word  = (end - 1) / BITS_PER_WORD;
+		const auto start_bit  = start % BITS_PER_WORD;
+		const auto end_bit    = (end - 1) % BITS_PER_WORD;
+		const auto start_mask = ~uint64_t {0} << start_bit;
+		const auto end_mask =
+		    end_bit == BITS_PER_WORD - 1 ? ~uint64_t {0} : (uint64_t {1} << (end_bit + 1)) - 1;
+
+		if (first_word == last_word) {
+			const uint64_t mask = start_mask & end_mask;
+			const uint64_t prev = m_data[first_word];
+			if ((prev & mask) == mask) return false;
+			m_data[first_word] = prev | mask;
+			return true;
+		}
+		uint64_t missing = ~m_data[first_word] & start_mask;
+		m_data[first_word] |= start_mask;
+		for (auto word = first_word + 1; word < last_word; word++) {
+			missing |= ~m_data[word];
+			m_data[word] = ~uint64_t {0};
+		}
+		missing |= ~m_data[last_word] & end_mask;
+		m_data[last_word] |= end_mask;
+		return missing != 0;
+	}
+
 	constexpr void UnsetRange(size_t start, size_t end) {
 		if (start >= end || end > N) {
 			return;

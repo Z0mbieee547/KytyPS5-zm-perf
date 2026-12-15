@@ -3528,6 +3528,70 @@ void WriteMemoStore(uint64_t vaddr, uint64_t size, const WriteMemoEntry& fresh) 
 	set.ways[v] = fresh;
 }
 
+struct WideWriteMemoEntry {
+	uint64_t vaddr   = 0;
+	uint64_t size    = 0;
+	uint64_t tick    = 0;
+	uint64_t region  = 0;
+	uint64_t buf_sum = 0;
+	uint64_t cpu_sum = 0;
+	uint64_t gpu_sum = 0;
+	uint32_t regions = 0;
+	BufferId id {};
+};
+constexpr size_t kWideWriteMemoSize = 16;
+WideWriteMemoEntry g_wide_write_memo[kWideWriteMemoSize];
+uint32_t           g_wide_write_memo_victim = 0;
+
+bool WideWriteMemoSums(uint64_t first, uint32_t regions, uint64_t& buf_sum, uint64_t& cpu_sum, uint64_t& gpu_sum) {
+	auto* buf = g_buffer_region_epochs.load(std::memory_order_acquire);
+	auto* cpu = g_cpu_dirty_region_epochs.load(std::memory_order_acquire);
+	auto* gpu = g_gpu_clean_region_epochs.load(std::memory_order_acquire);
+	if (buf == nullptr || cpu == nullptr || gpu == nullptr) return false;
+	uint64_t bs = 0, cs = 0, gs = 0;
+	for (uint32_t i = 0; i < regions; ++i) {
+		bs += buf[first + i].load(std::memory_order_acquire);
+		cs += cpu[first + i].load(std::memory_order_acquire);
+		gs += gpu[first + i].load(std::memory_order_acquire);
+	}
+	buf_sum = bs; cpu_sum = cs; gpu_sum = gs;
+	return true;
+}
+
+bool WideWriteMemoEpochs(uint64_t vaddr, uint64_t size, WideWriteMemoEntry& e) {
+	if (size == 0) return false;
+	const uint64_t first = vaddr / TRACKER_REGION_SIZE;
+	const uint64_t last  = (vaddr + size - 1u) / TRACKER_REGION_SIZE;
+	if (last - first < 2u || last - first >= 64u || last >= CPU_DIRTY_REGION_COUNT) return false;
+	e.region  = first;
+	e.regions = static_cast<uint32_t>(last - first + 1u);
+	return WideWriteMemoSums(e.region, e.regions, e.buf_sum, e.cpu_sum, e.gpu_sum);
+}
+
+WideWriteMemoEntry* WideWriteMemoFind(uint64_t vaddr, uint64_t size) {
+	if (size <= TRACKER_REGION_SIZE) return nullptr;
+	for (size_t i = 0; i < kWideWriteMemoSize; ++i) {
+		auto& e = g_wide_write_memo[i];
+		if (e.regions == 0 || e.vaddr != vaddr || e.size != size) continue;
+		uint64_t bs = 0, cs = 0, gs = 0;
+		if (!WideWriteMemoSums(e.region, e.regions, bs, cs, gs)) return nullptr;
+		if (bs == e.buf_sum && cs == e.cpu_sum && gs == e.gpu_sum) return &e;
+		return nullptr;
+	}
+	return nullptr;
+}
+
+void WideWriteMemoStore(const WideWriteMemoEntry& fresh) {
+	for (size_t i = 0; i < kWideWriteMemoSize; ++i) {
+		auto& e = g_wide_write_memo[i];
+		if (e.regions == 0 || (e.vaddr == fresh.vaddr && e.size == fresh.size)) {
+			e = fresh;
+			return;
+		}
+	}
+	g_wide_write_memo[g_wide_write_memo_victim++ & (kWideWriteMemoSize - 1u)] = fresh;
+}
+
 void WriteMemoReport() {
 	auto& s = g_write_memo_stats;
 	if (((s.hits + s.misses) & 0x3ffffu) != 0 || !Common::EnvRead::PerfLines()) return;
@@ -4103,8 +4167,10 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferPath(uint64_t vaddr, uint6
 	}
 	// The write memo: the diagnostic and approximation paths below never use it.
 	const bool write_memo = is_written && !image_source && GuestGpu::IsGpuThread() && !InDirectRange(vaddr, size);
-	WriteMemoEntry write_memo_fresh; // the epochs before the full path (a change during it makes the entry stale)
-	bool           write_memo_keep = false;
+	WriteMemoEntry     write_memo_fresh; // the epochs before the full path (a change during it makes the entry stale)
+	bool               write_memo_keep = false;
+	WideWriteMemoEntry wide_memo_fresh;
+	bool               wide_memo_keep = false;
 	if (write_memo) {
 		const uint64_t tick = m_scheduler.CurrentTick();
 		uint32_t       reason = 0;
@@ -4122,6 +4188,19 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferPath(uint64_t vaddr, uint6
 			hit->tick = tick; // the write ticks hold this tick now
 			return {&buffer, buffer.Offset(vaddr)};
 		}
+		if (MemoryTracker::OwFastWalkEnabled()) {
+			if (auto* whit = WideWriteMemoFind(vaddr, size);
+			    whit != nullptr && (IsBufferInvalid(id) || id == whit->id) && m_slot_buffers[whit->id].IsInBounds(vaddr, size)) {
+				const bool same_tick = whit->tick == tick;
+				s.hits++;
+				if (!same_tick) s.retick_hits++;
+				auto& buffer = m_slot_buffers[whit->id];
+				TouchBuffer(buffer);
+				NoteObtainedWriteRepeat(vaddr, size, same_tick);
+				whit->tick = tick;
+				return {&buffer, buffer.Offset(vaddr)};
+			}
+		}
 		s.misses++;
 		s.miss_reason[reason]++;
 		WriteMemoReport();
@@ -4129,6 +4208,12 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferPath(uint64_t vaddr, uint6
 		write_memo_fresh.size  = size;
 		write_memo_fresh.tick  = tick;
 		write_memo_keep        = WriteMemoEpochs(vaddr, size, write_memo_fresh);
+		if (!write_memo_keep && MemoryTracker::OwFastWalkEnabled()) {
+			wide_memo_fresh.vaddr = vaddr;
+			wide_memo_fresh.size  = size;
+			wide_memo_fresh.tick  = tick;
+			wide_memo_keep        = WideWriteMemoEpochs(vaddr, size, wide_memo_fresh);
+		}
 	}
 	// The obtain memo: a read of a kept range (the diagnostic and approximation paths below never use it).
 	const bool memo_on = !is_written && !is_texel_buffer && !image_source && PeekCheckMode() == 0 && // =2: full path
@@ -4200,6 +4285,10 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferPath(uint64_t vaddr, uint6
 	if (write_memo_keep && m_scheduler.CurrentTick() == write_memo_fresh.tick) {
 		write_memo_fresh.id = id;
 		WriteMemoStore(vaddr, size, write_memo_fresh);
+		g_write_memo_stats.stores++;
+	} else if (wide_memo_keep && m_scheduler.CurrentTick() == wide_memo_fresh.tick) {
+		wide_memo_fresh.id = id;
+		WideWriteMemoStore(wide_memo_fresh);
 		g_write_memo_stats.stores++;
 	}
 	if (memo_on) {
