@@ -413,3 +413,11 @@ ebind_buf -5.5%, prep_today -5.4%), sync_buf did NOT drop (2.25 -> 2.41 ms), AND
 - **Verified Clean Benchmark vs Step 0 (`2f381e91`):**
   - **Standing (`3 x 8.0s`, `pgo_v10_standing.txt`):** `16.62 -> 21.42 FPS` (**`+4.80 FPS, +28.9%`**), `60.15 -> 46.69 ms` (`-13.46 ms`), `p50 59.18 -> 45.73 ms`, `cpu 46.37 -> 37.28 ms` (`-9.09 ms`), `GPU 65.0% -> 76.7%` (`95.0 -> 107.7 W`), range `[21.25, 21.50]`.
   - **Camera Spin (`3 x 8.0s`, `pgo_v10_spin.txt`):** `16.04 -> 18.33 FPS` (**`+2.29 FPS, +14.3%`**), `62.34 -> 54.55 ms` (`-7.79 ms`), `p50 61.63 -> 53.12 ms`, `cpu 47.26 -> 43.41 ms` (`-3.85 ms`), `GPU 62.5% -> 71.2%` (`95.4 -> 103.1 W`), range `[17.87, 18.75]`.
+
+### Step 4B — `perf_slice_prefetch_coalesce` (Gate `PrefetchEagerReadbacks` Behind `ShouldFlushForSlice`) — **FAIL (REVERTED)**
+- **Commit:** `d3c7c7e7` (reverted cleanly)
+- **What it tried:** Stopped `CommandProcessor::BufferFlushForSlice` from running `PrefetchEagerReadbacks()` and forcing an uncoalesced `Flush(site)` on busy slices (`!ShouldFlushForSlice()`).
+- **Same-Process A/B (`LIVE_SET ok=1`):**
+  - Standing (`3x5s`, `ab_step4b_standing.txt`): `A(0)=16.73 FPS (59.76ms, p50=56.72ms, cpu=47.33ms)` vs `B(1)=16.40 FPS (60.98ms, p50=60.53ms, cpu=48.47ms)` -> **`-0.33 FPS (-1.99%, +1.21 ms/frame)`**, STRICT GATE: **FAIL**.
+  - Spin (`3x5s`, `ab_step4b_spin.txt`): `A(0)=18.13 FPS (55.15ms, cpu=43.56ms)` vs `B(1)=18.13 FPS (55.15ms, cpu=44.86ms)` -> **`+0.00 FPS (cpu +1.30 ms)`**, STRICT GATE: **FAIL**.
+- **Root Cause / DO-NOT-RETRY:** Eager readback prefetches at slice boundaries are what keep `fault_game` at `0.0 ms`; deferring them trades slice submits for later synchronous `buf_rb` waits (`cpu +1.14..1.30 ms`).
