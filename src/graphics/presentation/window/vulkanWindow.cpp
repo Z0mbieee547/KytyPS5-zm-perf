@@ -1512,11 +1512,10 @@ void WindowContext::CreateVulkan() {
 			GpuCheckpoints::EnabledFlag() = true;
 			std::fprintf(stderr, "TRACE_GPU_CHECKPOINTS enabled\n");
 		}
-		if (GpuCheckpoints::Requested() &&
-		    HasExtension(available_extensions, VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) {
+		if (HasExtension(available_extensions, VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) {
 			device_extensions.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
 			GpuCheckpoints::FaultEnabledFlag() = true;
-			std::fprintf(stderr, "TRACE_GPU_CHECKPOINTS device fault reports enabled\n");
+			std::fprintf(stderr, "GPU_FAULT: VK_EXT_device_fault enabled\n");
 		}
 		if (HasExtension(available_extensions, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) {
 			device_extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);

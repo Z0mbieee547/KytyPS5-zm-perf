@@ -7,7 +7,9 @@
 #include "graphics/host_gpu/renderer/gpuTimer.h"
 
 #include <atomic>
+#include <chrono>
 #include <cinttypes>
+#include <unordered_map>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -45,6 +47,89 @@ inline vk::Device& FaultDevice() {
 	return device;
 }
 
+struct BufferSpan {
+	uint64_t gpu_addr = 0;
+	uint64_t size     = 0;
+	uint64_t cpu_addr = 0;
+};
+
+struct DestroyedBufferSpan {
+	uint64_t                              gpu_addr = 0;
+	uint64_t                              size     = 0;
+	uint64_t                              cpu_addr = 0;
+	std::chrono::steady_clock::time_point destroyed_at {};
+};
+
+struct BufferAddressRegistry {
+	static constexpr size_t                  kDestroyedRingSize = 4096;
+	std::mutex                               mutex;
+	std::unordered_map<uint64_t, BufferSpan> live;
+	std::vector<DestroyedBufferSpan>         destroyed = std::vector<DestroyedBufferSpan>(kDestroyedRingSize);
+	uint64_t                                 destroyed_head = 0;
+};
+
+inline BufferAddressRegistry& BufferAddresses() {
+	static BufferAddressRegistry reg;
+	return reg;
+}
+
+inline void NoteBufferAddress(uint64_t gpu_addr, uint64_t size, uint64_t cpu_addr) {
+	if (gpu_addr == 0 || !FaultEnabledFlag().load(std::memory_order_relaxed)) return;
+	auto&            reg = BufferAddresses();
+	std::scoped_lock lock(reg.mutex);
+	reg.live[gpu_addr] = BufferSpan {gpu_addr, size, cpu_addr};
+}
+
+inline void NoteBufferDestroyed(uint64_t gpu_addr) {
+	if (gpu_addr == 0 || !FaultEnabledFlag().load(std::memory_order_relaxed)) return;
+	auto&            reg = BufferAddresses();
+	std::scoped_lock lock(reg.mutex);
+	auto             it = reg.live.find(gpu_addr);
+	if (it == reg.live.end()) return;
+	const BufferSpan span = it->second;
+	reg.live.erase(it);
+	reg.destroyed[reg.destroyed_head++ % BufferAddressRegistry::kDestroyedRingSize] =
+	    DestroyedBufferSpan {span.gpu_addr, span.size, span.cpu_addr, std::chrono::steady_clock::now()};
+}
+
+inline void DescribeFaultAddress(uint64_t addr, uint64_t precision) {
+	if (addr == 0) return;
+	const bool     pow2 = precision > 1u && (precision & (precision - 1u)) == 0u;
+	const uint64_t lo   = pow2 ? (addr & ~(precision - 1u)) : addr;
+	const uint64_t hi   = pow2 ? (lo + precision) : (addr + 1u);
+	auto overlaps = [lo, hi](uint64_t base, uint64_t size) -> bool {
+		if (base == 0 || size == 0) return false;
+		const uint64_t end = (UINT64_MAX - base < size) ? UINT64_MAX : (base + size);
+		return lo < end && base < hi;
+	};
+	auto&            reg = BufferAddresses();
+	std::scoped_lock lock(reg.mutex);
+	uint32_t         matches = 0;
+	for (const auto& [key, span]: reg.live) {
+		if (!overlaps(span.gpu_addr, span.size)) continue;
+		const int64_t off = static_cast<int64_t>(addr - span.gpu_addr);
+		std::fprintf(stderr, "GPU_FAULT   match=LIVE gpu=0x%016" PRIx64 " size=0x%" PRIx64 " off=%+" PRId64 " cpu=0x%016" PRIx64 "\n",
+		             span.gpu_addr, span.size, off, span.cpu_addr);
+		if (++matches >= 8u) break;
+	}
+	const auto     now   = std::chrono::steady_clock::now();
+	const uint64_t total = reg.destroyed_head;
+	const uint64_t count = total < BufferAddressRegistry::kDestroyedRingSize ? total : BufferAddressRegistry::kDestroyedRingSize;
+	for (uint64_t i = 0; i < count && matches < 12u; ++i) {
+		const auto& span = reg.destroyed[(total - 1u - i) % BufferAddressRegistry::kDestroyedRingSize];
+		if (!overlaps(span.gpu_addr, span.size)) continue;
+		const int64_t off    = static_cast<int64_t>(addr - span.gpu_addr);
+		const double  age_ms = std::chrono::duration<double, std::milli>(now - span.destroyed_at).count();
+		std::fprintf(stderr, "GPU_FAULT   match=DESTROYED age=%.1fms gpu=0x%016" PRIx64 " size=0x%" PRIx64 " off=%+" PRId64 " cpu=0x%016" PRIx64 "\n",
+		             age_ms, span.gpu_addr, span.size, off, span.cpu_addr);
+		++matches;
+	}
+	if (matches == 0) {
+		std::fprintf(stderr, "GPU_FAULT   match=NONE (live=%zu destroyed_seen=%llu)\n",
+		             reg.live.size(), static_cast<unsigned long long>(total));
+	}
+}
+
 inline void DumpDeviceFault() {
 	if (!FaultEnabledFlag().load() || FaultDevice() == nullptr) return;
 	auto&                  device = FaultDevice();
@@ -63,10 +148,11 @@ inline void DumpDeviceFault() {
 	std::fprintf(stderr, "GPU_FAULT result=%d description=\"%s\" addresses=%u vendor_infos=%u\n",
 	             static_cast<int>(result), info.description.data(), counts.addressInfoCount, counts.vendorInfoCount);
 	for (uint32_t i = 0; i < counts.addressInfoCount; ++i) {
+		const auto addr = static_cast<uint64_t>(addresses[i].reportedAddress);
+		const auto prec = static_cast<uint64_t>(addresses[i].addressPrecision);
 		std::fprintf(stderr, "GPU_FAULT address type=%s address=0x%016" PRIx64 " precision=0x%" PRIx64 "\n",
-		             vk::to_string(addresses[i].addressType).c_str(),
-		             static_cast<uint64_t>(addresses[i].reportedAddress),
-		             static_cast<uint64_t>(addresses[i].addressPrecision));
+		             vk::to_string(addresses[i].addressType).c_str(), addr, prec);
+		DescribeFaultAddress(addr, prec);
 	}
 	for (uint32_t i = 0; i < counts.vendorInfoCount; ++i) {
 		std::fprintf(stderr, "GPU_FAULT vendor \"%s\" code=0x%016" PRIx64 " data=0x%016" PRIx64 "\n",
