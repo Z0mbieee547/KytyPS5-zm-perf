@@ -1,0 +1,168 @@
+﻿#!/usr/bin/env python3
+"""Same-process alternating A/B benchmark harness (DevList1454 methodology)."""
+import argparse, hashlib, os, re, shutil, statistics, subprocess, sys, threading, time
+from pathlib import Path
+
+MEASURE_RE = re.compile(
+    r"LIVE_MEASURE\s+label=(\S+)\s+sec=([\d.]+)\s+frames=(\d+)\s+fps=([\d.]+)\s+"
+    r"p50=([\d.]+)ms\s+p95=([\d.]+)ms\s+p99=([\d.]+)ms\s+render_cpu=([-\d.]+)ms"
+)
+SET_RE = re.compile(r"LIVE_SET\s+(\S+)=(-?\d+)\s+ok=([01])")
+
+def sample_gpu_while(stop_evt, samples):
+    cmd = ["nvidia-smi", "--query-gpu=utilization.gpu,utilization.memory,power.draw,clocks.gr,memory.used", "--format=csv,noheader,nounits"]
+    while not stop_evt.is_set():
+        try:
+            out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, timeout=2).strip()
+            parts = [float(x.strip()) for x in out.split(",")]
+            if len(parts) == 5:
+                samples.append(parts)
+        except Exception:
+            pass
+        stop_evt.wait(0.5)
+
+def send_live_cmd(live_file, log_file, cmd_id, lines, expected_label, expected_set, measure_sec, settle_sec):
+    start_pos = log_file.stat().st_size if log_file.exists() else 0
+    tmp = live_file.with_suffix(".tmp")
+    tmp.write_text(f"id {cmd_id}\n" + "\n".join(lines) + "\n", encoding="utf-8")
+    os.replace(tmp, live_file)
+    if settle_sec > 0:
+        time.sleep(settle_sec + 0.15)
+    gpu_samples, stop_evt = [], threading.Event()
+    t = threading.Thread(target=sample_gpu_while, args=(stop_evt, gpu_samples), daemon=True)
+    t.start()
+    deadline = time.time() + measure_sec + 15.0
+    found_measure, found_set = None, None
+    try:
+        while time.time() < deadline:
+            if log_file.exists():
+                with open(log_file, "r", encoding="utf-8", errors="ignore") as f:
+                    f.seek(start_pos)
+                    chunk = f.read()
+                if expected_set is not None and found_set is None:
+                    for m in SET_RE.finditer(chunk):
+                        if m.group(1).lower() == expected_set[0].lower() and int(m.group(2)) == expected_set[1]:
+                            found_set = int(m.group(3))
+                for m in MEASURE_RE.finditer(chunk):
+                    if m.group(1) == expected_label:
+                        found_measure = {
+                            "label": m.group(1), "sec": float(m.group(2)), "frames": int(m.group(3)),
+                            "fps": float(m.group(4)), "p50": float(m.group(5)), "p95": float(m.group(6)),
+                            "p99": float(m.group(7)), "render_cpu": float(m.group(8)),
+                        }
+                        break
+                if found_measure is not None:
+                    break
+            time.sleep(0.15)
+    finally:
+        stop_evt.set()
+        t.join(timeout=2.0)
+    if expected_set is not None and found_set != 1:
+        raise RuntimeError(f"LIVE_SET FAILED for {expected_set[0]}={expected_set[1]} (ok={found_set})")
+    if found_measure is None:
+        raise RuntimeError(f"Timed out waiting for LIVE_MEASURE label={expected_label}")
+    for i, k in enumerate(("gpu_util", "mem_util", "gpu_w", "gpu_mhz", "vram_mib")):
+        found_measure[k] = statistics.mean(x[i] for x in gpu_samples) if gpu_samples else 0.0
+    return found_measure
+
+def print_row(r):
+    avg_ms = 1000.0 / r["fps"] if r["fps"] > 0 else 0.0
+    print(f"  {r['label']:10s} | {r['fps']:6.2f} FPS ({avg_ms:5.2f}ms) | p50={r['p50']:5.2f} p95={r['p95']:5.2f} p99={r['p99']:5.2f} | cpu={r['render_cpu']:5.2f}ms | GPU={r['gpu_util']:4.1f}% {r['gpu_w']:5.1f}W {r['vram_mib']:5.0f}MiB")
+
+def summarize(name, rows):
+    tf, ts = sum(r["frames"] for r in rows), sum(r["sec"] for r in rows)
+    fps = tf / ts if ts > 0 else 0.0
+    return {
+        "name": name, "frames": tf, "sec": ts, "fps": fps, "avg_ms": 1000.0 / fps if fps > 0 else 0.0,
+        "p50": statistics.mean(r["p50"] for r in rows), "p95": statistics.mean(r["p95"] for r in rows),
+        "p99": statistics.mean(r["p99"] for r in rows), "render_cpu": statistics.mean(r["render_cpu"] for r in rows),
+        "gpu_util": statistics.mean(r["gpu_util"] for r in rows), "gpu_w": statistics.mean(r["gpu_w"] for r in rows),
+        "min_fps": min(r["fps"] for r in rows), "max_fps": max(r["fps"] for r in rows),
+    }
+
+def sha256_dir(d):
+    return {str(p.relative_to(d)): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(d.rglob("*")) if p.is_file()}
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--live-file", default=r"E:\Emulator\KytyPS5-zm-perf\_Build\live.txt")
+    ap.add_argument("--log", default=r"E:\Emulator\KytyPS5-zm-perf\_Build\bench_live.log")
+    ap.add_argument("--switch")
+    ap.add_argument("--val-a", type=int, default=0)
+    ap.add_argument("--val-b", type=int, default=1)
+    ap.add_argument("--baseline", action="store_true")
+    ap.add_argument("--rounds", type=int, default=3)
+    ap.add_argument("--seconds", type=float, default=8.0)
+    ap.add_argument("--settle", type=float, default=2.0)
+    ap.add_argument("--spin", action="store_true")
+    ap.add_argument("--spin-rx", type=int, default=180)
+    ap.add_argument("--save-backup")
+    ap.add_argument("--save-restore")
+    args = ap.parse_args()
+
+    save_dir = Path(r"E:\Emulator\KytyPS5-zm-perf\_Build\windows\_SaveData\PPSA26344")
+    snap_root = Path(r"E:\Emulator\KytyPS5-zm-perf\_Build\save_snapshots")
+    if args.save_backup:
+        dst = snap_root / args.save_backup
+        if dst.exists(): shutil.rmtree(dst)
+        shutil.copytree(save_dir, dst)
+        print(f"Backed up {len(sha256_dir(dst))} files to {dst}")
+        return
+    if args.save_restore:
+        if "kyty_emulator.exe" in subprocess.check_output(["tasklist", "/FI", "IMAGENAME eq kyty_emulator.exe"], text=True):
+            sys.exit("ERROR: Refusing to restore save while kyty_emulator.exe is running!")
+        src = snap_root / args.save_restore
+        expected = sha256_dir(src)
+        if save_dir.exists(): shutil.rmtree(save_dir)
+        shutil.copytree(src, save_dir)
+        if sha256_dir(save_dir) != expected:
+            sys.exit("ERROR: SHA-256 mismatch after save restore!")
+        print(f"Restored {len(expected)} files from {src} (SHA-256 verified)")
+        return
+
+    live_file, log_file = Path(args.live_file), Path(args.log)
+    if not log_file.exists():
+        sys.exit(f"ERROR: Log {log_file} not found. Launch via scripts/launch_bench.ps1.")
+    cmd_id = int(time.time()) % 1000000
+
+    if args.baseline:
+        print(f"=== CLEAN BASELINE ({args.rounds} x {args.seconds:.1f}s, spin={args.spin}) ===")
+        rows = []
+        for i in range(1, args.rounds + 1):
+            label = f"base_{i}"
+            lines = ([f"pad 128 128 {args.spin_rx} 128 0 {args.seconds + 0.5:.2f}"] if args.spin else []) + [f"measure {args.seconds:.2f} {label}"]
+            r = send_live_cmd(live_file, log_file, cmd_id, lines, label, None, args.seconds, 0.0)
+            cmd_id += 1
+            print_row(r)
+            rows.append(r)
+        s = summarize("BASELINE", rows)
+        print("-" * 92)
+        print(f"  AGGREGATE  | {s['fps']:6.2f} FPS ({s['avg_ms']:5.2f}ms) | p50={s['p50']:5.2f} p95={s['p95']:5.2f} p99={s['p99']:5.2f} | cpu={s['render_cpu']:5.2f}ms | GPU={s['gpu_util']:4.1f}% {s['gpu_w']:5.1f}W | range=[{s['min_fps']:.2f}, {s['max_fps']:.2f}]")
+        return
+
+    if not args.switch:
+        sys.exit("Specify --baseline or --switch <name>")
+    print(f"=== SAME-PROCESS A/B: {args.switch} (A={args.val_a} vs B={args.val_b}, {args.rounds}x{args.seconds:.1f}s, spin={args.spin}) ===")
+    rows_a, rows_b = [], []
+    for rnd in range(1, args.rounds + 1):
+        for tag, val, bucket in [("A", args.val_a, rows_a), ("B", args.val_b, rows_b)]:
+            label = f"{tag}{rnd}"
+            lines = [f"set {args.switch} {val}", f"sleep {args.settle:.2f}"]
+            if args.spin:
+                lines.append(f"pad 128 128 {args.spin_rx} 128 0 {args.seconds + 0.5:.2f}")
+            lines.append(f"measure {args.seconds:.2f} {label}")
+            r = send_live_cmd(live_file, log_file, cmd_id, lines, label, (args.switch, val), args.seconds, args.settle)
+            cmd_id += 1
+            print_row(r)
+            bucket.append(r)
+    sa, sb = summarize(f"A({args.val_a})", rows_a), summarize(f"B({args.val_b})", rows_b)
+    dfps = sb["fps"] - sa["fps"]
+    dpct = (dfps / sa["fps"] * 100.0) if sa["fps"] > 0 else 0.0
+    strict = sb["min_fps"] > sa["max_fps"]
+    print("-" * 92)
+    for s in (sa, sb):
+        print(f"  {s['name']:10s} | {s['fps']:6.2f} FPS ({s['avg_ms']:5.2f}ms) | p50={s['p50']:5.2f} p95={s['p95']:5.2f} p99={s['p99']:5.2f} | cpu={s['render_cpu']:5.2f}ms | GPU={s['gpu_util']:4.1f}% {s['gpu_w']:5.1f}W")
+    print(f"  DELTA      | {dfps:+6.2f} FPS ({dpct:+5.2f}%) | {sb['avg_ms']-sa['avg_ms']:+6.2f} ms/frame | STRICT GATE (every B > every A): {'PASS' if strict else 'FAIL'}")
+
+if __name__ == "__main__":
+    main()
