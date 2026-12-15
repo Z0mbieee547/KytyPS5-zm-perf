@@ -4,6 +4,7 @@
 #include "common/assert.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/rangeSet.h"
+#include "common/liveControl.h"
 #include "graphics/host_gpu/regionManager.h"
 
 #include <algorithm>
@@ -164,6 +165,11 @@ public:
 		}
 	}
 
+	static bool OwFastWalkEnabled() noexcept {
+		static auto& sw = Common::LiveSwitch::Find("perf_ow_fast_walk", 0);
+		return sw.load(std::memory_order_relaxed) != 0;
+	}
+
 	template <typename RangeFunc, typename UploadFunc>
 	void ForEachUploadRange(uint64_t vaddr, uint64_t size, bool is_written, RangeFunc&& range_func,
 	                        UploadFunc&& upload_func) {
@@ -175,6 +181,42 @@ public:
 			return;
 		}
 		const auto* previous_upload_owner = std::exchange(s_upload_owner, this);
+		if (is_written && OwFastWalkEnabled()) {
+			ValidateRange(vaddr, size);
+			const uint64_t first_idx = vaddr / TRACKER_REGION_SIZE;
+			const uint64_t last_idx  = (vaddr + size - 1u) / TRACKER_REGION_SIZE;
+			if (first_idx == last_idx) {
+				auto* manager = m_regions[first_idx].load(std::memory_order_acquire);
+				if (manager == nullptr) manager = GetOrCreateRegion(first_idx);
+				manager->lock.lock();
+				if (manager->MaybeModified<DirtySource::Cpu>()) {
+					manager->ForEachModifiedRange<DirtySource::Cpu, true>(vaddr, size, range_func);
+					upload_func();
+				}
+				manager->MarkGpuDirtyAfterCpuClean(vaddr, size);
+				manager->lock.unlock();
+				if (s_census_hook != nullptr) s_census_hook(vaddr, size, CensusMark, 0);
+				s_upload_owner = previous_upload_owner;
+				return;
+			}
+			bool any_cpu_dirty = false;
+			Iterate<true>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+				manager->lock.lock();
+				if (manager->MaybeModified<DirtySource::Cpu>()) {
+					any_cpu_dirty = true;
+					manager->ForEachModifiedRange<DirtySource::Cpu, true>(manager->GetCpuAddr() + offset,
+					                                                      bytes, range_func);
+				}
+			});
+			if (any_cpu_dirty) upload_func();
+			Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+				manager->MarkGpuDirtyAfterCpuClean(manager->GetCpuAddr() + offset, bytes);
+				manager->lock.unlock();
+			});
+			if (s_census_hook != nullptr) s_census_hook(vaddr, size, CensusMark, 0);
+			s_upload_owner = previous_upload_owner;
+			return;
+		}
 		Iterate<true>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 			const bool summary_clean = !manager->MaybeModified<DirtySource::Cpu>();
 			if (!is_written && summary_clean) {
