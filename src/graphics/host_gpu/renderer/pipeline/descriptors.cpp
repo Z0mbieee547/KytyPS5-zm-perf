@@ -15,7 +15,6 @@
 #include "common/envDefaults.h"
 #include "common/envRead.h"
 #include "common/liveAb.h"
-#include "common/liveControl.h"
 #include "common/file.h"
 #include "common/logging/log.h"
 #include "common/onceValue.h"
@@ -2812,17 +2811,7 @@ bool RenderExecutor::PrepareBindlessTable(uint64_t shader_hash, const ShaderReco
 	// copy and hash: the hash would be the same.
 	const bool in_place_check = check_due && covered >= TableDiffMinBytes;
 	bool       in_place       = false;
-	static auto& bindless_clean_sw = Common::LiveSwitch::Find("perf_bindless_clean_epoch", 0);
-	const bool   bindless_clean_on = bindless_clean_sw.load(std::memory_order_relaxed) != 0;
-	if (bindless_clean_on && check_due && table.region != 0 && covered == table.covered && !fields_changed &&
-	    !retranslate && table.clean_epoch_ok) {
-		uint64_t cur_cpu = 0, cur_gpu = 0;
-		if (m_context.GetBufferCache().TryCleanRegionEpochSums(table_base, covered, cur_cpu, cur_gpu) &&
-		    cur_cpu == table.clean_cpu_sum && cur_gpu == table.clean_gpu_sum) {
-			in_place = true;
-		}
-	}
-	if (!in_place && in_place_check && table.region != 0 && covered == table.covered && !fields_changed &&
+	if (in_place_check && table.region != 0 && covered == table.covered && !fields_changed &&
 	    !retranslate && table.hash != 0u && table.check_hash == table.hash && table.check_words.size() == covered / 4u) {
 		const auto compare_start = PerfEnabled() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 		in_place = Libs::LibKernel::Memory::CompareBacking(table_base, table.check_words.data(), covered) == 0;
@@ -2839,7 +2828,6 @@ bool RenderExecutor::PrepareBindlessTable(uint64_t shader_hash, const ShaderReco
 		m_table_words.resize(covered / 4u);
 		if (!ReadBindlessWords(table_base, m_table_words.data(), covered)) {
 			table.checked_tick = 0;
-			table.clean_epoch_ok = false;
 			return fallback(Fallback::ReadFail);
 		}
 		const auto hash = XXH3_64bits(m_table_words.data(), covered);
@@ -2885,16 +2873,10 @@ bool RenderExecutor::PrepareBindlessTable(uint64_t shader_hash, const ShaderReco
 		}
 		table.checked_tick  = tick;
 		table.covered_frame = frame;
-		table.clean_epoch_ok = bindless_clean_on &&
-		    m_context.GetBufferCache().TryCleanRegionEpochSums(table_base, covered, table.clean_cpu_sum, table.clean_gpu_sum);
 	} else if (in_place) {
 		stats.unchanged++;
 		table.checked_tick  = tick;
 		table.covered_frame = frame;
-		if (bindless_clean_on && !table.clean_epoch_ok) {
-			table.clean_epoch_ok = m_context.GetBufferCache().TryCleanRegionEpochSums(
-			    table_base, covered, table.clean_cpu_sum, table.clean_gpu_sum);
-		}
 	} else {
 		stats.epoch_hits++;
 	}

@@ -251,9 +251,6 @@ public:
 	[[nodiscard]] bool HasPendingReadbackSlow(uint64_t vaddr, uint64_t size) const;
 	[[nodiscard]] bool IsRegionCpuModified(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsRegionGpuModified(uint64_t vaddr, uint64_t size);
-	[[nodiscard]] bool TryCleanRegionEpochSums(uint64_t vaddr, uint64_t size, uint64_t& cpu_sum, uint64_t& gpu_sum) const noexcept {
-		return m_memory_tracker.TryCleanRegionEpochSums(vaddr, size, cpu_sum, gpu_sum);
-	}
 	// BAR reads: a draw or dispatch was recorded into the current command buffer; the
 	// writable buffers obtained for it get that command buffer's tick as their write tick.
 	void NoteCommandEmitted();

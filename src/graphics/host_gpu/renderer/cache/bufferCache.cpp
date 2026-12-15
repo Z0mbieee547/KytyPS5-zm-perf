@@ -4422,49 +4422,6 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBdaRangePath(uint64_t vaddr, uin
 	if (m_scheduler.Current().IsInvalid() || !GuestRange {vaddr, size}.Valid()) {
 		EXIT("BufferCache: BDA range request requires a recording command buffer\n");
 	}
-	static auto& bda_wm_sw = Common::LiveSwitch::Find("perf_bda_write_memo", 0);
-	const bool bda_write_memo = is_written && GuestGpu::IsGpuThread() &&
-	                            bda_wm_sw.load(std::memory_order_relaxed) != 0 && !InDirectRange(vaddr, size);
-	WriteMemoEntry     bda_wm_fresh;
-	bool               bda_wm_keep = false;
-	WideWriteMemoEntry bda_wwm_fresh;
-	bool               bda_wwm_keep = false;
-	if (bda_write_memo) {
-		const uint64_t tick = m_scheduler.CurrentTick();
-		uint32_t       reason = 0;
-		if (auto* hit = WriteMemoFind(vaddr, size, reason);
-		    hit != nullptr && (IsBufferInvalid(id) || id == hit->id) && m_slot_buffers[hit->id].IsInBounds(vaddr, size)) {
-			const bool same_tick = hit->tick == tick;
-			auto&      buffer    = m_slot_buffers[hit->id];
-			TouchBuffer(buffer);
-			const RingCensus::BdaRangeScope census_kind;
-			NoteObtainedWriteRepeat(vaddr, size, same_tick);
-			hit->tick = tick;
-			return {&buffer, buffer.Offset(vaddr)};
-		}
-		if (MemoryTracker::OwFastWalkEnabled()) {
-			if (auto* whit = WideWriteMemoFind(vaddr, size);
-			    whit != nullptr && (IsBufferInvalid(id) || id == whit->id) && m_slot_buffers[whit->id].IsInBounds(vaddr, size)) {
-				const bool same_tick = whit->tick == tick;
-				auto&      buffer    = m_slot_buffers[whit->id];
-				TouchBuffer(buffer);
-				const RingCensus::BdaRangeScope census_kind;
-				NoteObtainedWriteRepeat(vaddr, size, same_tick);
-				whit->tick = tick;
-				return {&buffer, buffer.Offset(vaddr)};
-			}
-		}
-		bda_wm_fresh.vaddr = vaddr;
-		bda_wm_fresh.size  = size;
-		bda_wm_fresh.tick  = tick;
-		bda_wm_keep        = WriteMemoEpochs(vaddr, size, bda_wm_fresh);
-		if (!bda_wm_keep && MemoryTracker::OwFastWalkEnabled()) {
-			bda_wwm_fresh.vaddr = vaddr;
-			bda_wwm_fresh.size  = size;
-			bda_wwm_fresh.tick  = tick;
-			bda_wwm_keep        = WideWriteMemoEpochs(vaddr, size, bda_wwm_fresh);
-		}
-	}
 	const bool bda_memo = !is_written && BdaMemoOn() && GuestGpu::IsGpuThread();
 	BdaMemoSet*            memo_set  = nullptr;
 	ObtainMemoEntry*       memo_slot = nullptr;
@@ -4517,13 +4474,6 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBdaRangePath(uint64_t vaddr, uin
 	if (is_written) {
 		const RingCensus::BdaRangeScope census_kind; // KYTY_TRACE_RING_CENSUS: the writer is a device-address range
 		NoteObtainedWrite(vaddr, size);
-		if (bda_wm_keep && m_scheduler.CurrentTick() == bda_wm_fresh.tick) {
-			bda_wm_fresh.id = id;
-			WriteMemoStore(vaddr, size, bda_wm_fresh);
-		} else if (bda_wwm_keep && m_scheduler.CurrentTick() == bda_wwm_fresh.tick) {
-			bda_wwm_fresh.id = id;
-			WideWriteMemoStore(bda_wwm_fresh);
-		}
 	}
 	if (memo_hit != nullptr) BdaMemoNote(memo_hit->id != id || memo_hit->vaddr != vaddr); // =2: the hit's buffer is today's
 	if (bda_memo) {
