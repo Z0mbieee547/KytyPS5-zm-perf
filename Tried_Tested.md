@@ -380,3 +380,13 @@ ebind_buf -5.5%, prep_today -5.4%), sync_buf did NOT drop (2.25 -> 2.41 ms), AND
 - **Per-Shader A/B (Standing Still, 751 matched shaders, 6s/6s, `ab_step2b_shader_still.txt`):**
   - Weighted `p50_us`: `3408.35 -> 3230.54 ms` (`-177.81 ms`, **`-5.22%`**); `avg_us`: `3919.57 -> 3820.14 ms` (`-99.43 ms`, **`-2.54%`**).
 - **Spin A/B (`ab_step2b_ow_fast_walk_spin.txt`, 3x5s):** `A(0)=20.53 FPS (48.70ms, cpu=39.32ms)` vs `B(1)=20.93 FPS (47.77ms, cpu=38.64ms)` -> **`+0.40 FPS (+1.95%, -0.93 ms/frame)`**. Visually clean, `0` log errors.
+
+### Step 3A — `perf_bda_dirty_filter` (BDA Region Pass Dirty-Page Subrange Filter) — **PASS (KEPT, default=1)**
+- **Commit:** `b6594b50` (promoted default=1 in next commit)
+- **Files:** `src/graphics/host_gpu/memoryTracker.h` (`ForEachCpuDirtySubrange`), `src/graphics/host_gpu/renderer/cache/bufferCache.cpp` (`SynchronizeBuffersInRange` dirty-run filter + `O(log N)` clean-gap jump), `src/common/shaderBench.cpp` & `scripts/bench_ab.py` (split `prep_avg_us` into `prep_today_avg_us`, `bindless_avg_us`, `bda_avg_us`)
+- **What it does:** Instead of walking every cached buffer in a dirty 4 MiB region and locking `RegionManager` once per buffer, queries exact CPU-dirty page runs once per region and jumps over clean buffers in `O(log N)`, calling `SynchronizeBuffer` at most once per overlapping buffer.
+- **Verified A/B Results (`perf_bda_dirty_filter=0` vs `1`):**
+  - Heavy+Light Walk Per-Shader A/B (1,136 matched shaders, 10s/10s): `bda` `328.80 -> 263.49 ms` (`-19.86%`), `sync_buf` `-7.29%`, `rebind_buf` `-5.88%`, `avg_us` `-7.61%`, `p50_us` `-3.94%`.
+  - Camera-Locked Standing Per-Shader A/B (825 matched shaders, 6s/6s): `bda` `-4.72%`, `sync_buf` `-7.38%`, `protect` `-5.36%`, `rebind_buf` `-4.93%`, `avg_us` `4154.74 -> 3936.09 ms` (`-5.26%`), `p50_us` `3598.14 -> 3464.80 ms` (`-3.71%`).
+  - Controlled 3×5s Spin FPS A/B: `A(0)=15.67 FPS (63.83ms, cpu=51.18ms, GPU=62.5%)` -> `B(1)=16.07 FPS (62.24ms, cpu=49.76ms, GPU=64.1%)` -> **`+0.40 FPS (+2.55%, -1.59 ms/frame)`**.
+  - Visually clean, `0` log errors (`ErrorDeviceLost|FATAL_FRAMES|FAULT_PAGE|BINDLESS_TABLE_REFUSED`), `gpu_pipeline_tests` passed.
