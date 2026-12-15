@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """Same-process alternating A/B benchmark harness (DevList1454 methodology)."""
 import argparse, hashlib, os, re, shutil, statistics, subprocess, sys, threading, time
 from pathlib import Path
@@ -8,6 +8,9 @@ MEASURE_RE = re.compile(
     r"p50=([\d.]+)ms\s+p95=([\d.]+)ms\s+p99=([\d.]+)ms\s+render_cpu=([-\d.]+)ms"
 )
 SET_RE = re.compile(r"LIVE_SET\s+(\S+)=(-?\d+)\s+ok=([01])")
+REC_START_RE = re.compile(r"LIVE_PAD_RECORD\s+start\s+path=.*\s+ok=([01])")
+REC_STOP_RE = re.compile(r"LIVE_PAD_RECORD\s+stop\s+records=(\d+)\s+duration_ms=(\d+)")
+REPLAY_START_RE = re.compile(r"LIVE_PAD_REPLAY\s+start\s+path=.*\s+records=(\d+)\s+duration_ms=(\d+)\s+ok=([01])")
 
 def sample_gpu_while(stop_evt, samples):
     cmd = ["nvidia-smi", "--query-gpu=utilization.gpu,utilization.memory,power.draw,clocks.gr,memory.used", "--format=csv,noheader,nounits"]
@@ -21,7 +24,33 @@ def sample_gpu_while(stop_evt, samples):
             pass
         stop_evt.wait(0.5)
 
-def send_live_cmd(live_file, log_file, cmd_id, lines, expected_label, expected_set, measure_sec, settle_sec):
+def write_live_file(live_file, cmd_id, lines):
+    tmp = live_file.with_suffix(".tmp")
+    tmp.write_text(f"id {cmd_id}\n" + "\n".join(lines) + "\n", encoding="utf-8")
+    os.replace(tmp, live_file)
+
+def wait_for_regex(log_file, start_pos, regex, timeout_sec):
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        if log_file.exists():
+            with open(log_file, "r", encoding="utf-8", errors="ignore") as f:
+                f.seek(start_pos)
+                m = regex.search(f.read())
+                if m: return m
+        time.sleep(0.1)
+    return None
+
+def get_replay_duration_sec(replay_path):
+    last_ms = 0
+    with open(replay_path, "r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            parts = line.split()
+            if len(parts) == 8:
+                try: last_ms = max(last_ms, int(parts[0]))
+                except ValueError: pass
+    return last_ms / 1000.0 if last_ms > 0 else 0.0
+
+def send_live_cmd(live_file, log_file, cmd_id, lines, expected_label, expected_set, measure_sec, settle_sec, expect_replay=False):
     start_pos = log_file.stat().st_size if log_file.exists() else 0
     tmp = live_file.with_suffix(".tmp")
     tmp.write_text(f"id {cmd_id}\n" + "\n".join(lines) + "\n", encoding="utf-8")
@@ -32,7 +61,7 @@ def send_live_cmd(live_file, log_file, cmd_id, lines, expected_label, expected_s
     t = threading.Thread(target=sample_gpu_while, args=(stop_evt, gpu_samples), daemon=True)
     t.start()
     deadline = time.time() + measure_sec + 15.0
-    found_measure, found_set = None, None
+    found_measure, found_set, found_replay = None, None, None
     try:
         while time.time() < deadline:
             if log_file.exists():
@@ -43,6 +72,9 @@ def send_live_cmd(live_file, log_file, cmd_id, lines, expected_label, expected_s
                     for m in SET_RE.finditer(chunk):
                         if m.group(1).lower() == expected_set[0].lower() and int(m.group(2)) == expected_set[1]:
                             found_set = int(m.group(3))
+                if expect_replay and found_replay is None:
+                    mr = REPLAY_START_RE.search(chunk)
+                    if mr: found_replay = int(mr.group(3))
                 for m in MEASURE_RE.finditer(chunk):
                     if m.group(1) == expected_label:
                         found_measure = {
@@ -59,6 +91,8 @@ def send_live_cmd(live_file, log_file, cmd_id, lines, expected_label, expected_s
         t.join(timeout=2.0)
     if expected_set is not None and found_set != 1:
         raise RuntimeError(f"LIVE_SET FAILED for {expected_set[0]}={expected_set[1]} (ok={found_set})")
+    if expect_replay and found_replay != 1:
+        raise RuntimeError(f"LIVE_PAD_REPLAY FAILED (ok={found_replay})")
     if found_measure is None:
         raise RuntimeError(f"Timed out waiting for LIVE_MEASURE label={expected_label}")
     for i, k in enumerate(("gpu_util", "mem_util", "gpu_w", "gpu_mhz", "vram_mib")):
@@ -92,10 +126,12 @@ def main():
     ap.add_argument("--val-b", type=int, default=1)
     ap.add_argument("--baseline", action="store_true")
     ap.add_argument("--rounds", type=int, default=3)
-    ap.add_argument("--seconds", type=float, default=8.0)
+    ap.add_argument("--seconds", type=float, default=None)
     ap.add_argument("--settle", type=float, default=2.0)
     ap.add_argument("--spin", action="store_true")
     ap.add_argument("--spin-rx", type=int, default=180)
+    ap.add_argument("--record", help="Record live pad inputs to file for --seconds")
+    ap.add_argument("--replay", help="Replay recorded pad inputs during each round")
     ap.add_argument("--save-backup")
     ap.add_argument("--save-restore")
     args = ap.parse_args()
@@ -125,13 +161,48 @@ def main():
         sys.exit(f"ERROR: Log {log_file} not found. Launch via scripts/launch_bench.ps1.")
     cmd_id = int(time.time()) % 1000000
 
+    if args.record:
+        rec_path = Path(args.record).resolve()
+        rec_path.parent.mkdir(parents=True, exist_ok=True)
+        rec_sec = args.seconds if args.seconds is not None else 15.0
+        pos = log_file.stat().st_size
+        write_live_file(live_file, cmd_id, [f"pad_record_start {rec_path}"])
+        cmd_id += 1
+        m = wait_for_regex(log_file, pos, REC_START_RE, 5.0)
+        if not m or int(m.group(1)) != 1:
+            sys.exit(f"ERROR: Failed to start pad recording to {rec_path}")
+        print(f"RECORDING for {rec_sec:.1f}s -> {rec_path}", flush=True)
+        time.sleep(rec_sec)
+        pos2 = log_file.stat().st_size
+        write_live_file(live_file, cmd_id, ["pad_record_stop"])
+        m2 = wait_for_regex(log_file, pos2, REC_STOP_RE, 5.0)
+        if not m2:
+            sys.exit("ERROR: Timed out waiting for LIVE_PAD_RECORD stop")
+        print(f"RECORDED {m2.group(1)} state transitions ({int(m2.group(2))/1000.0:.2f}s) -> {rec_path}")
+        return
+
+    replay_path = None
+    if args.replay:
+        replay_path = Path(args.replay).resolve()
+        if not replay_path.exists():
+            sys.exit(f"ERROR: Replay file {replay_path} not found.")
+        dur = get_replay_duration_sec(replay_path)
+        if dur <= 0.0:
+            sys.exit(f"ERROR: Replay file {replay_path} has no valid records.")
+        measure_sec = args.seconds if args.seconds is not None else dur
+    else:
+        measure_sec = args.seconds if args.seconds is not None else 8.0
+    mode_desc = f"replay={replay_path.name}" if replay_path else f"spin={args.spin}"
+
     if args.baseline:
-        print(f"=== CLEAN BASELINE ({args.rounds} x {args.seconds:.1f}s, spin={args.spin}) ===")
+        print(f"=== CLEAN BASELINE ({args.rounds} x {measure_sec:.2f}s, {mode_desc}) ===")
         rows = []
         for i in range(1, args.rounds + 1):
             label = f"base_{i}"
-            lines = ([f"pad 128 128 {args.spin_rx} 128 0 {args.seconds + 0.5:.2f}"] if args.spin else []) + [f"measure {args.seconds:.2f} {label}"]
-            r = send_live_cmd(live_file, log_file, cmd_id, lines, label, None, args.seconds, 0.0)
+            lines = ([f"pad_replay {replay_path}"] if replay_path else ([f"pad 128 128 {args.spin_rx} 128 0 {measure_sec + 0.5:.2f}"] if args.spin else []))
+            lines.append(f"measure {measure_sec:.2f} {label}")
+            if replay_path: lines.append("pad_replay_stop")
+            r = send_live_cmd(live_file, log_file, cmd_id, lines, label, None, measure_sec, 0.0, expect_replay=bool(replay_path))
             cmd_id += 1
             print_row(r)
             rows.append(r)
@@ -141,17 +212,18 @@ def main():
         return
 
     if not args.switch:
-        sys.exit("Specify --baseline or --switch <name>")
-    print(f"=== SAME-PROCESS A/B: {args.switch} (A={args.val_a} vs B={args.val_b}, {args.rounds}x{args.seconds:.1f}s, spin={args.spin}) ===")
+        sys.exit("Specify --record <path>, --baseline, or --switch <name>")
+    print(f"=== SAME-PROCESS A/B: {args.switch} (A={args.val_a} vs B={args.val_b}, {args.rounds}x{measure_sec:.2f}s, {mode_desc}) ===")
     rows_a, rows_b = [], []
     for rnd in range(1, args.rounds + 1):
         for tag, val, bucket in [("A", args.val_a, rows_a), ("B", args.val_b, rows_b)]:
             label = f"{tag}{rnd}"
             lines = [f"set {args.switch} {val}", f"sleep {args.settle:.2f}"]
-            if args.spin:
-                lines.append(f"pad 128 128 {args.spin_rx} 128 0 {args.seconds + 0.5:.2f}")
-            lines.append(f"measure {args.seconds:.2f} {label}")
-            r = send_live_cmd(live_file, log_file, cmd_id, lines, label, (args.switch, val), args.seconds, args.settle)
+            if replay_path: lines.append(f"pad_replay {replay_path}")
+            elif args.spin: lines.append(f"pad 128 128 {args.spin_rx} 128 0 {measure_sec + 0.5:.2f}")
+            lines.append(f"measure {measure_sec:.2f} {label}")
+            if replay_path: lines.append("pad_replay_stop")
+            r = send_live_cmd(live_file, log_file, cmd_id, lines, label, (args.switch, val), measure_sec, args.settle, expect_replay=bool(replay_path))
             cmd_id += 1
             print_row(r)
             bucket.append(r)

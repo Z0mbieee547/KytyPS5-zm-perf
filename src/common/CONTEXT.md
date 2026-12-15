@@ -13,6 +13,8 @@
 - `reset` / `status` — Restore all live switches to defaults or dump current values.
 - `measure <label> <seconds>` — Measure clean frame times and CPU exec time over `<seconds>` and emit a `LIVE_MEASURE` summary line.
 - `pad <lx> <ly> <rx> <ry> <buttons_hex> <seconds>` / `pad clear` — Inject or release deterministic virtual controller input.
+- `pad_record_start <path>` / `pad_record_stop` — Record real-time live controller state transitions (`ms buttons_hex lx ly rx ry l2 r2`) to `<path>` for deterministic replay.
+- `pad_replay <path>` / `pad_replay_stop` — Replay a recorded controller route in real time (zero hot-path overhead when inactive).
 
 ## Hard Invariants
 1. **Zero hot-path overhead when inactive:** Every `LiveSwitch::Get()` and `pad` check must be a single relaxed atomic load — never take a mutex or read files on the draw/dispatch hot path.

@@ -8,6 +8,7 @@ Before keeping any optimization on `perf/phase2-memmap` or `main`:
 2. **Run same-process alternating `A -> B -> A -> B` via `scripts/bench_ab.py`:**
    - Baseline: `python scripts/bench_ab.py --baseline --rounds 3 --seconds 8` (plus `--spin` for deterministic right-stick pan via `pad` override).
    - Switch A/B: `python scripts/bench_ab.py --switch <name> --rounds 3 --seconds 8` (and re-verify with `--spin`).
+   - Recorded-route A/B (heavy + light areas): record once via `python scripts/bench_ab.py --record _Build/routes/yotei_route.pad --seconds 15`, then replay identically on every A/B window via `--replay _Build/routes/yotei_route.pad`.
    - Cross-boot tests: back up/restore save slot with `--save-backup` / `--save-restore` (SHA-256 verified).
 3. **Mandatory Pass/Fail Gates:**
    - Log confirms `LIVE_SET <name>=<val> ok=1` on every flip.

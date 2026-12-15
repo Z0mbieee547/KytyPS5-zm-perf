@@ -15,6 +15,10 @@
 //     measure <seconds> [label]    measure clean presented FPS, p50/p95/p99 ms, and render-thread CPU ms/frame
 //     sleep <seconds>              pause between scripted A/B steps
 //     pgo <path>                   dump LLVM PGO .profraw profile on demand (when built with PGO-gen)
+//     pad_record_start <path>      record live controller state transitions to <path>
+//     pad_record_stop              stop live controller recording and flush <path>
+//     pad_replay <path>            replay recorded controller inputs from <path> in real time
+//     pad_replay_stop              stop active live controller replay
 namespace Common::LiveSwitch {
 
 [[nodiscard]] std::atomic<int64_t>& Find(std::string_view name, int64_t fallback = 0);
@@ -26,15 +30,19 @@ void                                DumpAll();
 namespace Common::LiveControl {
 
 struct PadOverride {
-	int      lx      = -1;
-	int      ly      = -1;
-	int      rx      = -1;
-	int      ry      = -1;
-	uint32_t buttons = 0;
+	int      lx           = -1;
+	int      ly           = -1;
+	int      rx           = -1;
+	int      ry           = -1;
+	int      l2           = -1;
+	int      r2           = -1;
+	uint32_t buttons      = 0;
+	bool     full_replace = false;
 };
 
 void RegisterRenderThread();
 void NotePresent();
+void RecordPadSample(uint32_t buttons, const int axes[6]);
 bool GetPadOverride(PadOverride& out);
 
 } // namespace Common::LiveControl
