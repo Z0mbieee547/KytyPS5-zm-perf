@@ -349,3 +349,15 @@ ebind_buf -5.5%, prep_today -5.4%), sync_buf did NOT drop (2.25 -> 2.41 ms), AND
   - **Standing (`3 x 8.0s`, `step0_standing.txt`):** `16.62 FPS` (`60.15 ms`, `p50=59.18`, `p95=68.34`, `p99=77.50`, `cpu=46.37 ms`), **live GPU `65.0%` (`95.0 W`, `9.68 GiB` VRAM)**, range `[16.12, 17.25]`.
   - **Camera spin (`3 x 8.0s`, `step0_spin.txt`, scripted `pad` pan):** `16.04 FPS` (`62.34 ms`, `p50=61.63`, `p95=74.84`, `p99=85.00`, `cpu=47.26 ms`), **live GPU `62.5%` (`95.4 W`, `9.67 GiB` VRAM)**, range `[15.25, 16.62]`.
 - **Conclusion:** Real GPU busy time is `~39.1 ms/frame` (`65%` of `60.15 ms`, matching PresentMon `GPUBusy=40.68 ms`) while drawing only `95 W` of `250 W` TDP. Reordered Step 1 to audit and eliminate CPU-GPU serialization / submit-fence-download-barrier GPU bubbles first before pure CPU micro-opts.
+
+### Step 1A (`ba3889ee`): Batched `IssueEagerReadbacks` (`eager_batch`) -- REVERTED (2026-12-15)
+- **Files & Functions:** `src/graphics/host_gpu/renderer/cache/bufferCache.cpp` (`IssueEagerReadbacks`).
+- **Hypothesis:** `GPUTIME_TOP` showed `buf_dl` = `1.91 ms/frame` (`229` calls/frame) and `SLOW_FRAME` showed `download=3.90 ms`; collapsing per-hot-entry barriers/copies into 1 batched barrier + grouped `copyBuffer` + 1 publish op should cut barrier overhead.
+- **Same-Process A/B (`ab_step1a_eager_batch.txt`, standing `3 x 8.0s`, `LIVE_SET ok=1`):** `A(0)=17.79 FPS` (`A1=16.62` startup hitch, steady `A2=18.75, A3=18.00`, `cpu=41.98 ms`) vs `B(1)=18.46 FPS` (`B1=18.87, B2=18.37, B3=18.12`, `cpu=42.01 ms`), GPU `63.5% -> 66.5%`, **STRICT GATE (`every B > every A`): FAIL**.
+- **Root Cause:** `IssueEagerReadbacks` runs once per frame (`TickFrame`), and while `B` nudged GPU util +3% and `p99` -4.4 ms, steady-state CPU/FPS was flat within noise. Reverted to keep `bufferCache.cpp` lean.
+
+### Step 1B (`ba3889ee` -> promoted default=1): Live-Switchable `perf_async_caller_dl` (`KYTY_PERF_ASYNC_CALLER_DL=1`) -- KEPT (2026-12-15)
+- **Files & Functions:** `src/graphics/host_gpu/renderer/cache/bufferCache.cpp` (`ReadMemory` -> `DownloadBufferMemory<true>` + defer `copy_tick` off GPU thread).
+- **Evidence:** `KYTY_TRACE_SYNC_TIMELINE=1` showed `gpu_wait[copy]=220-390 ms` per 5 s (`2.5-4.4 ms/frame`, `fault_game=165-292 ms`) blocking `Thread_GpuExecute` on `open_flush`.
+- **Same-Process A/B (`ab_step1b_async_caller_dl.txt`, standing `3 x 8.0s`, `LIVE_SET ok=1`):** `A(0)=18.58 FPS (53.81 ms, p50=53.10 ms)` vs **`B(1)=19.25 FPS (51.95 ms, p50=51.13 ms)`** -> **`+0.67 FPS (+3.59%, -1.86 ms/frame, p50 -1.97 ms)`**, GPU `66.7% -> 67.4%` (`95.1 -> 97.1 W`), **STRICT GATE (`every B > every A`): PASS** (`B: 19.12, 19.50, 19.12` vs `A: 18.25, 18.87, 18.62`).
+- **Camera-Spin Verification (`ab_step1b_spin.txt`, `2 x 6.0s`):** `16.50 -> 17.50 FPS` (`+1.00 FPS / +6.06%`, `-3.46 ms/frame`, GPU `63.1% -> 67.7%`). Zero errors in `bench_live.log`, user confirmed visually clean. Promoted default to `1`.

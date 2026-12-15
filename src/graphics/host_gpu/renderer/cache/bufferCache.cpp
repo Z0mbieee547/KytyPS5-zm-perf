@@ -1498,7 +1498,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 				return v == nullptr || v[0] != '0';
 			}();
 			if (eager_invalidate && is_write && size <= 64u * 1024u) RecordHotRead(vaddr);
-			static auto& async_caller_dl_sw = Common::LiveSwitch::Find("perf_async_caller_dl", 0);
+			static auto& async_caller_dl_sw = Common::LiveSwitch::Find("perf_async_caller_dl", 1);
 			const bool async_caller_dl = async_caller_dl_sw.load(std::memory_order_relaxed) != 0;
 			if (async_caller_dl && allow_defer && !census.active && buffer.Mapped().empty()) {
 				std::vector<std::pair<uint64_t, uint64_t>> bytes;
@@ -4785,113 +4785,6 @@ bool BufferCache::IssueEagerReadbacks(bool advance_clock) {
 	    !m_gpu_modified_ranges.Intersects(m_hot_min_start, m_hot_max_end - m_hot_min_start)) {
 		m_in_eager_readbacks = false;
 		return false;
-	}
-	static auto& eager_batch_sw = Common::LiveSwitch::Find("eager_batch", 0);
-	if (eager_batch_sw.load(std::memory_order_relaxed) != 0) {
-		const Common::SlowFrame::Scope slow_frame_scope(Common::SlowFrame::Download);
-		struct BatchSrc { vk::Buffer handle; uint64_t size = 0; std::vector<vk::BufferCopy> copies; };
-		struct PubCopy { uint64_t vaddr = 0; uint64_t dst_rel = 0; uint64_t size = 0; };
-		struct PendHot { uint64_t start = 0, end = 0, gen = 0; std::vector<std::pair<uint64_t, uint64_t>> bytes; };
-		std::vector<BatchSrc> srcs;
-		std::vector<PubCopy> pub_copies;
-		std::vector<PendHot> pending_hots;
-		std::vector<std::shared_ptr<std::atomic_bool>> pending_writes;
-		uint64_t batch_total = 0, dl_calls = 0;
-		for (const auto& hot: m_hot_reads) {
-			if (hot.hits < 2u || m_hot_clock - hot.last_use > 256u) continue;
-			if (!m_gpu_modified_ranges.Intersects(hot.start, hot.end - hot.start)) continue;
-			if (m_eager_starts.contains(hot.start)) continue;
-			bool any = false;
-			std::vector<std::pair<uint64_t, uint64_t>> bytes;
-			m_gpu_modified_ranges.ForEachInRange(hot.start, hot.end - hot.start, [&](uint64_t s, uint64_t e) { bytes.emplace_back(s, e); });
-			auto it = m_buffers.upper_bound(hot.start);
-			if (it != m_buffers.begin()) --it;
-			for (; it != m_buffers.end() && it->first < hot.end; ++it) {
-				auto& buf = m_slot_buffers[it->second];
-				const auto st = std::max(buf.CpuAddress(), hot.start), fn = std::min(buf.CpuAddress() + buf.Size(), hot.end);
-				if (st >= fn) continue;
-				const auto baddr = buf.CpuAddress();
-				const auto bh = buf.Handle();
-				BatchSrc* ds = nullptr;
-				const auto c0 = pub_copies.size();
-				m_memory_tracker.ForEachDownloadRange<false>(st, fn - st, [&](uint64_t addr, uint64_t sz) noexcept {
-					m_memory_tracker.ValidateGpuDirtyPages(m_gpu_modified_ranges, addr, sz, "buffer download");
-					m_gpu_modified_ranges.ForEachInRange(addr, sz, [&](uint64_t rs, uint64_t re) {
-						if (!ds) {
-							for (auto& s: srcs) if (s.handle == bh) { ds = &s; break; }
-							if (!ds) { srcs.push_back({bh, buf.Size(), {}}); ds = &srcs.back(); }
-						}
-						const uint64_t len = re - rs;
-						ds->copies.emplace_back(rs - baddr, batch_total, len);
-						pub_copies.push_back({rs, batch_total, len});
-						batch_total += Common::AlignUp(len, 64);
-					});
-					GpuDirtySubtract(addr, sz);
-				});
-				if (pub_copies.size() > c0) {
-					any = true; dl_calls++;
-					if (auto pw = NotePendingGuestWrite(st, fn - st)) pending_writes.push_back(std::move(pw));
-				}
-			}
-			if (any) pending_hots.push_back({hot.start, hot.end, hot.generation, std::move(bytes)});
-		}
-		if (pub_copies.empty()) { m_in_eager_readbacks = false; return false; }
-		ChunkCensus::t_downloads += dl_calls;
-		if (UploadClobberCheck()) {
-			const auto tn = m_scheduler.CurrentTick();
-			for (const auto& pc: pub_copies) C0Note(pc.vaddr, pc.size, C0Event::CopyRead, tn);
-		}
-		Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferDownloadBytes, batch_total);
-		auto [mapped, offset] = m_download_buffer.Map(batch_total, 64);
-		std::unique_ptr<Buffer> tmp;
-		if (!mapped) {
-			tmp = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0, vk::BufferUsageFlagBits::eTransferDst, batch_total);
-			mapped = tmp->Mapped().data(); offset = 0;
-		} else { m_download_buffer.Commit(); }
-		Buffer& dl = tmp ? *tmp : static_cast<Buffer&>(m_download_buffer);
-		auto& cmd = m_scheduler.Current();
-		cmd.EndRendering();
-		const auto nat = cmd.Handle();
-		const bool lbl = GpuTimer::LabelsEnabled();
-		if (lbl) GpuTimer::LabelEmu(nat, "buffer download (eager batch)");
-		std::vector<vk::BufferMemoryBarrier> pre;
-		pre.reserve(srcs.size());
-		const auto sa = NarrowBarriersEnabled() ? (vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite)
-		                                        : (vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite);
-		for (auto& s: srcs) {
-			vk::BufferMemoryBarrier b {};
-			b.srcAccessMask = sa; b.dstAccessMask = vk::AccessFlagBits::eTransferRead;
-			b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-			b.buffer = s.handle; b.offset = 0; b.size = s.size;
-			pre.push_back(b);
-			if (offset != 0) for (auto& c: s.copies) c.dstOffset += offset;
-		}
-		nat.pipelineBarrier(BufferWriteProducerStages(), vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr, static_cast<uint32_t>(pre.size()), pre.data(), 0, nullptr);
-		GpuCheckpoints::Mark(nat, 0xFEED000000000000ull | (1ull << 16u) | 161u);
-		for (const auto& s: srcs) nat.copyBuffer(s.handle, dl.Handle(), static_cast<uint32_t>(s.copies.size()), s.copies.data());
-		vk::BufferMemoryBarrier aft {};
-		aft.srcAccessMask = vk::AccessFlagBits::eTransferWrite; aft.dstAccessMask = vk::AccessFlagBits::eHostRead;
-		aft.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; aft.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		aft.buffer = dl.Handle(); aft.offset = offset; aft.size = batch_total;
-		nat.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, HostDownloadDstStages(), {}, 0, nullptr, 1, &aft, 0, nullptr);
-		if (lbl) GpuTimer::LabelEnd(nat);
-		const uint64_t copy_tick = m_scheduler.CurrentTick();
-		auto bdone = std::make_shared<std::atomic_bool>(false);
-		m_scheduler.DeferPriorityOperation([this, mapped, offset, batch_total, pc = std::move(pub_copies), owner = std::move(tmp), pws = std::move(pending_writes), bdone] {
-			KYTY_PROFILER_BLOCK("Download::PublishBatch");
-			(owner ? *owner : m_download_buffer).Invalidate(offset, batch_total);
-			for (const auto& x: pc) { SyncTimeline::NoteDownload(x.vaddr, mapped + x.dst_rel, x.size); Libs::LibKernel::Memory::WriteBacking(x.vaddr, mapped + x.dst_rel, x.size); }
-			for (const auto& pw: pws) pw->store(true, std::memory_order_release);
-			bdone->store(true, std::memory_order_release);
-		});
-		for (auto& ph: pending_hots) {
-			m_eager_starts.insert(ph.start);
-			m_eager_readbacks.push_back({.start = ph.start, .end = ph.end, .generation = ph.gen, .tick = copy_tick, .done = bdone, .bytes = std::move(ph.bytes)});
-			if (ph.start < m_eager_min_start) m_eager_min_start = ph.start;
-			if (ph.end > m_eager_max_end) m_eager_max_end = ph.end;
-		}
-		m_in_eager_readbacks = false;
-		return true;
 	}
 	bool issued = false;
 	for (const auto& hot: m_hot_reads) {
