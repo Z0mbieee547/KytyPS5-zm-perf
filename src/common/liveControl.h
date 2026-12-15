@@ -25,8 +25,17 @@ void                                DumpAll();
 
 namespace Common::LiveControl {
 
+struct PadOverride {
+	int      lx      = -1;
+	int      ly      = -1;
+	int      rx      = -1;
+	int      ry      = -1;
+	uint32_t buttons = 0;
+};
+
 void RegisterRenderThread();
 void NotePresent();
+bool GetPadOverride(PadOverride& out);
 
 } // namespace Common::LiveControl
 

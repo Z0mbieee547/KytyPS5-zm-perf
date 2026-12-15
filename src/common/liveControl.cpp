@@ -127,6 +127,10 @@ struct State {
 	std::once_flag                        start_once;
 	std::string                           control_path;
 	std::thread                           worker;
+	std::atomic<bool>                     pad_active {false};
+	std::mutex                            pad_mutex;
+	PadOverride                           pad_state {};
+	std::chrono::steady_clock::time_point pad_until {};
 #if defined(_WIN32)
 	std::mutex render_handle_mutex;
 	HANDLE     render_thread_handle = nullptr;
@@ -262,6 +266,36 @@ void PollLoop() {
 				if (iss >> sec && sec > 0.0 && sec <= 120.0) {
 					std::this_thread::sleep_for(std::chrono::duration<double>(sec));
 				}
+			} else if (cmd == "pad") {
+				std::string first;
+				if (iss >> first) {
+					if (first == "clear" || first == "off") {
+						s.pad_active.store(false, std::memory_order_release);
+						std::fprintf(stderr, "LIVE_PAD cleared\n");
+						std::fflush(stderr);
+					} else {
+						PadOverride ov {};
+						ov.lx = std::atoi(first.c_str());
+						std::string btn_hex;
+						double      sec = 1.0;
+						if (iss >> ov.ly >> ov.rx >> ov.ry >> btn_hex >> sec) {
+							ov.buttons = static_cast<uint32_t>(std::strtoul(btn_hex.c_str(), nullptr, 16));
+							if (sec < 0.05) sec = 0.05;
+							if (sec > 120.0) sec = 120.0;
+							{
+								std::lock_guard lock(s.pad_mutex);
+								s.pad_state = ov;
+								s.pad_until = std::chrono::steady_clock::now() +
+								              std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+								                  std::chrono::duration<double>(sec));
+							}
+							s.pad_active.store(true, std::memory_order_release);
+							std::fprintf(stderr, "LIVE_PAD lx=%d ly=%d rx=%d ry=%d btn=0x%x sec=%.2f\n",
+							             ov.lx, ov.ly, ov.rx, ov.ry, ov.buttons, sec);
+							std::fflush(stderr);
+						}
+					}
+				}
 			} else if (cmd == "pgo") {
 				std::string pgo_path;
 				(void)(iss >> pgo_path);
@@ -316,6 +350,18 @@ void NotePresent() {
 		s.last_present     = now;
 		if (ms > 0.0 && ms < 10000.0) s.frametimes_ms.push_back(ms);
 	}
+}
+
+bool GetPadOverride(PadOverride& out) {
+	auto& s = GetState();
+	if (!s.pad_active.load(std::memory_order_acquire)) return false;
+	std::lock_guard lock(s.pad_mutex);
+	if (std::chrono::steady_clock::now() >= s.pad_until) {
+		s.pad_active.store(false, std::memory_order_release);
+		return false;
+	}
+	out = s.pad_state;
+	return true;
 }
 
 } // namespace Common::LiveControl
