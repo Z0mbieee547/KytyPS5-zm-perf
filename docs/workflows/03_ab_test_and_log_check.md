@@ -1,11 +1,17 @@
-# Workflow 03: Gameplay A/B Test & Log Gate
+# Workflow 03: Same-Process A/B Test & Log Gate
 
-Before keeping any optimization on `main`:
+Before keeping any optimization on `perf/phase2-memmap` or `main`:
 
-1. **Warm-cache A/B run:** Test the exact same heavy -> light -> heavy area loop (open grass pan + 4,200-draw inn) with the new switch OFF vs. ON.
-2. **Check the latest `_Build\windows\_Logs\kyty-*.log`:**
-   - `0` `ErrorDeviceLost` / `0` `FATAL_FRAMES` / `0` `FAULT_PAGE`
-   - `Frame rate over 100.00ms` count and `%` <= baseline (`73` / `2.5%` on `3f1dddfb`)
-   - VRAM stays safely under driver budget (`< 10.0 GB` on 12 GB RTX 5070), RAM `< 26 GB` on 32 GB PC
-   - Zero visual artifacts (no red models, black clothing, missing surfaces, flashes, or stretched polygons)
-3. **Record the outcome in `Tried_Tested.md`:** Whether kept or reverted, append a complete entry using the template in `Tried_Tested.md` with the exact log filename, metrics, root cause, and retry condition.
+1. **Launch cleanly with `scripts/launch_bench.ps1`:**
+   - Uses `--vblank-frequency 120`, `--no-splash --skip-notice-screen`, `KYTY_DLSS_FG=0`, `KYTY_LIVE_FILE` enabled, and **zero** trace flags.
+   - Load into a fixed standing spot and go hands-off the controller.
+2. **Run same-process alternating `A -> B -> A -> B` via `scripts/bench_ab.py`:**
+   - Baseline: `python scripts/bench_ab.py --baseline --rounds 3 --seconds 8` (plus `--spin` for deterministic right-stick pan via `pad` override).
+   - Switch A/B: `python scripts/bench_ab.py --switch <name> --rounds 3 --seconds 8` (and re-verify with `--spin`).
+   - Cross-boot tests: back up/restore save slot with `--save-backup` / `--save-restore` (SHA-256 verified).
+3. **Mandatory Pass/Fail Gates:**
+   - Log confirms `LIVE_SET <name>=<val> ok=1` on every flip.
+   - **Every `B` window must beat every `A` window** (no overlapping ranges).
+   - Continuous 2 Hz `nvidia-smi` GPU % and watts collected *during* each window (never a 1-shot post-run poll).
+   - `0` `ErrorDeviceLost` / `FATAL_FRAMES` / `FAULT_PAGE`, VRAM `< 10.0 GiB`, RAM `< 26 GB`, zero visual artifacts.
+4. **Record the outcome in `Tried_Tested.md`** with commit hash, touched functions/references, exact A/B window metrics + live GPU %, root cause, and retry condition.
