@@ -5933,11 +5933,6 @@ void BufferCache::ClearDeviceTablesOnce() {
 
 void BufferCache::SynchronizeBuffersInRange(uint64_t vaddr, uint64_t size, BufferSyncStats* stats) {
 	const auto end = vaddr + size;
-	// The buffer before the first one starting after vaddr can still overlap the range.
-	auto it = m_buffers.upper_bound(vaddr);
-	if (it != m_buffers.begin()) {
-		--it;
-	}
 	const auto sync_piece = [&](Buffer& buffer, uint64_t start, uint64_t finish) {
 		uint64_t uploaded = 0;
 		(void)SynchronizeBuffer(buffer, start, finish - start, false, false,
@@ -5950,6 +5945,65 @@ void BufferCache::SynchronizeBuffersInRange(uint64_t vaddr, uint64_t size, Buffe
 			}
 		}
 	};
+	static auto& dirty_filter_sw = Common::LiveSwitch::Find("perf_bda_dirty_filter", 0);
+	if (dirty_filter_sw.load(std::memory_order_relaxed) != 0) {
+		thread_local std::vector<std::pair<uint64_t, uint64_t>> dirty_runs;
+		dirty_runs.clear();
+		m_memory_tracker.ForEachCpuDirtySubrange(vaddr, size, [&](uint64_t d_addr, uint64_t d_bytes) {
+			const uint64_t ds = std::max(d_addr, vaddr);
+			const uint64_t de = std::min(d_addr + d_bytes, end);
+			if (ds >= de) return;
+			if (!dirty_runs.empty() && dirty_runs.back().second >= ds) {
+				dirty_runs.back().second = std::max(dirty_runs.back().second, de);
+			} else {
+				dirty_runs.emplace_back(ds, de);
+			}
+		});
+		if (dirty_runs.empty()) return;
+		auto it = m_buffers.upper_bound(dirty_runs.front().first);
+		if (it != m_buffers.begin()) {
+			--it;
+		}
+		size_t         r       = 0;
+		const uint64_t max_end = dirty_runs.back().second;
+		while (it != m_buffers.end() && it->first < max_end) {
+			auto&          buffer  = m_slot_buffers[it->second];
+			const uint64_t b_start = buffer.CpuAddress();
+			const uint64_t b_end   = b_start + buffer.Size();
+			while (r < dirty_runs.size() && dirty_runs[r].second <= b_start) {
+				++r;
+			}
+			if (r >= dirty_runs.size()) break;
+			if (b_end <= dirty_runs[r].first) {
+				auto next_it = m_buffers.upper_bound(dirty_runs[r].first);
+				if (next_it != m_buffers.begin()) {
+					auto prev_it = std::prev(next_it);
+					if (prev_it->first > it->first) {
+						it = prev_it;
+						continue;
+					}
+				}
+				it = next_it;
+				continue;
+			}
+			const uint64_t s_start = std::max(b_start, dirty_runs[r].first);
+			size_t         r_end   = r;
+			while (r_end + 1 < dirty_runs.size() && dirty_runs[r_end + 1].first < b_end) {
+				++r_end;
+			}
+			const uint64_t s_end = std::min(b_end, dirty_runs[r_end].second);
+			if (s_start < s_end) {
+				sync_piece(buffer, s_start, s_end);
+			}
+			++it;
+		}
+		return;
+	}
+	// The buffer before the first one starting after vaddr can still overlap the range.
+	auto it = m_buffers.upper_bound(vaddr);
+	if (it != m_buffers.begin()) {
+		--it;
+	}
 	for (; it != m_buffers.end() && it->first < end; ++it) {
 		auto&      buffer = m_slot_buffers[it->second];
 		const auto start  = std::max(buffer.CpuAddress(), vaddr);

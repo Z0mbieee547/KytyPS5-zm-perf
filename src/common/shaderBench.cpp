@@ -257,7 +257,7 @@ static size_t FlushInternal() noexcept {
 	             "kind,primary_hash,secondary_hash,calls,first_frame,last_frame,total_ms,avg_us,p50_us,p95_us,min_us,max_us,"
 	             "cpu_only_avg_us,gpu_comm_avg_us,fence_wait_avg_us,fence_waits,download_avg_us,downloads,"
 	             "sync_buf_avg_us,sync_bufs,upload_img_avg_us,upload_imgs,ft_sync_avg_us,protect_avg_us,"
-	             "prep_avg_us,find_buf_avg_us,rebind_buf_avg_us,rebind_img_avg_us,commit_avg_us,"
+	             "prep_today_avg_us,bindless_avg_us,bda_avg_us,find_buf_avg_us,rebind_buf_avg_us,rebind_img_avg_us,commit_avg_us,"
 	             "targets_avg_us,reads_chk_avg_us,variant_avg_us\n");
 
 	uint64_t total_calls = 0;
@@ -292,12 +292,11 @@ static size_t FlushInternal() noexcept {
 		const double prot_us    = part_us(SlowFrame::Protect);
 		const double gpu_comm   = fence_us + dl_us + sync_us + upl_img_us + ft_sync_us;
 		const double cpu_only   = avg_us > fence_us ? (avg_us - fence_us) : 0.0;
-		const double prep_us    = part_us(SlowFrame::PrepToday) + part_us(SlowFrame::Bindless) + part_us(SlowFrame::Bda);
 
 		std::fprintf(f,
 		             "%s,%016llx,%016llx,%llu,%u,%u,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,"
 		             "%.3f,%.3f,%.3f,%u,%.3f,%u,%.3f,%u,%.3f,%u,%.3f,%.3f,"
-		             "%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f\n",
+		             "%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f\n",
 		             KindName(static_cast<Kind>(r.key.kind)),
 		             static_cast<unsigned long long>(r.key.primary),
 		             static_cast<unsigned long long>(r.key.secondary),
@@ -309,7 +308,8 @@ static size_t FlushInternal() noexcept {
 		             sync_us, s.part_calls[SlowFrame::SyncBuffer],
 		             upl_img_us, s.part_calls[SlowFrame::UploadImage],
 		             ft_sync_us, prot_us,
-		             prep_us, part_us(SlowFrame::FindBuf), part_us(SlowFrame::RebindBuf),
+		             part_us(SlowFrame::PrepToday), part_us(SlowFrame::Bindless), part_us(SlowFrame::Bda),
+		             part_us(SlowFrame::FindBuf), part_us(SlowFrame::RebindBuf),
 		             part_us(SlowFrame::RebindImg), part_us(SlowFrame::Commit),
 		             part_us(SlowFrame::Targets), part_us(SlowFrame::ReadsCheck),
 		             part_us(SlowFrame::Variant));

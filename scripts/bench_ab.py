@@ -124,8 +124,12 @@ def load_shader_csv(path):
             out[key] = {
                 "calls": int(row["calls"]), "total_ms": float(row["total_ms"]),
                 "avg_us": float(row["avg_us"]), "p50_us": float(row["p50_us"]),
-                "p95_us": float(row["p95_us"]), "sync_us": float(row["sync_buf_avg_us"]),
+                "p95_us": float(row["p95_us"]), "cpu_only": float(row.get("cpu_only_avg_us", 0.0)),
+                "sync_us": float(row["sync_buf_avg_us"]), "protect_us": float(row.get("protect_avg_us", 0.0)),
                 "rebind_us": float(row["rebind_buf_avg_us"]), "gpu_comm": float(row["gpu_comm_avg_us"]),
+                "prep_today": float(row.get("prep_today_avg_us", row.get("prep_avg_us", 0.0))),
+                "bindless": float(row.get("bindless_avg_us", 0.0)),
+                "bda": float(row.get("bda_avg_us", 0.0)),
             }
     return out
 
@@ -158,6 +162,11 @@ def run_shader_bench_ab(live_file, log_file, cmd_id, switch, val_a, val_b, sec, 
     print(f"\n=== CAMERA-INDEPENDENT PER-SHADER A/B ({len(common)} matched shaders, A-call-weighted) ===")
     print(f"  Weighted avg_us total : A={tot_a_ms:7.2f}ms -> B={tot_b_ms:7.2f}ms ({tot_b_ms-tot_a_ms:+7.2f}ms, {d_avg:+5.2f}%)")
     print(f"  Weighted p50_us total : A={tot_p50_a:7.2f}ms -> B={tot_p50_b:7.2f}ms ({tot_p50_b-tot_p50_a:+7.2f}ms, {d_p50:+5.2f}%)")
+    for lbl, fld in [("cpu_only", "cpu_only"), ("bda", "bda"), ("bindless", "bindless"), ("prep_today", "prep_today"), ("sync_buf", "sync_us"), ("protect", "protect_us"), ("rebind_buf", "rebind_us")]:
+        va = sum(da[k][fld] * da[k]["calls"] for k in common) / 1000.0
+        vb = sum(db[k][fld] * da[k]["calls"] for k in common) / 1000.0
+        dp = (vb - va) / va * 100.0 if va > 0 else 0.0
+        print(f"  Weighted {lbl:11s}  : A={va:7.2f}ms -> B={vb:7.2f}ms ({vb-va:+7.2f}ms, {dp:+5.2f}%)")
     diffs = sorted(common, key=lambda k: (db[k]["avg_us"] - da[k]["avg_us"]) * da[k]["calls"])
     print("  Top 8 shader changes (A-weighted ms delta):")
     for k in diffs[:4] + diffs[-4:]:

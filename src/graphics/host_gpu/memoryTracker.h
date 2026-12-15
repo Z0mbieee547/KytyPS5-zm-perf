@@ -281,6 +281,33 @@ public:
 	// everywhere else), and empties `pending`. Returns the number of regions whose protection changed.
 	uint32_t CommitDeferredProtections(std::vector<RegionManager*>& pending);
 
+	// Step 3A (perf_bda_dirty_filter): emit exact CPU-dirty page runs inside [vaddr, vaddr + size)
+	// without clearing dirty bits or locking per buffer. Untracked regions emit their full slice.
+	template <typename RangeFunc>
+	void ForEachCpuDirtySubrange(uint64_t vaddr, uint64_t size, RangeFunc&& range_func) {
+		ValidateRange(vaddr, size);
+		if (AllRegionsCpuClean(vaddr, size)) {
+			return;
+		}
+		uint64_t remaining = size;
+		uint64_t index     = vaddr / TRACKER_REGION_SIZE;
+		uint64_t offset    = vaddr % TRACKER_REGION_SIZE;
+		while (remaining != 0) {
+			const auto bytes   = std::min(TRACKER_REGION_SIZE - offset, remaining);
+			auto*      manager = m_regions[index].load(std::memory_order_acquire);
+			if (manager == nullptr) {
+				range_func(index * TRACKER_REGION_SIZE + offset, bytes);
+			} else if (manager->MaybeModified<DirtySource::Cpu>()) {
+				std::scoped_lock lock(manager->lock);
+				(void)manager->ForEachModifiedRange<DirtySource::Cpu, false>(
+				    manager->GetCpuAddr() + offset, bytes, range_func, false);
+			}
+			remaining -= bytes;
+			offset = 0;
+			index++;
+		}
+	}
+
 
 private:
 	static constexpr size_t REGION_COUNT = TRACKER_ADDRESS_SIZE / TRACKER_REGION_SIZE;
