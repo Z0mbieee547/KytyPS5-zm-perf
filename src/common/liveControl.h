@@ -19,6 +19,8 @@
 //     pad_record_stop              stop live controller recording and flush <path>
 //     pad_replay <path>            replay recorded controller inputs from <path> in real time
 //     pad_replay_stop              stop active live controller replay
+//     shader_bench_start <csv>     start live per-shader microsecond profiling to <csv>
+//     shader_bench_stop            stop live per-shader profiling and flush CSV
 namespace Common::LiveSwitch {
 
 [[nodiscard]] std::atomic<int64_t>& Find(std::string_view name, int64_t fallback = 0);

@@ -1,4 +1,5 @@
 #include "common/liveControl.h"
+#include "common/shaderBench.h"
 
 #include <algorithm>
 #include <array>
@@ -378,6 +379,17 @@ void PollLoop() {
 			} else if (cmd == "pad_replay_stop") {
 				s.pad_replay_active.store(false, std::memory_order_release);
 				std::fprintf(stderr, "LIVE_PAD_REPLAY stop\n");
+				std::fflush(stderr);
+			} else if (cmd == "shader_bench_start") {
+				std::string path;
+				std::getline(iss >> std::ws, path);
+				while (!path.empty() && (path.back() == '\r' || path.back() == ' ' || path.back() == '\t')) path.pop_back();
+				const bool ok = Common::ShaderBench::StartLive(path.c_str());
+				std::fprintf(stderr, "LIVE_SHADER_BENCH start path=%s ok=%d\n", path.c_str(), ok ? 1 : 0);
+				std::fflush(stderr);
+			} else if (cmd == "shader_bench_stop") {
+				const size_t n = Common::ShaderBench::StopLive();
+				std::fprintf(stderr, "LIVE_SHADER_BENCH stop shaders=%zu\n", n);
 				std::fflush(stderr);
 			}
 		}

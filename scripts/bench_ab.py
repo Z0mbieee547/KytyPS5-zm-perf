@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Same-process alternating A/B benchmark harness (DevList1454 methodology)."""
-import argparse, hashlib, os, re, shutil, statistics, subprocess, sys, threading, time
+import argparse, csv, hashlib, os, re, shutil, statistics, subprocess, sys, threading, time
 from pathlib import Path
 
 MEASURE_RE = re.compile(
@@ -11,6 +11,7 @@ SET_RE = re.compile(r"LIVE_SET\s+(\S+)=(-?\d+)\s+ok=([01])")
 REC_START_RE = re.compile(r"LIVE_PAD_RECORD\s+start\s+path=.*\s+ok=([01])")
 REC_STOP_RE = re.compile(r"LIVE_PAD_RECORD\s+stop\s+records=(\d+)\s+duration_ms=(\d+)")
 REPLAY_START_RE = re.compile(r"LIVE_PAD_REPLAY\s+start\s+path=.*\s+records=(\d+)\s+duration_ms=(\d+)\s+ok=([01])")
+SB_STOP_RE = re.compile(r"LIVE_SHADER_BENCH\s+stop\s+shaders=(\d+)")
 
 def sample_gpu_while(stop_evt, samples):
     cmd = ["nvidia-smi", "--query-gpu=utilization.gpu,utilization.memory,power.draw,clocks.gr,memory.used", "--format=csv,noheader,nounits"]
@@ -114,6 +115,56 @@ def summarize(name, rows):
         "min_fps": min(r["fps"] for r in rows), "max_fps": max(r["fps"] for r in rows),
     }
 
+
+def load_shader_csv(path):
+    out = {}
+    with open(path, "r", encoding="utf-8", errors="ignore") as f:
+        for row in csv.DictReader(f):
+            key = (row["kind"], row["primary_hash"], row["secondary_hash"])
+            out[key] = {
+                "calls": int(row["calls"]), "total_ms": float(row["total_ms"]),
+                "avg_us": float(row["avg_us"]), "p50_us": float(row["p50_us"]),
+                "p95_us": float(row["p95_us"]), "sync_us": float(row["sync_buf_avg_us"]),
+                "rebind_us": float(row["rebind_buf_avg_us"]), "gpu_comm": float(row["gpu_comm_avg_us"]),
+            }
+    return out
+
+def run_shader_bench_ab(live_file, log_file, cmd_id, switch, val_a, val_b, sec, settle, spin, spin_rx):
+    out_dir = Path(r"E:\Emulator\KytyPS5-zm-perf\_Build\shader_ab")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    csv_a = out_dir / f"{switch}_A.csv"
+    csv_b = out_dir / f"{switch}_B.csv"
+    for tag, val, csv_p in [("SB_A", val_a, csv_a), ("SB_B", val_b, csv_b)]:
+        if csv_p.exists(): csv_p.unlink()
+        pos = log_file.stat().st_size
+        lines = [f"set {switch} {val}", f"sleep {settle:.2f}", f"shader_bench_start {csv_p}"]
+        if spin: lines.append(f"pad 128 128 {spin_rx} 128 0 {sec + 0.5:.2f}")
+        lines += [f"measure {sec:.2f} {tag}", "shader_bench_stop"]
+        r = send_live_cmd(live_file, log_file, cmd_id, lines, tag, (switch, val), sec, settle)
+        cmd_id += 1
+        m = wait_for_regex(log_file, pos, SB_STOP_RE, 5.0)
+        if not m: raise RuntimeError(f"Timed out waiting for LIVE_SHADER_BENCH stop ({tag})")
+    da, db = load_shader_csv(csv_a), load_shader_csv(csv_b)
+    common = [k for k in da if k in db and da[k]["calls"] >= 5 and db[k]["calls"] >= 5]
+    if not common:
+        print("  SHADER_BENCH: no matched shaders with >=5 calls in both A and B.")
+        return
+    tot_a_ms = sum(da[k]["avg_us"] * da[k]["calls"] for k in common) / 1000.0
+    tot_b_ms = sum(db[k]["avg_us"] * da[k]["calls"] for k in common) / 1000.0
+    tot_p50_a = sum(da[k]["p50_us"] * da[k]["calls"] for k in common) / 1000.0
+    tot_p50_b = sum(db[k]["p50_us"] * da[k]["calls"] for k in common) / 1000.0
+    d_avg = (tot_b_ms - tot_a_ms) / tot_a_ms * 100.0 if tot_a_ms > 0 else 0.0
+    d_p50 = (tot_p50_b - tot_p50_a) / tot_p50_a * 100.0 if tot_p50_a > 0 else 0.0
+    print(f"\n=== CAMERA-INDEPENDENT PER-SHADER A/B ({len(common)} matched shaders, A-call-weighted) ===")
+    print(f"  Weighted avg_us total : A={tot_a_ms:7.2f}ms -> B={tot_b_ms:7.2f}ms ({tot_b_ms-tot_a_ms:+7.2f}ms, {d_avg:+5.2f}%)")
+    print(f"  Weighted p50_us total : A={tot_p50_a:7.2f}ms -> B={tot_p50_b:7.2f}ms ({tot_p50_b-tot_p50_a:+7.2f}ms, {d_p50:+5.2f}%)")
+    diffs = sorted(common, key=lambda k: (db[k]["avg_us"] - da[k]["avg_us"]) * da[k]["calls"])
+    print("  Top 8 shader changes (A-weighted ms delta):")
+    for k in diffs[:4] + diffs[-4:]:
+        a, b = da[k], db[k]
+        dms = (b["avg_us"] - a["avg_us"]) * a["calls"] / 1000.0
+        print(f"    {k[0]:8s} {k[1][:10]} | calls={a['calls']:5d}/{b['calls']:5d} | avg {a['avg_us']:6.2f}->{b['avg_us']:6.2f}us | p50 {a['p50_us']:6.2f}->{b['p50_us']:6.2f}us | rebind {a['rebind_us']:5.2f}->{b['rebind_us']:5.2f}us | {dms:+6.2f}ms")
+
 def sha256_dir(d):
     return {str(p.relative_to(d)): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(d.rglob("*")) if p.is_file()}
 
@@ -132,6 +183,9 @@ def main():
     ap.add_argument("--spin-rx", type=int, default=180)
     ap.add_argument("--record", help="Record live pad inputs to file for --seconds")
     ap.add_argument("--replay", help="Replay recorded pad inputs during each round")
+    ap.add_argument("--shader-bench", action="store_true", help="Also run camera-independent per-shader A/B comparison")
+    ap.add_argument("--shader-bench-sec", type=float, default=6.0, help="Seconds per A/B window for per-shader bench")
+    ap.add_argument("--shader-bench-only", action="store_true", help="Run only camera-independent per-shader A/B comparison")
     ap.add_argument("--save-backup")
     ap.add_argument("--save-restore")
     args = ap.parse_args()
@@ -213,6 +267,9 @@ def main():
 
     if not args.switch:
         sys.exit("Specify --record <path>, --baseline, or --switch <name>")
+    if args.shader_bench_only:
+        run_shader_bench_ab(live_file, log_file, cmd_id, args.switch, args.val_a, args.val_b, args.shader_bench_sec, args.settle, args.spin, args.spin_rx)
+        return
     print(f"=== SAME-PROCESS A/B: {args.switch} (A={args.val_a} vs B={args.val_b}, {args.rounds}x{measure_sec:.2f}s, {mode_desc}) ===")
     rows_a, rows_b = [], []
     for rnd in range(1, args.rounds + 1):
@@ -235,6 +292,8 @@ def main():
     for s in (sa, sb):
         print(f"  {s['name']:10s} | {s['fps']:6.2f} FPS ({s['avg_ms']:5.2f}ms) | p50={s['p50']:5.2f} p95={s['p95']:5.2f} p99={s['p99']:5.2f} | cpu={s['render_cpu']:5.2f}ms | GPU={s['gpu_util']:4.1f}% {s['gpu_w']:5.1f}W")
     print(f"  DELTA      | {dfps:+6.2f} FPS ({dpct:+5.2f}%) | {sb['avg_ms']-sa['avg_ms']:+6.2f} ms/frame | STRICT GATE (every B > every A): {'PASS' if strict else 'FAIL'}")
+    if args.shader_bench:
+        run_shader_bench_ab(live_file, log_file, cmd_id, args.switch, args.val_a, args.val_b, args.shader_bench_sec, args.settle, args.spin, args.spin_rx)
 
 if __name__ == "__main__":
     main()

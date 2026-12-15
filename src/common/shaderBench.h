@@ -24,6 +24,8 @@ enum class Kind : uint8_t {
 [[nodiscard]] bool Enabled() noexcept;
 void               OnFrame(uint32_t frame) noexcept;
 void               Flush() noexcept;
+bool               StartLive(const char* out_path) noexcept;
+size_t             StopLive() noexcept;
 
 class Scope {
 public:
