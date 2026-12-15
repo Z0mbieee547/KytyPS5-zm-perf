@@ -341,3 +341,11 @@ ebind_buf -5.5%, prep_today -5.4%), sync_buf did NOT drop (2.25 -> 2.41 ms), AND
   - `CPU-only`: `95,340.56 -> 93,005.49 ms` (**-2.4%**), `Total (avg)`: **-2.2%**, `Total (p50)`: **-1.1%**.
 - **Traced `SLOW_FRAME` Matched 3,000-4,000 Draws (`kyty-20261213-161841.log` [N=557, avgDraws=3,635, with SHADER_BENCH] vs `v12` `kyty-20261211-210408.log` [N=323, avgDraws=3,207]):**
   - Mean `66.58 ms` vs `66.97 ms` (**-0.39 ms** even with `SHADER_BENCH` + 428 more draws/frame); per-call wins across `commit` (`-34.2%`), `refresh_img` (`-36.5%`), `bindless` (`-19.3%`), `draw_ind` (`-13.0%`), `find_view` (`-12.9%`), `rebind_img` (`-10.1%`), `prep_today` (`-8.8%`), `draw_op` (`-7.3%`), `reads` (`-7.1%`), `find_buf` (`-5.2%`).
+
+### Step 0 Verified Clean Baseline & Same-Process A/B Harness (`2f381e91`) -- KEPT (2026-12-15)
+- **Commits:** `d88651ce` (`KYTY_LIVE_FILE` + always-on `VK_EXT_device_fault`), `c71b35c6` (launcher `Skip Sony intro`), `2f381e91` (`pad` override in `liveControl` + `scripts/bench_ab.py` + `scripts/launch_bench.ps1`).
+- **Methodology Correction (DO NOT REPEAT):** An earlier 1-shot `nvidia-smi` poll run 10 seconds *after* PresentMon exited reported `6%` GPU utilization, falsely suggesting the RTX 5070 was 94% idle. `scripts/bench_ab.py` now polls `nvidia-smi` continuously at 2 Hz *during* every measurement window.
+- **Verified Clean Baseline (`2f381e91`, 1080p, RTGI off, DLSS FG off, `--vblank-frequency 120`, zero trace flags):**
+  - **Standing (`3 x 8.0s`, `step0_standing.txt`):** `16.62 FPS` (`60.15 ms`, `p50=59.18`, `p95=68.34`, `p99=77.50`, `cpu=46.37 ms`), **live GPU `65.0%` (`95.0 W`, `9.68 GiB` VRAM)**, range `[16.12, 17.25]`.
+  - **Camera spin (`3 x 8.0s`, `step0_spin.txt`, scripted `pad` pan):** `16.04 FPS` (`62.34 ms`, `p50=61.63`, `p95=74.84`, `p99=85.00`, `cpu=47.26 ms`), **live GPU `62.5%` (`95.4 W`, `9.67 GiB` VRAM)**, range `[15.25, 16.62]`.
+- **Conclusion:** Real GPU busy time is `~39.1 ms/frame` (`65%` of `60.15 ms`, matching PresentMon `GPUBusy=40.68 ms`) while drawing only `95 W` of `250 W` TDP. Reordered Step 1 to audit and eliminate CPU-GPU serialization / submit-fence-download-barrier GPU bubbles first before pure CPU micro-opts.
