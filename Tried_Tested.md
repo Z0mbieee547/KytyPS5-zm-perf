@@ -432,3 +432,11 @@ ebind_buf -5.5%, prep_today -5.4%), sync_buf did NOT drop (2.25 -> 2.41 ms), AND
   - **Settled Standing (`step5a_ab_standing_settled.txt`):** `A(0)=19.62 FPS (50.96 ms, cpu=40.08 ms, GPU=68.9%)` vs **`B(1)=20.42 FPS (48.98 ms, cpu=38.99 ms, GPU=71.8%)`** -> **`+0.79 FPS (+4.03%, -1.98 ms/frame)`**.
   - Visually clean, `0` errors.
 - **Critical Build Gotcha Discovered:** `pipelineCache.cpp:2195` disables the 3.28 GB Vulkan pipeline cache and 1.22 GB `.reuse` cache if `KYTY_GIT_HASH` ends with `-dirty` (causing `< 1 FPS` and black silhouettes from live shader recompilation). Always commit locally before Stage 2 benchmarking.
+
+### Step 5B — `perf_write_subrange_memo` (16-Entry L1 Written Sub-Slice Parent-Range Cache) — **FAIL / FLAT (REVERTED, 2026-12-16)**
+- **Commit:** `c1bf4b32` (reverted cleanly to `93fe1e5e`).
+- **What it tried:** Added a 16-entry (~1 KiB, L1-resident) strict-containment parent-range cache (`[vaddr, vaddr+size) ⊆ [start, end)`) on `WriteMemoFind` `range` misses (`reason == 0`) with unchanged `buf`/`cpu`/`gpu` region epochs, avoiding `SynchronizeBuffer` + `GpuDirtyAdd` while preserving `NoteObtainedWriteRepeat` tick safety.
+- **Same-Process A/B (`perf_write_subrange_memo=0` vs `1`, 3×8.0s, settled village):**
+  - **Spin (`step5b_ab_spin_live.txt`):** `A(0)=17.79 FPS (56.21 ms, p50=55.60, cpu=44.55 ms)` vs `B(1)=17.83 FPS (56.07 ms, p50=54.92, cpu=43.65 ms)` -> **`+0.04 FPS (+0.23%, -0.13 ms/frame)`**, **STRICT GATE: FAIL**.
+  - **Standing (`step5b_ab_standing_live.txt`):** Steady windows `A2=19.50, A3=20.00` vs `B1=19.87, B2=19.75, B3=19.87` (`A1` had a `451.7 ms` streaming spike) -> flat within noise (`p50 50.41 -> 49.86 ms`), **STRICT GATE: FAIL**.
+- **Root Cause / DO-NOT-RETRY:** The `68.4%` `WriteMemo` `range` misses in *Ghost of Yōtei* are sliding/disjoint ring-buffer offsets rather than strict sub-ranges of earlier larger writes, so a strict-containment sub-range cache rarely hits enough to move frame time. Reverted cleanly to keep `ObtainBufferPath` lean.
