@@ -978,7 +978,7 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 	EXIT_IF(colors == nullptr || color_count > RENDER_COLOR_ATTACHMENTS_MAX);
 	feedback_aspects = {};
 	auto& cache      = m_context.GetTextureCache();
-	static auto& sw_repeat_fast = Common::LiveSwitch::Find("perf_target_repeat_fast", 0);
+	static auto& sw_repeat_fast = Common::LiveSwitch::Find("perf_target_repeat_fast", 1);
 	const bool   repeat_fast_on = sw_repeat_fast.load(std::memory_order_relaxed) != 0;
 	const auto   cur_buffer     = buffer.Handle();
 	const auto   cur_frame      = DebugPresentCount().load(std::memory_order_relaxed);
