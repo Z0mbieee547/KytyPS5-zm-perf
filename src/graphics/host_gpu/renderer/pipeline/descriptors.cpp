@@ -1286,6 +1286,9 @@ struct ResolveRecord {
 		BufferId                id {};
 		uint64_t                buffer_epoch      = 0; // DrawRepeat::g_buffer_registry_epoch at the lookup
 		uint64_t                ranges_generation = 0; // Memory::RangesGeneration() at the clamp
+		uint64_t                buf_region        = 0;
+		uint32_t                buf_regions       = 0;
+		uint32_t                buf_epochs[2] {};
 	};
 	std::vector<BufferSource> buffers;
 	std::vector<BufferSource> ranges;
@@ -1410,6 +1413,8 @@ void BuildBufferSources(RenderContext& renderer, const ShaderRecompiler::IR::Res
 			return;
 		}
 		source.buffer_epoch = epoch;
+		static_cast<void>(BufferCache::CaptureBufferRegionEpochs(source.address, source.size, source.buf_region,
+		                                                         source.buf_regions, source.buf_epochs));
 		found++;
 	};
 	for (uint32_t i = 0; i < buffer_count; i++) {
@@ -1428,8 +1433,11 @@ void BuildBufferSources(RenderContext& renderer, const ShaderRecompiler::IR::Res
 // FindBuffers would compute: the buffer registry and the virtual ranges are unchanged since. Counted.
 bool BufferSourceHolds(const ResolveRecord::BufferSource& source) {
 	if (source.buffer_epoch != DrawRepeat::g_buffer_registry_epoch.load(std::memory_order_relaxed)) {
-		NoteBufferUse(BufferUse::Stale);
-		return false;
+		if (!BufferCache::RegionBufProofOn() || source.buf_regions == 0u ||
+		    !BufferCache::BufferRegionEpochsMatch(source.buf_region, source.buf_regions, source.buf_epochs)) {
+			NoteBufferUse(BufferUse::Stale);
+			return false;
+		}
 	}
 	if (source.ranges_generation != Libs::LibKernel::Memory::RangesGeneration()) {
 		NoteBufferUse(BufferUse::StaleRanges);
@@ -4523,9 +4531,13 @@ void RenderExecutor::PeekStageBuffers(const ShaderRecompiler::IR::CompiledShader
 		// path meets it - and the record stride)
 		entry.program           = &program;
 		entry.resource          = resource;
-		entry.source_id         = ahead->id; // (P1.2)
-		entry.source_epoch      = ahead->buffer_epoch;
-		entry.ranges_generation = ahead->ranges_generation;
+		entry.source_id            = ahead->id; // (P1.2)
+		entry.source_epoch         = ahead->buffer_epoch;
+		entry.ranges_generation    = ahead->ranges_generation;
+		entry.source_region        = ahead->buf_region;
+		entry.source_regions       = ahead->buf_regions;
+		entry.source_buf_epochs[0] = ahead->buf_epochs[0];
+		entry.source_buf_epochs[1] = ahead->buf_epochs[1];
 		if ((entry.peek.klass == BufferCache::BufferPeek::Ready || entry.peek.klass == BufferCache::BufferPeek::Direct) && entry.peek.handle) {
 			const auto& graphics       = m_context.GetGraphics();
 			const auto  alignment      = graphics.StorageMinAlignment();
@@ -5176,9 +5188,14 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 			PlanBuffer* plan_entry = nullptr;
 			if (has_plan && !metadata.written) {
 				plan_entry = BufferCache::PlanStageEntry(&program, resource);
-				if (plan_entry != nullptr &&
-				    (plan_entry->source_epoch != buf_epoch || plan_entry->ranges_generation != ranges_gen)) {
-					plan_entry = nullptr;
+				if (plan_entry != nullptr) {
+					const bool epoch_ok = plan_entry->source_epoch == buf_epoch ||
+					                      (BufferCache::RegionBufProofOn() && plan_entry->source_regions != 0u &&
+					                       BufferCache::BufferRegionEpochsMatch(plan_entry->source_region, plan_entry->source_regions,
+					                                                            plan_entry->source_buf_epochs));
+					if (!epoch_ok || plan_entry->ranges_generation != ranges_gen) {
+						plan_entry = nullptr;
+					}
 				}
 				if (plan_entry != nullptr && !plan_check) {
 					source = {plan_entry->vaddr, plan_entry->size, plan_entry->source_id};

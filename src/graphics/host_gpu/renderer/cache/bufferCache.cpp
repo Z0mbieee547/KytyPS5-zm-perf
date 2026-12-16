@@ -3710,9 +3710,45 @@ void PeekReport() {
 }
 } // namespace
 
+bool BufferCache::RegionBufProofOn() noexcept {
+	static auto& sw = Common::LiveSwitch::Find("perf_region_buf_proof", 0);
+	return sw.load(std::memory_order_relaxed) != 0;
+}
+
+bool BufferCache::CaptureBufferRegionEpochs(uint64_t vaddr, uint64_t size, uint64_t& region, uint32_t& regions,
+                                            uint32_t (&epochs)[2]) noexcept {
+	region  = 0;
+	regions = 0;
+	if (size == 0u || vaddr > UINT64_MAX - size) return false;
+	const uint64_t first = vaddr / TRACKER_REGION_SIZE;
+	const uint64_t last  = (vaddr + size - 1u) / TRACKER_REGION_SIZE;
+	if (last - first > 1u || last >= CPU_DIRTY_REGION_COUNT) return false;
+	const uint32_t count = static_cast<uint32_t>(last - first + 1u);
+	if (!ReadBufferRegionEpochs(first, count, epochs)) return false;
+	region  = first;
+	regions = count;
+	return true;
+}
+
+bool BufferCache::BufferRegionEpochsMatch(uint64_t region, uint32_t regions, const uint32_t (&epochs)[2]) noexcept {
+	if (regions == 0u || regions > 2u || region + regions > CPU_DIRTY_REGION_COUNT) return false;
+	auto* table = g_buffer_region_epochs.load(std::memory_order_acquire);
+	if (table == nullptr) return false;
+	for (uint32_t i = 0; i < regions; i++) {
+		if (table[region + i].load(std::memory_order_acquire) != epochs[i]) return false;
+	}
+	return true;
+}
+
 uint32_t BufferCache::PeekProofFail(const BufferPeek& peek, uint64_t vaddr, uint64_t size) {
 	if (peek.klass != BufferPeek::Ready && peek.klass != BufferPeek::Direct) return 4;
-	if (peek.buffer_epoch != DrawRepeat::g_buffer_registry_epoch.load(std::memory_order_acquire)) return 1;
+	if (peek.buffer_epoch != DrawRepeat::g_buffer_registry_epoch.load(std::memory_order_acquire)) {
+		// Step 5A: Direct ranges keep global registry + g_direct_generation check; Ready falls back to local 4 MiB region epochs.
+		if (peek.klass != BufferPeek::Ready || !RegionBufProofOn() || !peek.has_buf_epochs ||
+		    !BufferRegionEpochsMatch(peek.region, peek.regions, peek.buf_epochs)) {
+			return 1;
+		}
+	}
 	if (peek.klass == BufferPeek::Direct) {
 		// W2.2: and the direct ranges as the peek saw them (the mode is checked where the answer is taken)
 		return peek.direct_gen == g_direct_generation.load(std::memory_order_acquire) ? 0 : 1;
@@ -3800,6 +3836,7 @@ BufferCache::BufferPeek BufferCache::PeekBuffer(uint64_t vaddr, uint64_t size, b
 		}
 		static_cast<void>(is_texel_buffer); // a formatted read with no image at the address does nothing more today
 		const bool proof = ObtainMemoRegions(vaddr, size, p.region, p.regions, p.epochs);
+		p.has_buf_epochs = proof && ReadBufferRegionEpochs(p.region, p.regions, p.buf_epochs);
 		p.image_global_epoch = DrawRepeat::g_image_page_global_epoch.load(std::memory_order_acquire);
 		p.image_sum          = DrawRepeat::ImagePageEpochSum(vaddr, size);
 		const bool clean = m_memory_tracker.PeekCpuClean(vaddr, size);
