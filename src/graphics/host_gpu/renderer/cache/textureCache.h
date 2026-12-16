@@ -191,6 +191,23 @@ public:
 	[[nodiscard]] bool ReplayTableSlotLocked(ImageId id);
 	[[nodiscard]] vk::ImageView FindRenderTarget(ImageId id, const ImageDesc& desc);
 	[[nodiscard]] vk::ImageView FindDepthTarget(ImageId id, const ImageDesc& desc);
+	// Step 5D (perf_target_repeat_fast): shared-lock repeat verification for AcquireRenderTargets.
+	struct RepeatColorCheck {
+		ImageId         id;
+		uint32_t        samples;
+		vk::ImageLayout expected_layout;
+	};
+	struct RepeatDepthCheck {
+		ImageId           id;
+		uint32_t          samples;
+		vk::ImageLayout   expected_layout;
+		GuestRange        stencil;
+		ImageMetadataInfo metadata;
+		ImageId           stencil_id;
+	};
+	[[nodiscard]] uint64_t MetaEpoch() const noexcept { return m_meta_epoch.load(std::memory_order_acquire); }
+	[[nodiscard]] bool     VerifyRepeatRenderTargets(std::span<const RepeatColorCheck> colors,
+	                                                 const RepeatDepthCheck* depth);
 	[[nodiscard]] Image&        GetImage(ImageId id) {
 		auto& image = m_slot_images[id];
 		TouchImage(image);
@@ -648,6 +665,10 @@ private:
 	std::vector<std::unique_ptr<Buffer>>              m_cpu_read_buffers;
 	std::vector<std::unique_ptr<Buffer>>              m_cpu_read_buffers_busy;
 	std::map<uint64_t, MetaDataInfo>                  m_surface_metas;
+	std::atomic<uint64_t>                             m_meta_epoch {0};
+	void                                              BumpMetaEpoch() noexcept {
+		m_meta_epoch.fetch_add(1, std::memory_order_release);
+	}
 	// KYTY_WORKAROUND_DCC_FAST_CLEAR: metadata start address -> (filled size, clear key).
 	std::map<uint64_t, std::pair<uint64_t, uint8_t>> m_dcc_fills;
 	// KYTY_FIX_DCC_KNOWN_KEYS: GPU writes reported by the buffer cache, applied to m_dcc_fills
