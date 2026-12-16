@@ -147,7 +147,9 @@ public:
 		uint64_t offset       = 0;
 		uint64_t buffer_epoch = 0, image_sum = 0, image_global_epoch = 0, region = 0;
 		uint32_t epochs[2] {};
+		uint32_t buf_epochs[2] {}; // Step 5A: per-region buffer registry epochs (g_buffer_region_epochs)
 		uint32_t regions = 0;
+		bool     has_buf_epochs = false;
 		bool     bda     = false; // ObtainBdaRange's peek: no image in the proof
 		bool     helper_direct = false; // way B W0: a helper's peek of a range overlapping a direct range (Upload, in order)
 		uint64_t direct_gen    = 0;     // W2.2: a Direct answer's generation of the direct ranges (g_direct_generation)
@@ -167,6 +169,11 @@ public:
 	[[nodiscard]] static bool     PeekProofHolds(const BufferPeek& peek, uint64_t vaddr, uint64_t size) {
         return PeekProofFail(peek, vaddr, size) == 0;
 	}
+	// Step 5A (perf_region_buf_proof): local 4 MiB buffer-registry region epoch proof helpers.
+	[[nodiscard]] static bool RegionBufProofOn() noexcept;
+	[[nodiscard]] static bool CaptureBufferRegionEpochs(uint64_t vaddr, uint64_t size, uint64_t& region, uint32_t& regions,
+	                                                    uint32_t (&epochs)[2]) noexcept;
+	[[nodiscard]] static bool BufferRegionEpochsMatch(uint64_t region, uint32_t regions, const uint32_t (&epochs)[2]) noexcept;
 	// The translator guard (KYTY_CHECK_PEEK=2, translatorGuard.h): writes noted inside a peek (expected 0).
 	static void TranslatorNote(int site) { TranslatorNoteSite(site); }
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBuffer(uint64_t vaddr, uint64_t size,
@@ -1191,6 +1198,9 @@ struct PlanBuffer {
 	// P1.2: the resolve record's source (its buffer id and the epochs BufferSourceHolds checks)
 	BufferId    source_id {};
 	uint64_t    source_epoch = 0, ranges_generation = 0;
+	uint64_t    source_region = 0;
+	uint32_t    source_regions = 0;
+	uint32_t    source_buf_epochs[2] {};
 };
 
 } // namespace Libs::Graphics
