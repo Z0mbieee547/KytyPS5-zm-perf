@@ -3711,7 +3711,7 @@ void PeekReport() {
 } // namespace
 
 bool BufferCache::RegionBufProofOn() noexcept {
-	static auto& sw = Common::LiveSwitch::Find("perf_region_buf_proof", 0);
+	static auto& sw = Common::LiveSwitch::Find("perf_region_buf_proof", 1);
 	return sw.load(std::memory_order_relaxed) != 0;
 }
 
