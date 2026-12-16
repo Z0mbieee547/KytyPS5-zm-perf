@@ -440,3 +440,10 @@ ebind_buf -5.5%, prep_today -5.4%), sync_buf did NOT drop (2.25 -> 2.41 ms), AND
   - **Spin (`step5b_ab_spin_live.txt`):** `A(0)=17.79 FPS (56.21 ms, p50=55.60, cpu=44.55 ms)` vs `B(1)=17.83 FPS (56.07 ms, p50=54.92, cpu=43.65 ms)` -> **`+0.04 FPS (+0.23%, -0.13 ms/frame)`**, **STRICT GATE: FAIL**.
   - **Standing (`step5b_ab_standing_live.txt`):** Steady windows `A2=19.50, A3=20.00` vs `B1=19.87, B2=19.75, B3=19.87` (`A1` had a `451.7 ms` streaming spike) -> flat within noise (`p50 50.41 -> 49.86 ms`), **STRICT GATE: FAIL**.
 - **Root Cause / DO-NOT-RETRY:** The `68.4%` `WriteMemo` `range` misses in *Ghost of Yōtei* are sliding/disjoint ring-buffer offsets rather than strict sub-ranges of earlier larger writes, so a strict-containment sub-range cache rarely hits enough to move frame time. Reverted cleanly to keep `ObtainBufferPath` lean.
+
+### Step 5C — `perf_prep_today_fast` (SoA `TableSet` Hash/Version Scan, Batched `all_memo` `BindImage`, O(1) Append-Counter Cache) — **FAIL / FLAT (REVERTED, 2026-12-16)**
+- **Commit:** `2d7e1218` (reverted cleanly to `07f659a5`).
+- **What it tried:** Replaced `TableSetList` pointer chasing with contiguous SoA `hashes[]`/`versions[]` vectors, hoisted `BindImage` / deferred `table_exact.assign` for `all_memo` `TableSet` hits, and cached `ProgramHasAppendCounters` in a 256-entry direct-mapped cache in `RebindBuffers`.
+- **Same-Process A/B (`perf_prep_today_fast=0` vs `1`, 3×8.0s, settled village spin, `step5c_ab_spin.txt`):**
+  - `A(0)=18.58 FPS (53.81 ms, p50=52.98, cpu=42.47 ms, GPU=68.8% 99.2W)` vs `B(1)=18.58 FPS (53.81 ms, p50=53.02, cpu=42.54 ms, GPU=69.5% 99.3W)` -> **`+0.00 FPS (+0.00%, +0.00 ms/frame)`**, **STRICT GATE: FAIL**.
+- **Root Cause / DO-NOT-RETRY:** `TableSetFindHashed` already hits `list[0]` (MRU) on most lookups, and on misses the cost is `TableSetSnapshotHash` + word comparison rather than pointer chasing; `BindImage` and small `program.info.buffers` scans already sit hot in L1. Reverted cleanly to keep `descriptors.cpp` lean.
