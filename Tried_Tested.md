@@ -493,3 +493,10 @@ ebind_buf -5.5%, prep_today -5.4%), sync_buf did NOT drop (2.25 -> 2.41 ms), AND
   - `PAIR_D243` on `d243813a8f6fd98a`: bit-exact (`twins=164`, `5,781,196,800` words, `differ=0`) and `128 -> 72` regs, but **`+0.08 to +0.11 ms/f` slower live** (`2.36–2.49` vs `2.28–2.38 ms/f`) due to texture-fetch/L2 locality loss.
   - Uncapped `PAIR_MAX_EXCHANGES=64`: unpairing giant shaders (`> 3600` words, `671–1,663 KB` paired SPIR-V like `70e4b6d3`) caused `8–18.5s` driver compiles -> fixed by `words <= 3600` cap.
   - `EmitIfElected` + `OpStore`/`OpLoad` CFG diamonds in `EmitPairExchange`: slowed driver CFG optimization (`14s` on `c1989e05`) and bloated SASS (`+17.7 KB` on `d0bbff78`) -> replaced with branchless dead-store drop.
+
+### Step 7 — `[PGO]` Fresh PGO-v11 Refresh (`yotei-zm-perf-v11.profdata` on `5f13975b`) — **PASS (KEPT, 2026-12-17)**
+- **Profile:** `yotei-zm-perf-v11.profdata` (`7,088,344` bytes, merged from `yotei_v11_24384.profraw` `4,468,608` bytes), `17,450` functions, `272,863` blocks, **`261.57B` total counts**, **`0` PGO hash-mismatch warnings**, `0` build errors, `kyty_emulator.exe` (`38,894,080` bytes) synced to `_Build\windows\` and `_Build\windows\install\`, `GpuPipelineTests: all tests passed`.
+- **Isolated Pre/Post PGO-v11 Clean Benchmark (`5f13975b`, zero trace flags, `KYTY_SHADER_PRECOMPILE=0`, `3 × 8.0s`):**
+  - **Standing (`pgo_v11_pre_standing.txt` -> `pgo_v11_post_standing.txt`):** `17.88 -> 20.46 FPS` (`55.94 -> 48.88 ms`, `p50 49.80 -> 48.43 ms`, `p95 64.72 -> 53.09 ms`, `p99 225.77 -> 63.08 ms`, `cpu 40.39 -> 39.31 ms`, range `[13.62, 20.37]` -> `[20.12, 20.62]`; `+0.46 FPS` / `p99 -15.5 ms` even vs clean `base_1/2` `20.00 FPS`).
+  - **Scripted Spin (`pgo_v11_pre_spin.txt` -> `pgo_v11_post_spin.txt`):** `17.08 -> 18.00 FPS` (**`+0.92 FPS / +5.39%`**, `58.54 -> 55.56 ms`, `p95 86.68 -> 65.49 ms`, `p99 131.22 -> 82.44 ms`, `cpu 47.59 -> 44.63 ms`, range `[15.12, 18.37]` -> `[17.75, 18.12]`).
+  - `0` log errors (`ErrorDeviceLost|FATAL_FRAMES|FAULT_PAGE|BINDLESS_TABLE_REFUSED|STALL_WATCHDOG`).
