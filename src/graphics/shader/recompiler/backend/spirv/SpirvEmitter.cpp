@@ -315,7 +315,8 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 	        ? 2u
 	        : 1u;
 	// ComputeVariantPairOff (KYTY_DIAG_TWIN_DISPATCH): the two-lanes module for a listed shader.
-	const bool pair_off = input_info.compute != nullptr && (input_info.compute->compute_variant & ComputeVariantPairOff) != 0;
+	const bool pair_off = program.stage == ShaderType::Compute && input_info.compute != nullptr &&
+	                      (input_info.compute->compute_variant & ComputeVariantPairOff) != 0;
 	const uint32_t threads = workgroup == nullptr ? 0u
 	                         : std::max(workgroup->threads_num[0], 1u) * std::max(workgroup->threads_num[1], 1u) *
 	                               std::max(workgroup->threads_num[2], 1u);
@@ -324,7 +325,7 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 		const char* v = std::getenv("KYTY_WAVE32_COMPUTE");
 		return v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0');
 	}();
-	const bool wave32_eligible = wave32_optin && !program.info.subgroup_ballot &&
+	const bool wave32_eligible = program.stage == ShaderType::Compute && wave32_optin && !program.info.subgroup_ballot &&
 	                             !program.info.subgroup_barrier &&
 	                             (input_info.compute == nullptr || !input_info.compute->lds_storage);
 	state.guardless = program.stage == ShaderType::Compute; // RobustBuffer (spirvEmitterMemory.cpp)
