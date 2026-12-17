@@ -1,4 +1,5 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h"
+#include "common/shaderEnv.h"
 
 #include <atomic>
 #include <cstdint>
@@ -256,12 +257,6 @@ uint32_t EmitPairExchange(EmitterState& state, uint32_t value) {
 	                                             spv::MemorySemanticsWorkgroupMemoryMask);
 	// The value (a vote, a ballot, one lane's value) and the sequence number are the same in the whole subgroup, so every
 	// invocation publishes them: no branch. The order against the partner comes from the barrier or the spin below.
-	state.builder.AddFunction(spv::OpAtomicStore,
-	                          PairSlotPointer(state, PairSlotIndex(state, wave, parity, half, 0)),
-	                          scope, relaxed, value);
-	state.builder.AddFunction(spv::OpAtomicStore,
-	                          PairSlotPointer(state, PairSlotIndex(state, wave, parity, half, 1)),
-	                          scope, release, sequence);
 	const auto partner_sequence = PairSlotPointer(state, PairSlotIndex(state, wave, parity, other, 1));
 	const auto partner_value    = PairSlotPointer(state, PairSlotIndex(state, wave, parity, other, 0));
 	// In a paired shader whose workgroup is one guest wave (64 threads: the two host subgroups are the whole workgroup),
@@ -270,7 +265,19 @@ uint32_t EmitPairExchange(EmitterState& state, uint32_t value) {
 	// mismatches). Both halves reach every exchange (whole-wave decisions), so such a barrier is in dynamically uniform
 	// control flow. A slot of parity p is rewritten two exchanges later, behind the next exchange's barrier, which the
 	// partner reaches after its load.
+	static const bool pair_barrier_fast = [] {
+		const char* v = Common::ShaderEnv::Read("KYTY_PERF_STEP6B_PAIR_BARRIER_FAST");
+		return v == nullptr || !(v[0] == '0' && v[1] == '\0');
+	}();
 	if (state.pair_barrier && state.guard_depth == 0u) {
+		state.builder.AddFunction(spv::OpAtomicStore,
+		                          PairSlotPointer(state, PairSlotIndex(state, wave, parity, half, 0)),
+		                          scope, relaxed, value);
+		if (!pair_barrier_fast) {
+			state.builder.AddFunction(spv::OpAtomicStore,
+			                          PairSlotPointer(state, PairSlotIndex(state, wave, parity, half, 1)),
+			                          scope, release, sequence);
+		}
 		state.builder.AddFunction(spv::OpControlBarrier, scope, scope,
 		                          ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask |
 		                                                 spv::MemorySemanticsWorkgroupMemoryMask));
@@ -278,6 +285,12 @@ uint32_t EmitPairExchange(EmitterState& state, uint32_t value) {
 		state.builder.AddFunction(spv::OpAtomicLoad, TypeU32(state), result, partner_value, scope, relaxed);
 		return result;
 	}
+	state.builder.AddFunction(spv::OpAtomicStore,
+	                          PairSlotPointer(state, PairSlotIndex(state, wave, parity, half, 0)),
+	                          scope, relaxed, value);
+	state.builder.AddFunction(spv::OpAtomicStore,
+	                          PairSlotPointer(state, PairSlotIndex(state, wave, parity, half, 1)),
+	                          scope, release, sequence);
 	// Spin until the partner publishes this sequence number; bounded so a broken pairing ends
 	// with a wrong value instead of a GPU hang.
 	const auto preheader      = state.current_label;

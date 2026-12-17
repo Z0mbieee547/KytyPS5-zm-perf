@@ -885,10 +885,47 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 	const uint32_t threads = workgroup == nullptr ? 0u
 	                         : std::max(workgroup->threads_num[0], 1u) * std::max(workgroup->threads_num[1], 1u) *
 	                               std::max(workgroup->threads_num[2], 1u);
-	ir.pair_by_rule = !IR::WavePairPlanned(options.shader_hash, 0u, 0u) &&
-	                  IR::WavePairPlanned(options.shader_hash, threads, decoded.code.size());
+	const bool pair_listed = IR::WavePairPlanned(options.shader_hash, 0u, 0u);
+	bool       pair_by_rule =
+	    !pair_listed && IR::WavePairPlanned(options.shader_hash, threads, decoded.code.size());
+	// Medium wave64 shaders with heavy cross-half exchanges (e.g. 373f8dca356439bb: 206 barriers/dispatch,
+	// 1.20 -> 0.59 ms/f unpaired) lose more GPU time to workgroup-barrier emulation than they save in driver
+	// compile time. Keep giant shaders (> 3600 guest words) paired to avoid multi-second driver compiles.
+	struct PairCap {
+		uint32_t max_exchanges = 90u;
+		size_t   max_words     = 3600u;
+	};
+	static const PairCap pair_cap = [] {
+		PairCap     cap {};
+		const char* v = Common::ShaderEnv::Read("KYTY_PERF_STEP6B_PAIR_MAX_EXCHANGES");
+		if (v == nullptr || v[0] == '\0') return cap;
+		char* end         = nullptr;
+		cap.max_exchanges = static_cast<uint32_t>(std::strtoul(v, &end, 10));
+		cap.max_words     = (end != nullptr && *end == ':') ? static_cast<size_t>(std::strtoull(end + 1, nullptr, 10))
+		                                                    : size_t {3600};
+		return cap;
+	}();
+	if (pair_by_rule && pair_cap.max_exchanges > 0u && decoded.code.size() <= pair_cap.max_words) {
+		uint32_t exchanges = 0u;
+		for (const auto* block: ir.blocks) {
+			for (const auto& inst: *block) {
+				switch (inst.GetOpcode()) {
+					case IR::ValueOpcode::ConditionRef:
+						if (inst.Flags<CFG::BranchCondition>() != CFG::BranchCondition::ScalarInstruction)
+							exchanges += 1u;
+						break;
+					case IR::ValueOpcode::Ballot:
+					case IR::ValueOpcode::ReadLane: exchanges += 1u; break;
+					case IR::ValueOpcode::ReadFirstLane: exchanges += 2u; break;
+					default: break;
+				}
+			}
+		}
+		if (exchanges > pair_cap.max_exchanges) pair_by_rule = false;
+	}
+	ir.pair_by_rule = pair_by_rule;
 	const auto read_lane_stats =
-	    IR::EliminateReadLane(ir, ir.wave_size, !IR::WavePairPlanned(options.shader_hash, threads, decoded.code.size()));
+	    IR::EliminateReadLane(ir, ir.wave_size, !(pair_listed || pair_by_rule));
 	if (read_lane_stats.rewritten_reads != 0 || read_lane_stats.rewritten_reductions != 0) {
 		LOGF("%s read-lane elimination: reads=%" PRIu32 " reductions=%" PRIu32 "\n",
 		     GetDumpLabel(options), read_lane_stats.rewritten_reads, read_lane_stats.rewritten_reductions);
