@@ -359,7 +359,7 @@ struct State {
 		uint32_t      height      = 0;
 		bool          initialized = false;
 	};
-	static constexpr uint32_t         kSnapSlots = 3u;
+	static constexpr uint32_t         kSnapSlots = 4u;
 	std::array<SnapImage, kSnapSlots> snap_depth {};
 	std::array<SnapImage, kSnapSlots> snap_mvec {};
 	uint32_t                          snap_cursor = 0u;
@@ -742,36 +742,52 @@ bool EnsureSnapImage(State::SnapImage& s, uint32_t w, uint32_t h, vk::Format fmt
 	return true;
 }
 
-SceneAttachment SnapshotToPrivate(vk::CommandBuffer cmd, const SceneAttachment& src, State::SnapImage& dst) {
-	if (cmd == nullptr || src.image == nullptr || src.width == 0 || src.height == 0) return src;
-	if (!EnsureSnapImage(dst, src.width, src.height, src.format)) return src;
-	const auto aspect  = IsDepthVkFormat(src.format) ? vk::ImageAspectFlagBits::eDepth : vk::ImageAspectFlagBits::eColor;
-	const auto b_aspect = BarrierAspectForFormat(src.format);
-	const auto src_lay = (src.layout != vk::ImageLayout::eUndefined) ? src.layout : vk::ImageLayout::eGeneral;
-	auto make_barrier = [&](vk::Image img, vk::AccessFlags src_a, vk::AccessFlags dst_a, vk::ImageLayout old_l, vk::ImageLayout new_l) {
-		vk::ImageMemoryBarrier b {};
-		b.srcAccessMask = src_a; b.dstAccessMask = dst_a; b.oldLayout = old_l; b.newLayout = new_l;
-		b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		b.image = img; b.subresourceRange = {b_aspect, 0u, 1u, 0u, 1u};
-		return b;
+// Batched O(1) snapshot of up to 2 attachments (depth + mvec) into private ring-buffered images:
+// 1 narrowed pre-barrier + DRS-clamped copyImage(s) + 1 narrowed post-barrier (replaces 4x eAllCommands stalls).
+void SnapshotPairToPrivate(vk::CommandBuffer cmd, const SceneAttachment& src0, State::SnapImage& dst0, SceneAttachment& out0,
+                           const SceneAttachment& src1, State::SnapImage& dst1, SceneAttachment& out1,
+                           uint32_t copy_w, uint32_t copy_h) {
+	out0 = src0; out1 = src1;
+	if (cmd == nullptr) return;
+	struct Entry { const SceneAttachment* src; State::SnapImage* dst; SceneAttachment* out; vk::ImageLayout src_lay; vk::ImageAspectFlags copy_aspect; vk::ImageAspectFlags bar_aspect; uint32_t cw; uint32_t ch; };
+	Entry entries[2] {}; uint32_t n = 0u;
+	auto try_add = [&](const SceneAttachment& src, State::SnapImage& dst, SceneAttachment& out) {
+		if (src.image == nullptr || src.width == 0u || src.height == 0u) return;
+		if (!EnsureSnapImage(dst, src.width, src.height, src.format)) return;
+		const uint32_t cw = (copy_w > 0u && copy_w < src.width) ? copy_w : src.width;
+		const uint32_t ch = (copy_h > 0u && copy_h < src.height) ? copy_h : src.height;
+		entries[n++] = {&src, &dst, &out, (src.layout != vk::ImageLayout::eUndefined) ? src.layout : vk::ImageLayout::eGeneral,
+		                IsDepthVkFormat(src.format) ? vk::ImageAspectFlagBits::eDepth : vk::ImageAspectFlagBits::eColor,
+		                BarrierAspectForFormat(src.format), cw, ch};
 	};
-	vk::ImageMemoryBarrier pre[2] {
-	    make_barrier(src.image, vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eShaderRead, vk::AccessFlagBits::eTransferRead, src_lay, vk::ImageLayout::eTransferSrcOptimal),
-	    make_barrier(dst.img.image, dst.initialized ? vk::AccessFlagBits::eShaderRead : vk::AccessFlags {}, vk::AccessFlagBits::eTransferWrite,
-	                 dst.initialized ? vk::ImageLayout::eShaderReadOnlyOptimal : vk::ImageLayout::eUndefined, vk::ImageLayout::eTransferDstOptimal)};
-	cmd.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr, 0, nullptr, 2, pre);
-
-	vk::ImageCopy region {{aspect, 0u, 0u, 1u}, {0, 0, 0}, {aspect, 0u, 0u, 1u}, {0, 0, 0}, {src.width, src.height, 1u}};
-	cmd.copyImage(src.image, vk::ImageLayout::eTransferSrcOptimal, dst.img.image, vk::ImageLayout::eTransferDstOptimal, 1, &region);
-
-	vk::ImageMemoryBarrier post[2] {
-	    make_barrier(src.image, vk::AccessFlagBits::eTransferRead, vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite, vk::ImageLayout::eTransferSrcOptimal, src_lay),
-	    make_barrier(dst.img.image, vk::AccessFlagBits::eTransferWrite, vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eMemoryRead, vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eShaderReadOnlyOptimal)};
-	cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eAllCommands, {}, 0, nullptr, 0, nullptr, 2, post);
-	dst.initialized = true;
-
-	return {dst.img.image, dst.view, dst.format, vk::ImageLayout::eShaderReadOnlyOptimal,
-	        vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled, dst.width, dst.height};
+	try_add(src0, dst0, out0); try_add(src1, dst1, out1);
+	if (n == 0u) return;
+	constexpr vk::PipelineStageFlags kSnapStages = vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eFragmentShader | vk::PipelineStageFlagBits::eColorAttachmentOutput | vk::PipelineStageFlagBits::eEarlyFragmentTests | vk::PipelineStageFlagBits::eLateFragmentTests | vk::PipelineStageFlagBits::eTransfer;
+	vk::ImageMemoryBarrier pre[4] {}; vk::ImageMemoryBarrier post[4] {}; uint32_t bc = 0u;
+	auto make_b = [](vk::Image img, vk::ImageAspectFlags aspect, vk::AccessFlags sa, vk::AccessFlags da, vk::ImageLayout ol, vk::ImageLayout nl_) {
+		vk::ImageMemoryBarrier b {}; b.srcAccessMask = sa; b.dstAccessMask = da; b.oldLayout = ol; b.newLayout = nl_;
+		b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.image = img; b.subresourceRange = {aspect, 0u, 1u, 0u, 1u}; return b;
+	};
+	for (uint32_t i = 0u; i < n; ++i) {
+		const auto& e = entries[i];
+		pre[bc]  = make_b(e.src->image, e.bar_aspect, vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eShaderRead, vk::AccessFlagBits::eTransferRead, e.src_lay, vk::ImageLayout::eTransferSrcOptimal);
+		post[bc] = make_b(e.src->image, e.bar_aspect, vk::AccessFlagBits::eTransferRead, vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite, vk::ImageLayout::eTransferSrcOptimal, e.src_lay);
+		++bc;
+		pre[bc]  = make_b(e.dst->img.image, e.bar_aspect, e.dst->initialized ? vk::AccessFlagBits::eShaderRead : vk::AccessFlags {}, vk::AccessFlagBits::eTransferWrite, e.dst->initialized ? vk::ImageLayout::eShaderReadOnlyOptimal : vk::ImageLayout::eUndefined, vk::ImageLayout::eTransferDstOptimal);
+		post[bc] = make_b(e.dst->img.image, e.bar_aspect, vk::AccessFlagBits::eTransferWrite, vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eMemoryRead, vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eShaderReadOnlyOptimal);
+		++bc;
+	}
+	cmd.pipelineBarrier(kSnapStages, vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr, 0, nullptr, bc, pre);
+	for (uint32_t i = 0u; i < n; ++i) {
+		const auto& e = entries[i];
+		vk::ImageCopy region {{e.copy_aspect, 0u, 0u, 1u}, {0, 0, 0}, {e.copy_aspect, 0u, 0u, 1u}, {0, 0, 0}, {e.cw, e.ch, 1u}};
+		cmd.copyImage(e.src->image, vk::ImageLayout::eTransferSrcOptimal, e.dst->img.image, vk::ImageLayout::eTransferDstOptimal, 1, &region);
+	}
+	cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, kSnapStages, {}, 0, nullptr, 0, nullptr, bc, post);
+	for (uint32_t i = 0u; i < n; ++i) {
+		const auto& e = entries[i]; e.dst->initialized = true;
+		*e.out = {e.dst->img.image, e.dst->view, e.dst->format, vk::ImageLayout::eShaderReadOnlyOptimal, vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled, e.dst->width, e.dst->height};
+	}
 }
 
 SlConstants BuildSlConstants(const Fsr3Constants& cb, uint32_t fallback_w, uint32_t fallback_h, bool reset) {
@@ -804,8 +820,9 @@ void NoteFsr3PrepareInputs(vk::CommandBuffer cmd, const SceneAttachment& depth, 
 	SceneAttachment rec_m = mvec;
 	if (g_sl.active) {
 		const uint32_t slot = g_sl.snap_cursor++ % State::kSnapSlots;
-		rec_d = SnapshotToPrivate(cmd, depth, g_sl.snap_depth[slot]);
-		rec_m = SnapshotToPrivate(cmd, mvec, g_sl.snap_mvec[slot]);
+		const uint32_t cw = cb.valid ? cb.render_w : 0u;
+		const uint32_t ch = cb.valid ? cb.render_h : 0u;
+		SnapshotPairToPrivate(cmd, depth, g_sl.snap_depth[slot], rec_d, mvec, g_sl.snap_mvec[slot], rec_m, cw, ch);
 	}
 	std::scoped_lock lock(g_sl.inputs_mutex);
 	if (rec_d.image != nullptr && rec_d.view != nullptr) g_sl.last_depth = rec_d;
@@ -1003,9 +1020,8 @@ bool TryEvaluateDlssSr(vk::CommandBuffer cmd, const SceneAttachment& color_out,
 }
 
 void NoteFsr3HudlessColor(const SceneAttachment& hudless) {
-	if (!g_sl.active || hudless.image == nullptr || hudless.view == nullptr) return;
-	std::scoped_lock lock(g_sl.inputs_mutex);
-	g_sl.last_fsr3_hudless = hudless;
+	// TagFrameForPresent tags swapchain backbuffer directly (HUDless path disabled); avoid per-frame mutex lock.
+	(void)hudless;
 }
 
 void NoteDepthAttachment(const SceneAttachment& depth) {
@@ -1069,7 +1085,7 @@ void TagFrameForPresent(vk::CommandBuffer cmd, const SceneAttachment& hudless_co
 	std::array<SlResource, 4>    resources {};
 	std::array<SlResourceTag, 4> tags {};
 	uint32_t                     tag_count = 0;
-	auto add_tag = [&](const SceneAttachment& att, uint32_t buf_type) {
+	auto add_tag = [&](const SceneAttachment& att, uint32_t buf_type, uint32_t ext_w = 0u, uint32_t ext_h = 0u) {
 		if (att.image == nullptr || att.view == nullptr || att.width == 0 || att.height == 0) return;
 		auto& r        = resources[tag_count];
 		r.type         = kResTex2d;
@@ -1082,23 +1098,28 @@ void TagFrameForPresent(vk::CommandBuffer cmd, const SceneAttachment& hudless_co
 		r.mipLevels    = 1;
 		r.arrayLayers  = 1;
 		r.usage        = static_cast<uint32_t>(att.usage);
+		const uint32_t ew = (ext_w > 0u && ext_w < att.width) ? ext_w : att.width;
+		const uint32_t eh = (ext_h > 0u && ext_h < att.height) ? ext_h : att.height;
 		auto& t        = tags[tag_count];
 		t.resource     = &r;
 		t.type         = buf_type;
 		t.lifecycle    = kLifeValidPresent;
-		t.extent       = {0, 0, att.width, att.height};
+		t.extent       = {0, 0, ew, eh};
 		++tag_count;
 	};
+	const uint32_t drs_w = cb.valid ? cb.render_w : 0u;
+	const uint32_t drs_h = cb.valid ? cb.render_h : 0u;
 	const bool has_distinct_hudless = (chosen_hudless.image != nullptr && chosen_hudless.image != hudless_color.image);
 	add_tag(hudless_color, kBufBackbuffer);
 	if (has_distinct_hudless) add_tag(chosen_hudless, kBufHudlessColor);
-	add_tag(depth, kBufDepth);
-	add_tag(mvec, kBufMotionVectors);
+	add_tag(depth, kBufDepth, drs_w, drs_h);
+	add_tag(mvec, kBufMotionVectors, drs_w, drs_h);
 	if (!g_sl.logged_inputs && (depth.image != nullptr || mvec.image != nullptr)) {
 		g_sl.logged_inputs = true;
-		std::fprintf(stderr, "DLSS_FG inputs: depth=%ux%u(fmt=%u) mvec=%ux%u(fmt=%u) hudless=%ux%u(fmt=%u) pcl=%d\n",
+		std::fprintf(stderr, "DLSS_FG inputs: depth=%ux%u(fmt=%u) mvec=%ux%u(fmt=%u) drs=%ux%u hudless=%ux%u(fmt=%u) pcl=%d\n",
 		             depth.width, depth.height, static_cast<uint32_t>(depth.format),
 		             mvec.width, mvec.height, static_cast<uint32_t>(mvec.format),
+		             drs_w, drs_h,
 		             hudless_color.width, hudless_color.height, static_cast<uint32_t>(hudless_color.format),
 		             g_sl.slPCLSetMarker != nullptr ? 1 : 0);
 	}
@@ -1160,6 +1181,7 @@ void OnAfterPresent() {
 		}
 		const uint32_t pres = std::max(1u, st.numFramesActuallyPresented);
 		g_sl.total_presented += pres;
+		double updated_fps = -1.0;
 		const auto now = std::chrono::steady_clock::now();
 		if (g_sl.fps_win_start == std::chrono::steady_clock::time_point {}) {
 			g_sl.fps_win_start     = now;
@@ -1167,15 +1189,14 @@ void OnAfterPresent() {
 		} else {
 			const double sec = std::chrono::duration<double>(now - g_sl.fps_win_start).count();
 			if (sec >= 0.5) {
-				const double fps = static_cast<double>(g_sl.total_presented - g_sl.fps_win_presented) / sec;
+				updated_fps            = static_cast<double>(g_sl.total_presented - g_sl.fps_win_presented) / sec;
 				g_sl.fps_win_start     = now;
 				g_sl.fps_win_presented = g_sl.total_presented;
-				std::scoped_lock lock(g_sl.inputs_mutex);
-				g_sl.measured_fg_fps = fps;
 			}
 		}
 		{
 			std::scoped_lock lock(g_sl.inputs_mutex);
+			if (updated_fps >= 0.0) g_sl.measured_fg_fps = updated_fps;
 			g_sl.presented_last = pres;
 			g_sl.dlssg_status   = st.status;
 		}
