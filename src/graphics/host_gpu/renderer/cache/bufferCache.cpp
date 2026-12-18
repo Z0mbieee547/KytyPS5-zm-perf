@@ -316,8 +316,6 @@ void BufferCache::MapTimeRequestGranule(size_t granule, uint64_t vaddr) {
 // The worker: one import per piece, then a 2 MiB view buffer per granule of it (the fallback's granule).
 void BufferCache::MapTimeWorker() {
 	KYTY_PROFILER_THREAD("BdaMapTime");
-	const uint64_t base  = LibKernel::Memory::GuestBackingBase();
-	const uint64_t total = LibKernel::Memory::GuestBackingSize();
 	for (;;) {
 		size_t piece = 0;
 		{
@@ -327,6 +325,10 @@ void BufferCache::MapTimeWorker() {
 			piece = m_maptime.queue.front();
 			m_maptime.queue.pop_front();
 		}
+		// Read backing base/size after wake: PreInitWindow() (DLSS/Streamline) constructs BufferCache before Memory::Lifecycle initializes.
+		const uint64_t base  = LibKernel::Memory::GuestBackingBase();
+		const uint64_t total = LibKernel::Memory::GuestBackingSize();
+		if (base == 0 || total == 0) continue;
 		if ((piece & MapTimeGranuleItem) != 0) { // one granule (MapTimeRequestGranule)
 			const size_t   granule = piece & ~MapTimeGranuleItem;
 			// The aligned group of 16 granules around it in one host-memory import (32 MiB; hitch study 10.11): each import holds
@@ -338,7 +340,7 @@ void BufferCache::MapTimeWorker() {
 				const size_t   first = granule / span * span;
 				size_t         count = 0;
 				const uint64_t sstart = static_cast<uint64_t>(first) * FallbackChunkBytes;
-				const uint64_t sbytes = std::min<uint64_t>(span * FallbackChunkBytes, total - sstart) & ~uint64_t {0xfff};
+				const uint64_t sbytes = sstart < total ? (std::min<uint64_t>(span * FallbackChunkBytes, total - sstart) & ~uint64_t {0xfff}) : 0u;
 				const bool     perf_on = Common::EnvRead::PerfLines();
 				const auto     t0     = perf_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 				const auto     memory = sbytes == 0 || !Buffer::CanImportGuestMemory(m_graphics, base + sstart, sbytes)
@@ -381,7 +383,7 @@ void BufferCache::MapTimeWorker() {
 				// the span could not be imported: the granule alone, as without the switch
 			}
 			const uint64_t start   = static_cast<uint64_t>(granule) * FallbackChunkBytes;
-			const uint64_t bytes   = std::min(FallbackChunkBytes, total - start) & ~uint64_t {0xfff};
+			const uint64_t bytes   = start < total ? (std::min(FallbackChunkBytes, total - start) & ~uint64_t {0xfff}) : 0u;
 			const bool     perf_on = Common::EnvRead::PerfLines();
 			const auto     t0      = perf_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 			bool           failed  = bytes == 0 || !Buffer::CanImportGuestMemory(m_graphics, base + start, bytes);
@@ -401,7 +403,7 @@ void BufferCache::MapTimeWorker() {
 			continue;
 		}
 		const uint64_t start  = static_cast<uint64_t>(piece) * MapTimeImportBytes;
-		const uint64_t bytes  = std::min(MapTimeImportBytes, total - start) & ~uint64_t {0xfff};
+		const uint64_t bytes  = start < total ? (std::min(MapTimeImportBytes, total - start) & ~uint64_t {0xfff}) : 0u;
 		const bool     perf_on = Common::EnvRead::PerfLines();
 		const auto     t0     = perf_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 		const auto     memory = bytes == 0 ? vk::DeviceMemory {} : Buffer::ImportGuestMemory(m_graphics, base + start, bytes);
