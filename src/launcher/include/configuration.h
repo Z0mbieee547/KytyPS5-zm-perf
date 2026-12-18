@@ -125,7 +125,6 @@ public:
 	int                    dlss_fg_multiplier          = 2;
 	bool                   dlss_sr_enabled             = false;
 	QString                dlss_sr_mode                = QStringLiteral("quality");
-	QString                render_resolution           = QStringLiteral("1080p");
 	QString                streamline_dir;
 	bool                   wave32_compute_enabled      = false;
 	bool                   gpl_enabled                 = false;
@@ -179,7 +178,6 @@ public:
 		dlss_fg_multiplier          = other.dlss_fg_multiplier;
 		dlss_sr_enabled             = other.dlss_sr_enabled;
 		dlss_sr_mode                = other.dlss_sr_mode;
-		render_resolution           = other.render_resolution;
 		streamline_dir              = other.streamline_dir;
 		wave32_compute_enabled      = other.wave32_compute_enabled;
 		gpl_enabled                 = other.gpl_enabled;
@@ -246,7 +244,6 @@ public:
 		KYTY_CFG_SET(dlss_fg_multiplier);
 		KYTY_CFG_SET(dlss_sr_enabled);
 		KYTY_CFG_SET(dlss_sr_mode);
-		KYTY_CFG_SET(render_resolution);
 		KYTY_CFG_SET(streamline_dir);
 		KYTY_CFG_SET(wave32_compute_enabled);
 		KYTY_CFG_SET(gpl_enabled);
@@ -311,7 +308,6 @@ public:
 		KYTY_CFG_GET(dlss_fg_multiplier);
 		KYTY_CFG_GET(dlss_sr_enabled);
 		KYTY_CFG_GET(dlss_sr_mode);
-		KYTY_CFG_GET(render_resolution);
 		KYTY_CFG_GET(streamline_dir);
 		KYTY_CFG_GET(wave32_compute_enabled);
 		KYTY_CFG_GET(gpl_enabled);
