@@ -585,6 +585,123 @@ static QJsonObject ModsCatalog(const QString& title_id, const QString& game_vers
 // The mods that are on until the player turns them off ("default": true in the catalog) go into a new patch plan when
 // the game has none yet and its version is the catalog's (3.11.2026: "Render at 1080p" - cutscenes at up to 4K were the
 // slowest part of the game, and not every player reads the Mods page).
+struct DlssRenderTarget { uint32_t w; uint32_t h; };
+
+static DlssRenderTarget ScreenResolutionDims(Configuration::Resolution res) {
+	switch (res) {
+		case Configuration::Resolution::R1280X720:  return {1280u, 720u};
+		case Configuration::Resolution::R2560X1440: return {2560u, 1440u};
+		case Configuration::Resolution::R3840X2160: return {3840u, 2160u};
+		case Configuration::Resolution::R1920X1080:
+		default:                                   return {1920u, 1080u};
+	}
+}
+
+static DlssRenderTarget DlssRenderSize(Configuration::Resolution res, const QString& mode) {
+	const QString m = mode.trimmed().toLower();
+	switch (res) {
+		case Configuration::Resolution::R3840X2160:
+			if (m == QLatin1String("dlaa"))        return {3840u, 2160u};
+			if (m == QLatin1String("balanced"))    return {2240u, 1260u};
+			if (m == QLatin1String("performance")) return {1920u, 1080u};
+			return {2560u, 1440u};
+		case Configuration::Resolution::R2560X1440:
+			if (m == QLatin1String("dlaa"))        return {2560u, 1440u};
+			if (m == QLatin1String("balanced"))    return {1488u, 836u};
+			if (m == QLatin1String("performance")) return {1280u, 720u};
+			return {1712u, 960u};
+		case Configuration::Resolution::R1280X720:
+			if (m == QLatin1String("dlaa"))        return {1280u, 720u};
+			if (m == QLatin1String("balanced"))    return {744u, 420u};
+			if (m == QLatin1String("performance")) return {640u, 360u};
+			return {856u, 480u};
+		case Configuration::Resolution::R1920X1080:
+		default:
+			if (m == QLatin1String("dlaa"))        return {1920u, 1080u};
+			if (m == QLatin1String("balanced"))    return {1120u, 632u};
+			if (m == QLatin1String("performance")) return {960u, 540u};
+			return {1280u, 720u};
+	}
+}
+
+static QString DlssModeLabel(const QString& mode) {
+	const QString m = mode.trimmed().toLower();
+	if (m == QLatin1String("dlaa"))        return QStringLiteral("DLAA");
+	if (m == QLatin1String("balanced"))    return QStringLiteral("Balanced");
+	if (m == QLatin1String("performance")) return QStringLiteral("Performance");
+	return QStringLiteral("Quality");
+}
+
+static QString FormatDlssSrModeNote(const Configuration& info) {
+	if (!info.dlss_sr_enabled) {
+		return QStringLiteral("Enable DLSS Super Resolution to automatically set internal render resolution by preset (Quality 67%, Balanced 58%, Performance 50%, DLAA 100%).");
+	}
+	const auto scr = ScreenResolutionDims(info.screen_resolution);
+	const auto cur = DlssRenderSize(info.screen_resolution, info.dlss_sr_mode);
+	const auto q   = DlssRenderSize(info.screen_resolution, QStringLiteral("quality"));
+	const auto b   = DlssRenderSize(info.screen_resolution, QStringLiteral("balanced"));
+	const auto p   = DlssRenderSize(info.screen_resolution, QStringLiteral("performance"));
+	return QStringLiteral("Active: %1 \u2192 renders at %2\u00d7%3, upscaled to %4\u00d7%5.\n"
+	                      "At %4\u00d7%5: Quality = %6\u00d7%7 (67%) \u00b7 Balanced = %8\u00d7%9 (58%) \u00b7 Performance = %10\u00d7%11 (50%) \u00b7 DLAA = %4\u00d7%5 (100%).")
+	    .arg(DlssModeLabel(info.dlss_sr_mode))
+	    .arg(cur.w).arg(cur.h).arg(scr.w).arg(scr.h)
+	    .arg(q.w).arg(q.h).arg(b.w).arg(b.h).arg(p.w).arg(p.h);
+}
+
+static bool IsManagedRenderResPatch(const QString& name) {
+	return name.startsWith(QLatin1String("Render 1080p")) || name.startsWith(QLatin1String("Render 900p")) ||
+	       name.startsWith(QLatin1String("Render 720p")) || name.startsWith(QLatin1String("DLSS SR Render "));
+}
+
+static QString EncodeLeU32PairHex(uint32_t w, uint32_t h) {
+	const unsigned char b[8] {
+	    static_cast<unsigned char>(w & 0xffu), static_cast<unsigned char>((w >> 8) & 0xffu),
+	    static_cast<unsigned char>((w >> 16) & 0xffu), static_cast<unsigned char>((w >> 24) & 0xffu),
+	    static_cast<unsigned char>(h & 0xffu), static_cast<unsigned char>((h >> 8) & 0xffu),
+	    static_cast<unsigned char>((h >> 16) & 0xffu), static_cast<unsigned char>((h >> 24) & 0xffu)};
+	return QString::fromLatin1(QByteArray(reinterpret_cast<const char*>(b), 8).toHex());
+}
+
+static QJsonObject BuildDlssRenderResMod(const Configuration& info) {
+	if (!info.dlss_sr_enabled) return {};
+	if (info.title_id.trimmed().toUpper() != QLatin1String("PPSA26344")) return {};
+	if (!info.gameVersion.isEmpty() && info.gameVersion != QLatin1String("02.002.000")) return {};
+	const auto r = DlssRenderSize(info.screen_resolution, info.dlss_sr_mode);
+	QJsonArray mem;
+	mem.append(QJsonObject {{QStringLiteral("offset"), QStringLiteral("0x00ee01ec")},
+	                        {QStringLiteral("off"), QStringLiteral("8b8b10ee3200")},
+	                        {QStringLiteral("on"), QStringLiteral("b90f00000090")}});
+	if (r.w != 1920u || r.h != 1080u) {
+		mem.append(QJsonObject {{QStringLiteral("offset"), QStringLiteral("0x01bf8208")},
+		                        {QStringLiteral("off"), QStringLiteral("8007000038040000")},
+		                        {QStringLiteral("on"), EncodeLeU32PairHex(r.w, r.h)}});
+	}
+	return QJsonObject {{QStringLiteral("name"), QStringLiteral("DLSS SR Render %1x%2 (%3)").arg(r.w).arg(r.h).arg(DlssModeLabel(info.dlss_sr_mode))},
+	                    {QStringLiteral("enabled"), true},
+	                    {QStringLiteral("memory"), mem}};
+}
+
+static void SyncDlssRenderResolutionPatch(const Configuration& info) {
+	const QString tid = info.title_id.trimmed().toUpper();
+	if (tid.isEmpty()) return;
+	const auto path = Cheats::PlanPath(tid);
+	if (path.isEmpty()) return;
+	QByteArray existing;
+	if (QFile f(path); f.open(QIODevice::ReadOnly)) existing = f.readAll();
+	const QJsonObject dlss_mod = BuildDlssRenderResMod(info);
+	if (existing.isEmpty() && dlss_mod.isEmpty()) return;
+	QJsonObject root = existing.isEmpty() ? QJsonObject {} : QJsonDocument::fromJson(existing).object();
+	QJsonArray  mods;
+	for (const auto& v: root.value(QStringLiteral("mods")).toArray()) {
+		if (!IsManagedRenderResPatch(v.toObject().value(QStringLiteral("name")).toString())) mods.append(v);
+	}
+	if (!dlss_mod.isEmpty()) mods.append(dlss_mod);
+	root.insert(QStringLiteral("id"), tid);
+	if (!root.contains(QStringLiteral("version"))) root.insert(QStringLiteral("version"), info.gameVersion.isEmpty() ? QStringLiteral("02.002.000") : info.gameVersion);
+	if (!root.contains(QStringLiteral("process"))) root.insert(QStringLiteral("process"), QStringLiteral("eboot.bin"));
+	root.insert(QStringLiteral("mods"), mods);
+	(void)Cheats::SaveDocument(path, QJsonDocument(root), existing);
+}
 static void WriteDefaultMods(const QString& title_id, const QString& game_version) {
 	const auto path = Cheats::PlanPath(title_id);
 	if (path.isEmpty() || QFileInfo::exists(path)) return;
@@ -709,11 +826,7 @@ void MainDialogPrivate::SaveModsPlan() {
 		catalog_names.insert(name);
 		const auto grp = mod.value(QStringLiteral("group")).toString();
 		bool       on  = false;
-		if (grp == QLatin1String("render_resolution")) {
-			const auto* cfg = m_ui->widget->EditableConfiguration();
-			const auto  rk  = (cfg != nullptr && !cfg->render_resolution.isEmpty()) ? cfg->render_resolution : QStringLiteral("1080p");
-			on              = (mod.value(QStringLiteral("render_key")).toString() == rk);
-		} else if (m_mod_toggles.contains(name)) {
+		if (m_mod_toggles.contains(name)) {
 			on = m_mod_toggles.value(name)->isChecked();
 		} else {
 			on = (m_mods_ladder != nullptr && m_mods_ladder->currentData().toString() == name);
@@ -725,9 +838,13 @@ void MainDialogPrivate::SaveModsPlan() {
 			mods.append(entry);
 		}
 	}
-	// Entries the catalog does not know (cheats from the Patches dialog) are kept as they are.
+	// Entries the catalog does not know (cheats from the Patches dialog) are kept as they are (except managed render-res patches).
 	for (const auto& value: QJsonDocument::fromJson(m_mods_plan_data).object().value(QStringLiteral("mods")).toArray()) {
-		if (!catalog_names.contains(value.toObject().value(QStringLiteral("name")).toString())) mods.append(value);
+		const auto n = value.toObject().value(QStringLiteral("name")).toString();
+		if (!catalog_names.contains(n) && !IsManagedRenderResPatch(n)) mods.append(value);
+	}
+	if (const auto* cfg = m_ui->widget->EditableConfiguration(); cfg != nullptr) {
+		if (const auto dlss_mod = BuildDlssRenderResMod(*cfg); !dlss_mod.isEmpty()) mods.append(dlss_mod);
 	}
 	const QJsonDocument document(QJsonObject {{QStringLiteral("id"), m_mods_title},
 	                                          {QStringLiteral("version"), m_mods_catalog.value(QStringLiteral("version"))},
@@ -1160,7 +1277,6 @@ void MainDialogPrivate::LoadSettingsPages() {
 	m_ui->graphics_eyebrow->setText(eyebrow.toUpper());
 
 	const QSignalBlocker block_resolution(m_ui->display_resolution);
-	const QSignalBlocker block_render_res(m_ui->display_render_resolution);
 	const QSignalBlocker block_dlss_sr(m_ui->display_dlss_sr);
 	const QSignalBlocker block_dlss_sr_mode(m_ui->display_dlss_sr_mode);
 	const QSignalBlocker block_fullscreen(m_ui->display_fullscreen);
@@ -1189,13 +1305,6 @@ void MainDialogPrivate::LoadSettingsPages() {
 		m_ui->display_resolution->addItem(QString(resolution).replace(QLatin1Char('x'), QChar(0x00D7)), resolution);
 	}
 	m_ui->display_resolution->setCurrentIndex(m_ui->display_resolution->findData(EnumToText(info->screen_resolution)));
-	m_ui->display_render_resolution->clear();
-	m_ui->display_render_resolution->addItem(tr("Dynamic (Game Default)"), QStringLiteral("dynamic"));
-	m_ui->display_render_resolution->addItem(tr("1080p (1920\u00d71080)"), QStringLiteral("1080p"));
-	m_ui->display_render_resolution->addItem(tr("900p (1600\u00d7900)"), QStringLiteral("900p"));
-	m_ui->display_render_resolution->addItem(tr("720p (1280\u00d7720)"), QStringLiteral("720p"));
-	const int rr_idx = m_ui->display_render_resolution->findData(info->render_resolution);
-	m_ui->display_render_resolution->setCurrentIndex(rr_idx >= 0 ? rr_idx : 1);
 	m_ui->display_dlss_sr->setChecked(info->dlss_sr_enabled);
 	m_ui->display_dlss_sr_mode->clear();
 	m_ui->display_dlss_sr_mode->addItem(tr("Quality"), QStringLiteral("quality"));
@@ -1205,6 +1314,7 @@ void MainDialogPrivate::LoadSettingsPages() {
 	const int sr_idx = m_ui->display_dlss_sr_mode->findData(info->dlss_sr_mode);
 	m_ui->display_dlss_sr_mode->setCurrentIndex(sr_idx >= 0 ? sr_idx : 0);
 	m_ui->display_dlss_sr_mode->setEnabled(info->dlss_sr_enabled);
+	m_ui->row_dlss_sr_mode_description->setText(FormatDlssSrModeNote(*info));
 	m_ui->display_fullscreen->setChecked(info->fullscreen_enabled);
 	m_ui->display_present->clear();
 	m_ui->display_present->addItems(EnumToList<Configuration::PresentMode>());
@@ -1310,26 +1420,29 @@ void MainDialogPrivate::ConnectSettingsPages() {
 		change(*m_ui->widget->EditableConfiguration());
 		m_ui->widget->CommitSettings();
 	};
-	connect(m_ui->display_resolution, &QComboBox::activated, this, [this, apply](int) {
+	auto refresh_dlss_sr = [this]() {
+		if (const auto* cfg = m_ui->widget->EditableConfiguration(); cfg != nullptr) {
+			m_ui->row_dlss_sr_mode_description->setText(FormatDlssSrModeNote(*cfg));
+			SyncDlssRenderResolutionPatch(*cfg);
+		}
+	};
+	connect(m_ui->display_resolution, &QComboBox::activated, this, [this, apply, refresh_dlss_sr](int) {
 		apply([this](Configuration& info) {
 			info.screen_resolution =
 			    TextToEnum<Configuration::Resolution>(m_ui->display_resolution->currentData().toString());
 		});
+		refresh_dlss_sr();
 	});
-	connect(m_ui->display_render_resolution, &QComboBox::activated, this, [this, apply](int) {
-		apply([this](Configuration& info) {
-			info.render_resolution = m_ui->display_render_resolution->currentData().toString();
-		});
-		SaveModsPlan();
-	});
-	connect(m_ui->display_dlss_sr, &QCheckBox::toggled, this, [this, apply](bool checked) {
+	connect(m_ui->display_dlss_sr, &QCheckBox::toggled, this, [this, apply, refresh_dlss_sr](bool checked) {
 		m_ui->display_dlss_sr_mode->setEnabled(checked);
 		apply([checked](Configuration& info) { info.dlss_sr_enabled = checked; });
+		refresh_dlss_sr();
 	});
-	connect(m_ui->display_dlss_sr_mode, &QComboBox::activated, this, [this, apply](int) {
+	connect(m_ui->display_dlss_sr_mode, &QComboBox::activated, this, [this, apply, refresh_dlss_sr](int) {
 		apply([this](Configuration& info) {
 			info.dlss_sr_mode = m_ui->display_dlss_sr_mode->currentData().toString();
 		});
+		refresh_dlss_sr();
 	});
 	connect(m_ui->display_fullscreen, &QCheckBox::toggled, this,
 	        [apply](bool checked) { apply([checked](Configuration& info) { info.fullscreen_enabled = checked; }); });
@@ -1910,6 +2023,7 @@ static QStringList CreateEmulatorArgs(const Configuration& info) {
 	args << "--game" << game;
 
 	WriteDefaultMods(info.title_id, info.gameVersion);
+	SyncDlssRenderResolutionPatch(info);
 	const auto patch_plan = Cheats::PlanPath(info.title_id);
 	if (QFileInfo::exists(patch_plan)) {
 		args << "--game-patch" << patch_plan;
