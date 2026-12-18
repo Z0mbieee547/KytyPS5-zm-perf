@@ -597,55 +597,36 @@ static DlssRenderTarget ScreenResolutionDims(Configuration::Resolution res) {
 	}
 }
 
-static DlssRenderTarget DlssRenderSize(Configuration::Resolution res, const QString& mode) {
+// Ghost of Yotei always allocates its internal FSR3/DLSS upscale output at 3840x2160 (4K),
+// so DLSS render resolutions must match standard NVIDIA ratios against 3840x2160 (avoiding 3x pixelation).
+static DlssRenderTarget DlssRenderSize(Configuration::Resolution /*res*/, const QString& mode) {
 	const QString m = mode.trimmed().toLower();
-	switch (res) {
-		case Configuration::Resolution::R3840X2160:
-			if (m == QLatin1String("dlaa"))        return {3840u, 2160u};
-			if (m == QLatin1String("balanced"))    return {2240u, 1260u};
-			if (m == QLatin1String("performance")) return {1920u, 1080u};
-			return {2560u, 1440u};
-		case Configuration::Resolution::R2560X1440:
-			if (m == QLatin1String("dlaa"))        return {2560u, 1440u};
-			if (m == QLatin1String("balanced"))    return {1488u, 836u};
-			if (m == QLatin1String("performance")) return {1280u, 720u};
-			return {1712u, 960u};
-		case Configuration::Resolution::R1280X720:
-			if (m == QLatin1String("dlaa"))        return {1280u, 720u};
-			if (m == QLatin1String("balanced"))    return {744u, 420u};
-			if (m == QLatin1String("performance")) return {640u, 360u};
-			return {856u, 480u};
-		case Configuration::Resolution::R1920X1080:
-		default:
-			if (m == QLatin1String("dlaa"))        return {1920u, 1080u};
-			if (m == QLatin1String("balanced"))    return {1120u, 632u};
-			if (m == QLatin1String("performance")) return {960u, 540u};
-			return {1280u, 720u};
-	}
+	if (m == QLatin1String("dlaa"))              return {3840u, 2160u};
+	if (m == QLatin1String("balanced"))          return {2240u, 1260u};
+	if (m == QLatin1String("performance"))       return {1920u, 1080u};
+	if (m == QLatin1String("ultra_performance")) return {1280u, 720u};
+	return {2560u, 1440u}; // quality (67% of 4K)
 }
 
 static QString DlssModeLabel(const QString& mode) {
 	const QString m = mode.trimmed().toLower();
-	if (m == QLatin1String("dlaa"))        return QStringLiteral("DLAA");
-	if (m == QLatin1String("balanced"))    return QStringLiteral("Balanced");
-	if (m == QLatin1String("performance")) return QStringLiteral("Performance");
+	if (m == QLatin1String("dlaa"))              return QStringLiteral("DLAA");
+	if (m == QLatin1String("balanced"))          return QStringLiteral("Balanced");
+	if (m == QLatin1String("performance"))       return QStringLiteral("Performance");
+	if (m == QLatin1String("ultra_performance")) return QStringLiteral("Ultra Performance");
 	return QStringLiteral("Quality");
 }
 
 static QString FormatDlssSrModeNote(const Configuration& info) {
 	if (!info.dlss_sr_enabled) {
-		return QStringLiteral("Enable DLSS Super Resolution to automatically set internal render resolution by preset (Quality 67%, Balanced 58%, Performance 50%, DLAA 100%).");
+		return QStringLiteral("Enable DLSS Super Resolution to automatically set internal render resolution by preset (Performance 1080p recommended for best FPS + sharp 4K upscale).");
 	}
 	const auto scr = ScreenResolutionDims(info.screen_resolution);
 	const auto cur = DlssRenderSize(info.screen_resolution, info.dlss_sr_mode);
-	const auto q   = DlssRenderSize(info.screen_resolution, QStringLiteral("quality"));
-	const auto b   = DlssRenderSize(info.screen_resolution, QStringLiteral("balanced"));
-	const auto p   = DlssRenderSize(info.screen_resolution, QStringLiteral("performance"));
-	return QStringLiteral("Active: %1 \u2192 renders at %2\u00d7%3, upscaled to %4\u00d7%5.\n"
-	                      "At %4\u00d7%5: Quality = %6\u00d7%7 (67%) \u00b7 Balanced = %8\u00d7%9 (58%) \u00b7 Performance = %10\u00d7%11 (50%) \u00b7 DLAA = %4\u00d7%5 (100%).")
+	return QStringLiteral("Active: %1 \u2192 renders at %2\u00d7%3, DLSS upscales to 3840\u00d72160 (displayed at %4\u00d7%5).\n"
+	                      "Presets: Quality = 2560\u00d71440 (67%) \u00b7 Balanced = 2240\u00d71260 (58%) \u00b7 Performance = 1920\u00d71080 (50%, recommended) \u00b7 Ultra Perf = 1280\u00d7720 (33%) \u00b7 DLAA = 3840\u00d72160 (100%).")
 	    .arg(DlssModeLabel(info.dlss_sr_mode))
-	    .arg(cur.w).arg(cur.h).arg(scr.w).arg(scr.h)
-	    .arg(q.w).arg(q.h).arg(b.w).arg(b.h).arg(p.w).arg(p.h);
+	    .arg(cur.w).arg(cur.h).arg(scr.w).arg(scr.h);
 }
 
 static bool IsManagedRenderResPatch(const QString& name) {
@@ -1309,7 +1290,8 @@ void MainDialogPrivate::LoadSettingsPages() {
 	m_ui->display_dlss_sr_mode->clear();
 	m_ui->display_dlss_sr_mode->addItem(tr("Quality"), QStringLiteral("quality"));
 	m_ui->display_dlss_sr_mode->addItem(tr("Balanced"), QStringLiteral("balanced"));
-	m_ui->display_dlss_sr_mode->addItem(tr("Performance"), QStringLiteral("performance"));
+	m_ui->display_dlss_sr_mode->addItem(tr("Performance (1080p, recommended)"), QStringLiteral("performance"));
+	m_ui->display_dlss_sr_mode->addItem(tr("Ultra Performance (720p)"), QStringLiteral("ultra_performance"));
 	m_ui->display_dlss_sr_mode->addItem(tr("DLAA (Native AA)"), QStringLiteral("dlaa"));
 	const int sr_idx = m_ui->display_dlss_sr_mode->findData(info->dlss_sr_mode);
 	m_ui->display_dlss_sr_mode->setCurrentIndex(sr_idx >= 0 ? sr_idx : 0);

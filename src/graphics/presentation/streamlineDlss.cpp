@@ -448,6 +448,23 @@ uint32_t ParseSrModeEnv() {
 	return kDlssModeMaxQuality;
 }
 
+// DLSS SR preset selector: default to Preset E (5, fast CNN ~2-3x faster than 4K Transformer Preset K).
+// Override with KYTY_DLSS_SR_PRESET=K|M|J|E|default.
+uint32_t ParseSrPresetEnv() {
+	static const uint32_t cached = []() -> uint32_t {
+		const char* v = std::getenv("KYTY_DLSS_SR_PRESET");
+		if (v == nullptr || v[0] == '\0') return 5u; // ePresetE (CNN: fast 4K upscale, crisp visuals)
+		std::string m(v);
+		for (char& c: m) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+		if (m == "default" || m == "0") return 0u;
+		if (m == "k" || m == "11") return 11u;
+		if (m == "m" || m == "13") return 13u;
+		if (m == "j" || m == "10") return 10u;
+		if (m == "l" || m == "12") return 12u;
+		return 5u;
+	}();
+	return cached;
+}
 const char* SrModeToString(uint32_t m) {
 	switch (m) {
 		case kDlssModeMaxPerformance: return "Performance";
@@ -863,24 +880,38 @@ bool TryEvaluateDlssSr(vk::CommandBuffer cmd, const SceneAttachment& color_out,
 	const uint32_t out_h = std::min(cb.upscale_h, color_out.height);
 	if (ren_w == 0u || ren_h == 0u || out_w == 0u || out_h == 0u) return false;
 
-	uint32_t mode = g_sl.sr_mode;
+	const float scale = static_cast<float>(ren_w) / static_cast<float>(out_w);
+	uint32_t    mode  = g_sl.sr_mode;
 	if (ren_w == out_w && ren_h == out_h) {
 		mode = kDlssModeDLAA;
-	} else if (mode == kDlssModeDLAA) {
+	} else if (scale < 0.40f) {
+		mode = kDlssModeUltraPerformance;
+	} else if (scale <= 0.54f) {
+		mode = kDlssModeMaxPerformance;
+	} else if (scale <= 0.63f) {
+		mode = kDlssModeBalanced;
+	} else {
 		mode = kDlssModeMaxQuality;
-		if (!g_sl.sr_logged_dlaa_drs) {
-			g_sl.sr_logged_dlaa_drs = true;
-			std::fprintf(stderr, "DLSS_SR: render=%ux%u != upscale=%ux%u; using Quality mode for non-native DRS frames\n", ren_w, ren_h, out_w, out_h);
-		}
+	}
+	if (mode != g_sl.sr_mode && !g_sl.sr_logged_dlaa_drs) {
+		g_sl.sr_logged_dlaa_drs = true;
+		std::fprintf(stderr, "DLSS_SR: render=%ux%u upscale=%ux%u (%.0f%%); matched mode %s -> %s\n",
+		             ren_w, ren_h, out_w, out_h, scale * 100.0f, SrModeToString(g_sl.sr_mode), SrModeToString(mode));
 	}
 
+	const uint32_t   sr_preset = ParseSrPresetEnv();
 	SlViewportHandle vp {};
 	SlDlssOptions    opts {};
-	opts.mode            = mode;
-	opts.outputWidth     = out_w;
-	opts.outputHeight    = out_h;
-	opts.colorBuffersHDR = IsHdrColorVkFormat(color_in.format) ? kSlTrue : kSlFalse;
-	opts.useAutoExposure = (exposure.image == nullptr || exposure.view == nullptr) ? kSlTrue : kSlFalse;
+	opts.mode                   = mode;
+	opts.outputWidth            = out_w;
+	opts.outputHeight           = out_h;
+	opts.colorBuffersHDR        = IsHdrColorVkFormat(color_in.format) ? kSlTrue : kSlFalse;
+	opts.dlaaPreset             = sr_preset;
+	opts.qualityPreset          = sr_preset;
+	opts.balancedPreset         = sr_preset;
+	opts.performancePreset      = sr_preset;
+	opts.ultraPerformancePreset = sr_preset;
+	opts.useAutoExposure        = (exposure.image == nullptr || exposure.view == nullptr) ? kSlTrue : kSlFalse;
 
 	struct DlssSrEvalPacket {
 		VkCommandBuffer             cmd       = VK_NULL_HANDLE;
@@ -979,10 +1010,14 @@ bool TryEvaluateDlssSr(vk::CommandBuffer cmd, const SceneAttachment& color_out,
 	add_local(mvec,      kBufMotionVectors,      ren_w, ren_h);
 	if (exposure.image != nullptr && exposure.view != nullptr) add_local(exposure, kBufExposure, exposure.width, exposure.height);
 
+	constexpr vk::PipelineStageFlags kSrStages =
+	    vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eFragmentShader |
+	    vk::PipelineStageFlagBits::eColorAttachmentOutput | vk::PipelineStageFlagBits::eEarlyFragmentTests |
+	    vk::PipelineStageFlagBits::eLateFragmentTests | vk::PipelineStageFlagBits::eTransfer;
 	vk::MemoryBarrier pre_b {};
 	pre_b.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
 	pre_b.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
-	cmd.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer, {}, 1, &pre_b, 0, nullptr, 0, nullptr);
+	cmd.pipelineBarrier(kSrStages, vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer, {}, 1, &pre_b, 0, nullptr, 0, nullptr);
 
 	if (void* out = CommandRecorder::ReserveCall(cmd, sizeof(DlssSrEvalPacket)); out != nullptr) {
 		std::memcpy(out, &pkt, sizeof(DlssSrEvalPacket));
@@ -994,7 +1029,7 @@ bool TryEvaluateDlssSr(vk::CommandBuffer cmd, const SceneAttachment& color_out,
 	vk::MemoryBarrier post_b {};
 	post_b.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
 	post_b.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
-	cmd.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eAllCommands, {}, 1, &post_b, 0, nullptr, 0, nullptr);
+	cmd.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer, kSrStages, {}, 1, &post_b, 0, nullptr, 0, nullptr);
 
 	const int32_t eval_res = 0;
 	if (eval_res != 0) {
@@ -1008,13 +1043,13 @@ bool TryEvaluateDlssSr(vk::CommandBuffer cmd, const SceneAttachment& color_out,
 	{ std::scoped_lock lock(g_sl.inputs_mutex); ++g_sl.sr_evals; }
 	if (!g_sl.sr_logged_inputs) {
 		g_sl.sr_logged_inputs = true;
-		std::fprintf(stderr, "DLSS_SR inputs: render=%ux%u upscale=%ux%u col_in=%ux%u(fmt=%u,lay=%u) col_out=%ux%u(fmt=%u,lay=%u) dep=%ux%u(fmt=%u) mv=%ux%u(fmt=%u) exp=%d jitter=(%.3f,%.3f) mv_scale=(%.5f,%.5f) mode=%s\n",
+		std::fprintf(stderr, "DLSS_SR inputs: render=%ux%u upscale=%ux%u col_in=%ux%u(fmt=%u,lay=%u) col_out=%ux%u(fmt=%u,lay=%u) dep=%ux%u(fmt=%u) mv=%ux%u(fmt=%u) exp=%d jitter=(%.3f,%.3f) mv_scale=(%.5f,%.5f) mode=%s preset=%u\n",
 		             ren_w, ren_h, out_w, out_h,
 		             color_in.width, color_in.height, static_cast<uint32_t>(color_in.format), static_cast<uint32_t>(color_in.layout),
 		             color_out.width, color_out.height, static_cast<uint32_t>(color_out.format), static_cast<uint32_t>(color_out.layout),
 		             depth.width, depth.height, static_cast<uint32_t>(depth.format),
 		             mvec.width, mvec.height, static_cast<uint32_t>(mvec.format),
-		             (exposure.image != nullptr) ? 1 : 0, cb.jitter[0], cb.jitter[1], cb.mvec_scale[0], cb.mvec_scale[1], SrModeToString(mode));
+		             (exposure.image != nullptr) ? 1 : 0, cb.jitter[0], cb.jitter[1], cb.mvec_scale[0], cb.mvec_scale[1], SrModeToString(mode), sr_preset);
 	}
 	return true;
 }
