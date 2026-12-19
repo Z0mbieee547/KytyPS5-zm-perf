@@ -122,6 +122,7 @@ public:
 	bool                   hide_cursor_enabled         = false;
 	bool                   readback_linear_images      = true; // v0.1.6: on by default (see ReadSettings)
 	bool                   dlss_fg_enabled             = false;
+	QString                frame_gen_mode              = QStringLiteral("off");
 	int                    dlss_fg_multiplier          = 2;
 	QString                render_resolution           = QStringLiteral("dynamic");
 	QString                graphics_preset             = QStringLiteral("medium");
@@ -180,6 +181,7 @@ public:
 		hide_cursor_enabled         = other.hide_cursor_enabled;
 		readback_linear_images      = other.readback_linear_images;
 		dlss_fg_enabled             = other.dlss_fg_enabled;
+		frame_gen_mode              = other.frame_gen_mode;
 		dlss_fg_multiplier          = other.dlss_fg_multiplier;
 		render_resolution           = other.render_resolution;
 		graphics_preset             = other.graphics_preset;
@@ -251,6 +253,7 @@ public:
 		KYTY_CFG_SET(hide_cursor_enabled);
 		KYTY_CFG_SET(readback_linear_images);
 		KYTY_CFG_SET(dlss_fg_enabled);
+		KYTY_CFG_SET(frame_gen_mode);
 		KYTY_CFG_SET(dlss_fg_multiplier);
 		KYTY_CFG_SET(render_resolution);
 		KYTY_CFG_SET(graphics_preset);
@@ -320,6 +323,9 @@ public:
 		KYTY_CFG_GET(hide_cursor_enabled);
 		KYTY_CFG_GET(readback_linear_images);
 		KYTY_CFG_GET(dlss_fg_enabled);
+		frame_gen_mode        = s->value("frame_gen_mode", QString()).toString().trimmed().toLower();
+		if (frame_gen_mode.isEmpty()) frame_gen_mode = dlss_fg_enabled ? QStringLiteral("dlss") : QStringLiteral("off");
+		dlss_fg_enabled       = (frame_gen_mode == QLatin1String("dlss"));
 		KYTY_CFG_GET(dlss_fg_multiplier);
 		KYTY_CFG_GET(render_resolution);
 		graphics_preset       = s->value("graphics_preset", graphics_preset).toString();

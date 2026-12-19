@@ -733,11 +733,18 @@ static int EstimateVramMib(const Configuration& info) {
 	const QString rt = info.rtgi_mode.trimmed().toLower();
 	if (rt == QLatin1String("on") || rt == QLatin1String("fast")) mb += 1100;
 	if (info.sun_shadows_enabled) mb += 350;
-	if (info.dlss_fg_enabled) {
+	const QString fg_mode = info.frame_gen_mode.trimmed().toLower();
+	const bool is_dlss_fg = (fg_mode == QLatin1String("dlss")) || (fg_mode.isEmpty() && info.dlss_fg_enabled);
+	const bool is_fsr_fg  = (fg_mode == QLatin1String("fsr"));
+	if (is_dlss_fg) {
 		if (info.screen_resolution == Configuration::Resolution::R3840X2160)      mb += 1200;
 		else if (info.screen_resolution == Configuration::Resolution::R2560X1440) mb += 700;
 		else                                                                      mb += 450;
 		if (info.dlss_fg_multiplier >= 3) mb += 100;
+	} else if (is_fsr_fg) {
+		if (info.screen_resolution == Configuration::Resolution::R3840X2160)      mb += 900;
+		else if (info.screen_resolution == Configuration::Resolution::R2560X1440) mb += 550;
+		else                                                                      mb += 350;
 	}
 	return mb;
 }
@@ -1358,7 +1365,7 @@ void MainDialogPrivate::LoadSettingsPages() {
 	const QSignalBlocker block_csm(m_ui->graphics_sun_shadows);
 	const QSignalBlocker block_aniso(m_ui->graphics_aniso);
 	const QSignalBlocker block_gpu(m_ui->graphics_gpu);
-	const QSignalBlocker block_dlss_fg(m_ui->graphics_dlss_fg);
+	const QSignalBlocker block_fg_mode(m_ui->graphics_frame_gen_mode);
 	const QSignalBlocker block_dlss_mult(m_ui->graphics_dlss_mult);
 	const QSignalBlocker block_reflex(m_ui->graphics_nvidia_reflex);
 	const QSignalBlocker block_zero_debug(m_ui->graphics_zero_debug);
@@ -1423,7 +1430,15 @@ void MainDialogPrivate::LoadSettingsPages() {
 	m_ui->graphics_aniso->addItem(tr("16x"), 16);
 	const int aniso_idx = m_ui->graphics_aniso->findData(info->anisotropic_filtering);
 	m_ui->graphics_aniso->setCurrentIndex(aniso_idx >= 0 ? aniso_idx : 2);
-	m_ui->graphics_dlss_fg->setChecked(info->dlss_fg_enabled);
+	QString fg_mode = info->frame_gen_mode.trimmed().toLower();
+	if (fg_mode.isEmpty()) fg_mode = info->dlss_fg_enabled ? QStringLiteral("dlss") : QStringLiteral("off");
+	const bool is_dlss_fg = (fg_mode == QLatin1String("dlss"));
+	m_ui->graphics_frame_gen_mode->clear();
+	m_ui->graphics_frame_gen_mode->addItem(tr("Off (Default)"), QStringLiteral("off"));
+	m_ui->graphics_frame_gen_mode->addItem(tr("NVIDIA DLSS FG (RTX 40/50)"), QStringLiteral("dlss"));
+	m_ui->graphics_frame_gen_mode->addItem(tr("AMD FSR FG (All GPUs)"), QStringLiteral("fsr"));
+	const int fg_idx = m_ui->graphics_frame_gen_mode->findData(fg_mode);
+	m_ui->graphics_frame_gen_mode->setCurrentIndex(fg_idx >= 0 ? fg_idx : 0);
 	if (m_ui->graphics_recommended_preset != nullptr && m_ui->graphics_recommended_preset->count() == 0) {
 		const QSignalBlocker block_preset(m_ui->graphics_recommended_preset);
 		m_ui->graphics_recommended_preset->addItem(tr("Normal (Safe)"), 0);
@@ -1436,15 +1451,16 @@ void MainDialogPrivate::LoadSettingsPages() {
 	m_ui->graphics_dlss_mult->addItem(tr("3x (RTX 50)"), 3);
 	m_ui->graphics_dlss_mult->addItem(tr("4x (RTX 50)"), 4);
 	m_ui->graphics_dlss_mult->setCurrentIndex(std::clamp(info->dlss_fg_multiplier, 2, 4) - 2);
-	m_ui->graphics_dlss_mult->setEnabled(info->dlss_fg_enabled);
+	m_ui->graphics_dlss_mult->setEnabled(is_dlss_fg);
+	m_ui->graphics_dlss_mult->setVisible(is_dlss_fg);
 	m_ui->graphics_nvidia_reflex->clear();
-	if (!info->dlss_fg_enabled) {
+	if (!is_dlss_fg) {
 		m_ui->graphics_nvidia_reflex->addItem(tr("Off (Default)"), QStringLiteral("off"));
 	}
 	m_ui->graphics_nvidia_reflex->addItem(tr("On"), QStringLiteral("on"));
 	m_ui->graphics_nvidia_reflex->addItem(tr("On + Boost"), QStringLiteral("boost"));
 	QString rfx_mode = info->nvidia_reflex.trimmed().toLower();
-	if (info->dlss_fg_enabled && (rfx_mode.isEmpty() || rfx_mode == QLatin1String("off"))) {
+	if (is_dlss_fg && (rfx_mode.isEmpty() || rfx_mode == QLatin1String("off"))) {
 		rfx_mode = QStringLiteral("boost");
 	}
 	const int rfx_idx = m_ui->graphics_nvidia_reflex->findData(rfx_mode);
@@ -1464,7 +1480,7 @@ void MainDialogPrivate::LoadSettingsPages() {
 	m_ui->advanced_ssd_temp_cache_dir->setText(info->ssd_temp_cache_dir);
 	m_ui->advanced_streamline_dir->setText(info->streamline_dir);
 
-	m_ui->graphics_dlss_fg->setToolTip(tr(
+	m_ui->graphics_frame_gen_mode->setToolTip(tr(
 	    "Uses NVIDIA AI to generate extra frames between rendered frames (RTX 40/50 GPUs).\n"
 	    "Performance: Greatly increases smoothness/display FPS (2x-4x) with minimal CPU cost,\n"
 	    "but adds slight input latency and uses extra VRAM. Best when native FPS >= ~35."));
@@ -1572,11 +1588,15 @@ void MainDialogPrivate::ConnectSettingsPages() {
 		apply([this](Configuration& info) { info.gpu_index = m_ui->graphics_gpu->currentData().toInt(); });
 		UpdateVramEstimate();
 	});
-	connect(m_ui->graphics_dlss_fg, &QCheckBox::toggled, this, [this, apply](bool checked) {
-		m_ui->graphics_dlss_mult->setEnabled(checked);
-		apply([checked](Configuration& info) {
-			info.dlss_fg_enabled = checked;
-			if (checked && (info.nvidia_reflex.trimmed().isEmpty() || info.nvidia_reflex.trimmed().toLower() == QLatin1String("off"))) {
+	connect(m_ui->graphics_frame_gen_mode, &QComboBox::activated, this, [this, apply](int) {
+		const QString mode = m_ui->graphics_frame_gen_mode->currentData().toString();
+		const bool is_dlss = (mode == QLatin1String("dlss"));
+		m_ui->graphics_dlss_mult->setEnabled(is_dlss);
+		m_ui->graphics_dlss_mult->setVisible(is_dlss);
+		apply([mode, is_dlss](Configuration& info) {
+			info.frame_gen_mode  = mode.isEmpty() ? QStringLiteral("off") : mode;
+			info.dlss_fg_enabled = is_dlss;
+			if (is_dlss && (info.nvidia_reflex.trimmed().isEmpty() || info.nvidia_reflex.trimmed().toLower() == QLatin1String("off"))) {
 				info.nvidia_reflex = QStringLiteral("boost");
 			}
 		});
@@ -1737,6 +1757,7 @@ void MainDialogPrivate::ApplyRecommendedSettings(bool silent) {
 	info->tessellation_enabled       = true;
 	info->readback_linear_images     = true;
 	info->dlss_fg_enabled            = supports_dlss_fg;
+	info->frame_gen_mode             = supports_dlss_fg ? QStringLiteral("dlss") : QStringLiteral("off");
 	info->dlss_fg_multiplier         = 2;
 	info->nvidia_reflex              = supports_dlss_fg ? QStringLiteral("boost") : QStringLiteral("off");
 	info->wave32_compute_enabled     = true;
@@ -2357,18 +2378,28 @@ QProcessEnvironment MainDialogPrivate::GameEnvironment(const Configuration& info
 	}
 	const int precompile_threads = g_precompile_threads > 0 ? g_precompile_threads : DefaultPrecompileThreads();
 	env.insert(QStringLiteral("KYTY_SHADER_PRECOMPILE_THREADS"), QString::number(precompile_threads));
-	if (info.dlss_fg_enabled) {
+	QString fg_env = info.frame_gen_mode.trimmed().toLower();
+	if (fg_env.isEmpty()) fg_env = info.dlss_fg_enabled ? QStringLiteral("dlss") : QStringLiteral("off");
+	const bool use_dlss_fg = (fg_env == QLatin1String("dlss"));
+	const bool use_fsr_fg  = (fg_env == QLatin1String("fsr"));
+	if (use_dlss_fg) {
 		env.insert(QStringLiteral("KYTY_DLSS_FG"), QStringLiteral("1"));
 		const int mult = std::clamp(info.dlss_fg_multiplier, 2, 4);
 		env.insert(QStringLiteral("KYTY_DLSS_FG_MULT"), QString::number(mult));
+		env.remove(QStringLiteral("KYTY_FSR_FG"));
+	} else if (use_fsr_fg) {
+		env.insert(QStringLiteral("KYTY_FSR_FG"), QStringLiteral("1"));
+		env.remove(QStringLiteral("KYTY_DLSS_FG"));
+		env.remove(QStringLiteral("KYTY_DLSS_FG_MULT"));
 	} else {
 		env.remove(QStringLiteral("KYTY_DLSS_FG"));
 		env.remove(QStringLiteral("KYTY_DLSS_FG_MULT"));
+		env.remove(QStringLiteral("KYTY_FSR_FG"));
 	}
 	env.remove(QStringLiteral("KYTY_DLSS_SR"));
 	env.remove(QStringLiteral("KYTY_DLSS_SR_MODE"));
 	env.remove(QStringLiteral("KYTY_VIDEOOUT_RESOLUTION"));
-	if (info.dlss_fg_enabled && !info.streamline_dir.trimmed().isEmpty()) {
+	if (use_dlss_fg && !info.streamline_dir.trimmed().isEmpty()) {
 		env.insert(QStringLiteral("KYTY_STREAMLINE_DIR"), info.streamline_dir.trimmed());
 	} else {
 		env.remove(QStringLiteral("KYTY_STREAMLINE_DIR"));
@@ -2400,7 +2431,7 @@ QProcessEnvironment MainDialogPrivate::GameEnvironment(const Configuration& info
 		env.remove(QStringLiteral("KYTY_RT_SKIP_AABBS"));
 	}
 	QString rfx_env = info.nvidia_reflex.trimmed().toLower();
-	if (info.dlss_fg_enabled && (rfx_env.isEmpty() || rfx_env == QLatin1String("off"))) rfx_env = QStringLiteral("boost");
+	if (use_dlss_fg && (rfx_env.isEmpty() || rfx_env == QLatin1String("off"))) rfx_env = QStringLiteral("boost");
 	if (rfx_env == QLatin1String("on") || rfx_env == QLatin1String("boost")) {
 		env.insert(QStringLiteral("KYTY_NVIDIA_REFLEX"), rfx_env);
 	} else {

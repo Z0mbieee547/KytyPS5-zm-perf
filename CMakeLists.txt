@@ -1038,7 +1038,8 @@ if (CLANG AND NOT KYTY_CLANG_CL)
 endif()
 # dlopen/dlsym/dladdr for RenderDoc.
 target_link_libraries(kyty_emulator ${CMAKE_DL_LIBS})
-target_include_directories(kyty_emulator PRIVATE ${inc_headers} ${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/tracy/server)
+target_include_directories(kyty_emulator PRIVATE
+	"${CMAKE_SOURCE_DIR}/3rdparty/fidelityfx" ${inc_headers} ${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/tracy/server)
 
 clang_tidy_check(kyty_emulator "" "${check_headers}" "${inc_headers}")
 
