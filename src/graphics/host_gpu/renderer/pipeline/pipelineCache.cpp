@@ -19,6 +19,7 @@
 #include "common/startupTrace.h"
 #include "common/tempSsdCache.h"
 #include "common/threads.h"
+#include <zstd.h>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -557,6 +558,137 @@ static uint64_t WriteFileChunked(Common::File& file, const uint8_t* data, uint64
 		if (written != piece) break;
 	}
 	return done;
+}
+
+static constexpr char   kDriverCacheZstdMagic[4]    = {'K', 'Z', 'S', 'T'};
+static constexpr size_t kDriverCacheZstdHeaderBytes = sizeof(kDriverCacheZstdMagic) + sizeof(uint64_t);
+
+// Transparent zstd compression for _PipelineCache/<title>.bin (enabled by default; KYTY_PIPELINE_CACHE_ZSTD=0 disables).
+static bool DriverCacheZstdEnabled() {
+	static const bool enabled = []() -> bool {
+		if (const char* v = std::getenv("KYTY_PIPELINE_CACHE_ZSTD"); v != nullptr && v[0] != '\0') {
+			return v[0] != '0' && v[0] != 'f' && v[0] != 'F' && v[0] != 'n' && v[0] != 'N';
+		}
+		return true;
+	}();
+	return enabled;
+}
+
+static bool DecompressDriverCacheZstd(const uint8_t* stored, size_t stored_size, std::vector<uint8_t>& out) {
+	if (stored_size < kDriverCacheZstdHeaderBytes ||
+	    std::memcmp(stored, kDriverCacheZstdMagic, sizeof(kDriverCacheZstdMagic)) != 0) {
+		return false;
+	}
+	uint64_t raw_size = 0;
+	std::memcpy(&raw_size, stored + sizeof(kDriverCacheZstdMagic), sizeof(raw_size));
+	if (raw_size == 0 || raw_size > (uint64_t {16} << 30u)) return false;
+	out.resize(static_cast<size_t>(raw_size));
+	ZSTD_DStream* dstream = ZSTD_createDStream();
+	if (dstream == nullptr) {
+		out.clear();
+		return false;
+	}
+	ZSTD_inBuffer  input  = {stored + kDriverCacheZstdHeaderBytes, stored_size - kDriverCacheZstdHeaderBytes, 0};
+	ZSTD_outBuffer output = {out.data(), out.size(), 0};
+	size_t         ret    = 0;
+	while (input.pos < input.size) {
+		ret = ZSTD_decompressStream(dstream, &output, &input);
+		if (ZSTD_isError(ret)) break;
+		if (ret == 0) break;
+		if (output.pos == output.size && input.pos < input.size) {
+			ret = 1; // unexpected extra input beyond declared raw_size
+			break;
+		}
+	}
+	ZSTD_freeDStream(dstream);
+	if (ZSTD_isError(ret) || ret != 0 || output.pos != out.size()) {
+		out.clear();
+		return false;
+	}
+	return true;
+}
+
+static bool WriteDriverCacheFile(const std::filesystem::path& path, const std::string& signature,
+                                 const uint8_t* payload_ptr, size_t payload_size, uint64_t payload_hash,
+                                 bool background, uint64_t& out_disk_bytes) {
+	out_disk_bytes = 0;
+	if (!Common::File::CreateDirectories(path.parent_path())) {
+		PipelineCacheLog("Vulkan pipeline cache: failed to create cache directory");
+		return false;
+	}
+	auto temp_path = path;
+	temp_path += ".tmp";
+	Common::File file;
+	if (!file.Create(temp_path)) return false;
+
+	uint32_t sig_written  = 0;
+	uint32_t hash_written = 0;
+	file.Write(signature.data(), static_cast<uint32_t>(signature.size()), &sig_written);
+	file.Write(&payload_hash, sizeof(payload_hash), &hash_written);
+	bool ok = (sig_written == signature.size() && hash_written == sizeof(payload_hash));
+	uint64_t total_written = static_cast<uint64_t>(sig_written) + static_cast<uint64_t>(hash_written);
+
+	if (ok && DriverCacheZstdEnabled()) {
+		const uint64_t raw_size    = static_cast<uint64_t>(payload_size);
+		uint32_t       hdr_written = 0;
+		uint8_t        hdr[kDriverCacheZstdHeaderBytes];
+		std::memcpy(hdr, kDriverCacheZstdMagic, sizeof(kDriverCacheZstdMagic));
+		std::memcpy(hdr + sizeof(kDriverCacheZstdMagic), &raw_size, sizeof(raw_size));
+		file.Write(hdr, static_cast<uint32_t>(sizeof(hdr)), &hdr_written);
+		ok = (hdr_written == sizeof(hdr));
+		total_written += hdr_written;
+
+		ZSTD_CCtx* cctx = ok ? ZSTD_createCCtx() : nullptr;
+		if (cctx == nullptr) {
+			ok = false;
+		} else {
+			(void)ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, 3);
+			(void)ZSTD_CCtx_setParameter(cctx, ZSTD_c_nbWorkers, 4);
+			std::vector<uint8_t> out_buf(size_t {4} << 20u); // 4 MiB streaming output buffer
+			size_t               offset = 0;
+			while (ok) {
+				const size_t       chunk     = std::min(payload_size - offset, size_t {16} << 20u);
+				const bool         last_part = (offset + chunk == payload_size);
+				const ZSTD_EndDirective mode = last_part ? ZSTD_e_end : ZSTD_e_continue;
+				ZSTD_inBuffer      input     = {payload_ptr + offset, chunk, 0};
+				bool               finished  = false;
+				do {
+					ZSTD_outBuffer output = {out_buf.data(), out_buf.size(), 0};
+					const size_t   rem    = ZSTD_compressStream2(cctx, &output, &input, mode);
+					if (ZSTD_isError(rem)) {
+						ok = false;
+						break;
+					}
+					if (output.pos > 0) {
+						const uint64_t w = WriteFileChunked(file, out_buf.data(), output.pos);
+						if (w != output.pos) {
+							ok = false;
+							break;
+						}
+						total_written += w;
+					}
+					finished = last_part ? (rem == 0) : (input.pos == input.size);
+				} while (!finished);
+				offset += chunk;
+				if (last_part) break;
+			}
+			ZSTD_freeCCtx(cctx);
+		}
+	} else if (ok) {
+		const uint64_t w = WriteFileChunked(file, payload_ptr, payload_size);
+		ok               = (w == payload_size);
+		total_written += w;
+	}
+
+	const bool flushed = ok && !file.IsInvalid() && (background || file.Flush());
+	file.Close();
+	if (!ok || !flushed || !Common::File::RenameFile(temp_path, path)) {
+		std::error_code ec;
+		std::filesystem::remove(temp_path, ec);
+		return false;
+	}
+	out_disk_bytes = total_written;
+	return true;
 }
 
 // The shader reuse: the one stage-input field the recompiler reads beyond the static key (the SPIR-V emitter
@@ -2215,25 +2347,42 @@ void PipelineCache::InitializeDriverCache() {
 		const auto   file_size = file.IsInvalid() ? 0 : file.Size();
 		const auto   signature = DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties());
 		if (file_size >= signature.size() + sizeof(uint64_t)) {
-			std::string cached_signature(signature.size(), '\0');
-			uint64_t    payload_hash = 0;
-			initial_data.resize(file_size - signature.size() - sizeof(payload_hash));
-			uint32_t signature_read = 0;
-			uint32_t hash_read      = 0;
+			std::string          cached_signature(signature.size(), '\0');
+			uint64_t             payload_hash = 0;
+			std::vector<uint8_t> stored_data(file_size - signature.size() - sizeof(payload_hash));
+			uint32_t             signature_read = 0;
+			uint32_t             hash_read      = 0;
 			file.Read(cached_signature.data(), static_cast<uint32_t>(cached_signature.size()),
 			          &signature_read);
 			file.Read(&payload_hash, sizeof(payload_hash), &hash_read);
-			const uint64_t payload_read = ReadFileChunked(file, initial_data.data(), initial_data.size());
+			const uint64_t payload_read = ReadFileChunked(file, stored_data.data(), stored_data.size());
 			file.Close();
-			read_ms                    = MillisecondsSince(load_begin);
+			read_ms = MillisecondsSince(load_begin);
+			bool header_ok = (signature_read == cached_signature.size() && hash_read == sizeof(payload_hash) &&
+			                  payload_read == stored_data.size() && cached_signature == signature);
+			if (header_ok) {
+				if (stored_data.size() >= kDriverCacheZstdHeaderBytes &&
+				    std::memcmp(stored_data.data(), kDriverCacheZstdMagic, sizeof(kDriverCacheZstdMagic)) == 0) {
+					const size_t disk_bytes = stored_data.size();
+					if (!DecompressDriverCacheZstd(stored_data.data(), stored_data.size(), initial_data)) {
+						header_ok = false;
+					} else {
+						PipelineCacheLog("Vulkan pipeline cache: decompressed {} -> {} bytes (zstd)",
+						                 disk_bytes, initial_data.size());
+					}
+					stored_data.clear();
+					stored_data.shrink_to_fit();
+				} else {
+					initial_data = std::move(stored_data);
+				}
+			}
 			const auto payload_matches = [&] {
 				const auto hash_begin = std::chrono::steady_clock::now();
 				const bool same       = XXH3_64bits(initial_data.data(), initial_data.size()) == payload_hash;
 				hash_ms               = MillisecondsSince(hash_begin);
 				return same;
 			};
-			if (signature_read != cached_signature.size() || hash_read != sizeof(payload_hash) ||
-			    payload_read != initial_data.size() || cached_signature != signature || !payload_matches()) {
+			if (!header_ok || !payload_matches()) {
 				initial_data.clear();
 				PipelineCacheLog(
 				    "Vulkan pipeline cache: invalidating {} (driver, emulator, or data mismatch)",
@@ -2382,6 +2531,30 @@ bool PipelineCache::Save(bool background) {
 					}
 					fetch_ms = MillisecondsSince(save_begin);
 					const uint64_t payload_hash = XXH3_64bits(payload_ptr, out_size);
+					if (DriverCacheZstdEnabled()) {
+						uint64_t   disk_bytes = 0;
+						const bool wrote_zstd = WriteDriverCacheFile(path, signature, payload_ptr, out_size,
+						                                             payload_hash, background, disk_bytes);
+						::UnmapViewOfFile(view);
+						::CloseHandle(hmap);
+						::CloseHandle(hfile);
+						::DeleteFileW(wtemp.c_str());
+						release_res();
+						if (!wrote_zstd) {
+							PipelineCacheLog("Vulkan pipeline cache: failed to write {} (mmap+zstd)", Common::PathToString(path));
+							return false;
+						}
+						PipelineCacheLog("Vulkan pipeline cache: saved {} bytes ({} bytes zstd) to {} (mmap)",
+						                 out_size, disk_bytes, Common::PathToString(path));
+						if (Common::StartupTrace::Enabled()) {
+							std::fprintf(stderr, "STARTUP_PCACHE_SAVE bytes=%zu disk_bytes=%llu fetch_ms=%.0f total_ms=%.0f mode=mmap_zstd\n",
+							             out_size, static_cast<unsigned long long>(disk_bytes), fetch_ms, MillisecondsSince(save_begin));
+							std::fflush(stderr);
+						}
+						saved_bytes = out_size;
+						cache_saved_bytes->store(out_size, std::memory_order_relaxed);
+						return true;
+					}
 					std::memcpy(view, signature.data(), signature.size());
 					std::memcpy(static_cast<uint8_t*>(view) + signature.size(), &payload_hash, sizeof(payload_hash));
 					const uint64_t final_size = static_cast<uint64_t>(prefix_size) + static_cast<uint64_t>(out_size);
@@ -2452,35 +2625,25 @@ bool PipelineCache::Save(bool background) {
 			}
 			payload.resize(size);
 			fetch_ms                = MillisecondsSince(save_begin);
-			auto       prefix       = signature;
 			const auto payload_hash = XXH3_64bits(payload.data(), payload.size());
-			prefix.append(reinterpret_cast<const char*>(&payload_hash), sizeof(payload_hash));
-			if (!Common::File::CreateDirectories(path.parent_path())) {
-				PipelineCacheLog("Vulkan pipeline cache: failed to create cache directory");
-				return false;
-			}
-			auto temp_path = path;
-			temp_path += ".tmp";
-			Common::File file;
-			uint32_t     prefix_written  = 0;
-			uint64_t     payload_written = 0;
-			if (file.Create(temp_path)) {
-				file.Write(prefix.data(), static_cast<uint32_t>(prefix.size()), &prefix_written);
-				payload_written = WriteFileChunked(file, payload.data(), payload.size());
-			}
-			const bool flushed = !file.IsInvalid() && file.Flush();
-			file.Close();
-			if (prefix_written != prefix.size() || payload_written != payload.size() || !flushed ||
-			    !Common::File::RenameFile(temp_path, path)) {
+			uint64_t   disk_bytes   = 0;
+			if (!WriteDriverCacheFile(path, signature, payload.data(), payload.size(), payload_hash, background,
+			                          disk_bytes)) {
 				PipelineCacheLog("Vulkan pipeline cache: failed to write {}",
 				                 Common::PathToString(path));
 				return false;
 			}
-			PipelineCacheLog("Vulkan pipeline cache: saved {} bytes to {}", payload.size(),
-			                 Common::PathToString(path));
+			if (DriverCacheZstdEnabled()) {
+				PipelineCacheLog("Vulkan pipeline cache: saved {} bytes ({} bytes zstd) to {}", payload.size(),
+				                 disk_bytes, Common::PathToString(path));
+			} else {
+				PipelineCacheLog("Vulkan pipeline cache: saved {} bytes to {}", payload.size(),
+				                 Common::PathToString(path));
+			}
 			if (Common::StartupTrace::Enabled()) {
-				std::fprintf(stderr, "STARTUP_PCACHE_SAVE bytes=%zu fetch_ms=%.0f total_ms=%.0f\n", payload.size(),
-				             fetch_ms, MillisecondsSince(save_begin));
+				std::fprintf(stderr, "STARTUP_PCACHE_SAVE bytes=%zu disk_bytes=%llu fetch_ms=%.0f total_ms=%.0f\n",
+				             payload.size(), static_cast<unsigned long long>(disk_bytes), fetch_ms,
+				             MillisecondsSince(save_begin));
 				std::fflush(stderr);
 			}
 			saved_bytes = payload.size();
