@@ -176,7 +176,17 @@ vk::Sampler SamplerCache::GetSamplerLocked(const ShaderSamplerResource& r, bool 
         static_cast<float>(static_cast<int16_t>((r.LodBias() ^ 0x2000u) - 0x2000u)) / 256.0f,
         -max_lod_bias, max_lod_bias
     );
-	sampler_info.anisotropyEnable        = (aniso ? VK_TRUE : VK_FALSE);
+	static const float aniso_override = []() -> float {
+		const char* v = std::getenv("KYTY_ANISO_MAX");
+		if (v == nullptr || v[0] == '\0') return 0.0f;
+		const int n = std::atoi(v);
+		return (n >= 1 && n <= 16) ? static_cast<float>(n) : 0.0f;
+	}();
+	if (aniso_override >= 1.0f && aniso && r.DepthCompareFunc() == 0 && r.FilterMode() == 0u && !r.ForceUnormCoords()) {
+		const float dev_max = m_graphics.GetPhysicalDeviceProperties().limits.maxSamplerAnisotropy;
+		aniso_ratio         = std::clamp(aniso_override, 1.0f, std::max(1.0f, dev_max));
+		}
+	sampler_info.anisotropyEnable        = ((aniso && aniso_ratio > 1.0f) ? VK_TRUE : VK_FALSE);
 	sampler_info.maxAnisotropy           = aniso_ratio;
 	sampler_info.compareEnable           = (r.DepthCompareFunc() != 0 ? VK_TRUE : VK_FALSE);
 	sampler_info.compareOp               = static_cast<vk::CompareOp>(r.DepthCompareFunc());

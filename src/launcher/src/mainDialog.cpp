@@ -216,6 +216,7 @@ private:
 	void LoadSettingsPages();
 	void ConnectSettingsPages();
 	void ApplyRecommendedSettings(bool silent = false);
+	void UpdateVramEstimate();
 	void UpdateCacheInfo();
 	void ChooseGameFolder();
 	void ClearCache();
@@ -601,6 +602,8 @@ static bool IsManagedRenderResPatch(const QString& name) {
 	       name.startsWith(QLatin1String("Render 900p")) || name.startsWith(QLatin1String("Render 720p")) ||
 	       name.startsWith(QLatin1String("DLSS SR Render "));
 }
+static bool IsManagedRtgiPatch(const QString& name) { return name.startsWith(QLatin1String("Disable RTGI")); }
+static bool IsManagedCsmPatch(const QString& name) { return name.startsWith(QLatin1String("Disable Cascaded Shadow Map")); }
 
 static QString EncodeLeU32PairHex(uint32_t w, uint32_t h) {
 	const unsigned char b[8] {
@@ -611,11 +614,14 @@ static QString EncodeLeU32PairHex(uint32_t w, uint32_t h) {
 	return QString::fromLatin1(QByteArray(reinterpret_cast<const char*>(b), 8).toHex());
 }
 
+static bool IsYoteiSupportedPatchTarget(const Configuration& info) {
+	if (info.title_id.trimmed().toUpper() != QLatin1String("PPSA26344")) return false;
+	return info.gameVersion.isEmpty() || info.gameVersion == QLatin1String("02.002.000");
+}
+
 static QJsonObject BuildRenderResMod(const Configuration& info) {
 	const auto r = ParseRenderResolution(info.render_resolution);
-	if (r.w == 0u || r.h == 0u) return {};
-	if (info.title_id.trimmed().toUpper() != QLatin1String("PPSA26344")) return {};
-	if (!info.gameVersion.isEmpty() && info.gameVersion != QLatin1String("02.002.000")) return {};
+	if (r.w == 0u || r.h == 0u || !IsYoteiSupportedPatchTarget(info)) return {};
 	QJsonArray mem;
 	mem.append(QJsonObject {{QStringLiteral("offset"), QStringLiteral("0x00ee01ec")},
 	                        {QStringLiteral("off"), QStringLiteral("8b8b10ee3200")},
@@ -626,30 +632,114 @@ static QJsonObject BuildRenderResMod(const Configuration& info) {
 		                        {QStringLiteral("on"), EncodeLeU32PairHex(r.w, r.h)}});
 	}
 	return QJsonObject {{QStringLiteral("name"), QStringLiteral("Render %1 (%2x%3)").arg(QLatin1String(r.label)).arg(r.w).arg(r.h)},
-	                    {QStringLiteral("enabled"), true},
-	                    {QStringLiteral("memory"), mem}};
+	                    {QStringLiteral("enabled"), true}, {QStringLiteral("memory"), mem}};
 }
 
-static void SyncRenderResolutionPatch(const Configuration& info) {
+static QJsonObject BuildDisableRtgiMod(const Configuration& info) {
+	if (info.rtgi_mode.trimmed().toLower() != QLatin1String("off") || !IsYoteiSupportedPatchTarget(info)) return {};
+	QJsonArray mem;
+	mem.append(QJsonObject {{QStringLiteral("offset"), QStringLiteral("0x014eeb93")},
+	                        {QStringLiteral("off"), QStringLiteral("7511")}, {QStringLiteral("on"), QStringLiteral("eb11")}});
+	return QJsonObject {{QStringLiteral("name"), QStringLiteral("Disable RTGI (forces m_rtgiActiveThisFrame=0 in FUN_014eeae0; skips all RTGI passes)")},
+	                    {QStringLiteral("enabled"), true}, {QStringLiteral("memory"), mem}};
+}
+
+static QJsonObject BuildDisableCsmMod(const Configuration& info) {
+	if (info.sun_shadows_enabled || !IsYoteiSupportedPatchTarget(info)) return {};
+	QJsonArray mem;
+	mem.append(QJsonObject {{QStringLiteral("offset"), QStringLiteral("0x014c6850")},
+	                        {QStringLiteral("off"), QStringLiteral("554889e5")}, {QStringLiteral("on"), QStringLiteral("c3909090")}});
+	return QJsonObject {{QStringLiteral("name"), QStringLiteral("Disable Cascaded Shadow Map Draws (early RET in CSM vtable[14] FUN_014c6850; big CPU+GPU boost)")},
+	                    {QStringLiteral("enabled"), true}, {QStringLiteral("memory"), mem}};
+}
+
+static void SyncManagedGamePatches(const Configuration& info) {
 	const QString tid = info.title_id.trimmed().toUpper();
 	if (tid.isEmpty()) return;
 	const auto path = Cheats::PlanPath(tid);
 	if (path.isEmpty()) return;
 	QByteArray existing;
 	if (QFile f(path); f.open(QIODevice::ReadOnly)) existing = f.readAll();
-	const QJsonObject res_mod = BuildRenderResMod(info);
-	if (existing.isEmpty() && res_mod.isEmpty()) return;
+	const QJsonObject res_mod = BuildRenderResMod(info), rtgi_mod = BuildDisableRtgiMod(info), csm_mod = BuildDisableCsmMod(info);
+	if (existing.isEmpty() && res_mod.isEmpty() && rtgi_mod.isEmpty() && csm_mod.isEmpty()) return;
 	QJsonObject root = existing.isEmpty() ? QJsonObject {} : QJsonDocument::fromJson(existing).object();
 	QJsonArray  mods;
 	for (const auto& v: root.value(QStringLiteral("mods")).toArray()) {
-		if (!IsManagedRenderResPatch(v.toObject().value(QStringLiteral("name")).toString())) mods.append(v);
+		const QString n = v.toObject().value(QStringLiteral("name")).toString();
+		if (!IsManagedRenderResPatch(n) && !IsManagedRtgiPatch(n) && !IsManagedCsmPatch(n)) mods.append(v);
 	}
-	if (!res_mod.isEmpty()) mods.append(res_mod);
+	if (!res_mod.isEmpty())  mods.append(res_mod);
+	if (!rtgi_mod.isEmpty()) mods.append(rtgi_mod);
+	if (!csm_mod.isEmpty())  mods.append(csm_mod);
 	root.insert(QStringLiteral("id"), tid);
 	if (!root.contains(QStringLiteral("version"))) root.insert(QStringLiteral("version"), info.gameVersion.isEmpty() ? QStringLiteral("02.002.000") : info.gameVersion);
 	if (!root.contains(QStringLiteral("process"))) root.insert(QStringLiteral("process"), QStringLiteral("eboot.bin"));
 	root.insert(QStringLiteral("mods"), mods);
 	(void)Cheats::SaveDocument(path, QJsonDocument(root), existing);
+}
+static void ApplyGraphicsPreset(Configuration& info, const QString& preset) {
+	const QString p = preset.trimmed().toLower();
+	if (p == QLatin1String("low")) {
+		info.render_resolution = QStringLiteral("900p"); info.texture_quality = QStringLiteral("low");
+		info.rtgi_mode = QStringLiteral("off"); info.sun_shadows_enabled = true; info.anisotropic_filtering = 4;
+		info.graphics_preset = QStringLiteral("low");
+	} else if (p == QLatin1String("medium")) {
+		info.render_resolution = QStringLiteral("1080p"); info.texture_quality = QStringLiteral("medium");
+		info.rtgi_mode = QStringLiteral("off"); info.sun_shadows_enabled = true; info.anisotropic_filtering = 8;
+		info.graphics_preset = QStringLiteral("medium");
+	} else if (p == QLatin1String("high")) {
+		info.render_resolution = QStringLiteral("1440p"); info.texture_quality = QStringLiteral("high");
+		info.rtgi_mode = QStringLiteral("on"); info.sun_shadows_enabled = true; info.anisotropic_filtering = 16;
+		info.graphics_preset = QStringLiteral("high");
+	} else if (p == QLatin1String("ultra")) {
+		info.render_resolution = QStringLiteral("dynamic"); info.texture_quality = QStringLiteral("ultra");
+		info.rtgi_mode = QStringLiteral("on"); info.sun_shadows_enabled = true; info.anisotropic_filtering = 16;
+		info.graphics_preset = QStringLiteral("ultra");
+	}
+}
+
+static QString DetectGraphicsPreset(const Configuration& info) {
+	const QString rr = info.render_resolution.trimmed().toLower();
+	const QString tq = info.texture_quality.trimmed().toLower();
+	const QString rt = info.rtgi_mode.trimmed().toLower();
+	const bool cs = info.sun_shadows_enabled;
+	const int  af = info.anisotropic_filtering;
+	if (rr == QLatin1String("900p") && tq == QLatin1String("low") && rt == QLatin1String("off") && cs && af == 4) return QStringLiteral("low");
+	if (rr == QLatin1String("1080p") && tq == QLatin1String("medium") && rt == QLatin1String("off") && cs && af == 8) return QStringLiteral("medium");
+	if (rr == QLatin1String("1440p") && tq == QLatin1String("high") && rt == QLatin1String("on") && cs && af == 16) return QStringLiteral("high");
+	if ((rr.isEmpty() || rr == QLatin1String("dynamic")) && tq == QLatin1String("ultra") && rt == QLatin1String("on") && cs && af == 16) return QStringLiteral("ultra");
+	return QStringLiteral("custom");
+}
+
+static int EstimateVramMib(const Configuration& info) {
+	int mb = 4200;
+	const QString tq = info.texture_quality.trimmed().toLower();
+	if (tq == QLatin1String("low"))        mb += 1400;
+	else if (tq == QLatin1String("high"))  mb += 3400;
+	else if (tq == QLatin1String("ultra")) mb += 4800;
+	else                                   mb += 2300;
+	const QString rr = info.render_resolution.trimmed().toLower();
+	if (rr == QLatin1String("720p"))       mb += 450;
+	else if (rr == QLatin1String("900p"))  mb += 600;
+	else if (rr == QLatin1String("1080p")) mb += 800;
+	else if (rr == QLatin1String("1440p")) mb += 1250;
+	else                                   mb += 1600;
+	switch (info.screen_resolution) {
+		case Configuration::Resolution::R1280X720:  mb += 150; break;
+		case Configuration::Resolution::R2560X1440: mb += 450; break;
+		case Configuration::Resolution::R3840X2160: mb += 900; break;
+		default:                                    mb += 250; break;
+	}
+	const QString rt = info.rtgi_mode.trimmed().toLower();
+	if (rt == QLatin1String("on") || rt == QLatin1String("fast")) mb += 1100;
+	if (info.sun_shadows_enabled) mb += 350;
+	if (info.dlss_fg_enabled) {
+		if (info.screen_resolution == Configuration::Resolution::R3840X2160)      mb += 1200;
+		else if (info.screen_resolution == Configuration::Resolution::R2560X1440) mb += 700;
+		else                                                                      mb += 450;
+		if (info.dlss_fg_multiplier >= 3) mb += 100;
+	}
+	return mb;
 }
 static void WriteDefaultMods(const QString& title_id, const QString& game_version) {
 	const auto path = Cheats::PlanPath(title_id);
@@ -1214,6 +1304,38 @@ void MainDialogPrivate::UpdatePlaySummary(const ConfigurationItem* item) {
 }
 
 // Display and Graphics: the selected game's own settings when it has them, else the global ones.
+void MainDialogPrivate::UpdateVramEstimate() {
+	const auto* info = m_ui->widget->EditableConfiguration();
+	if (info == nullptr || m_ui->graphics_vram_estimate_label == nullptr || m_ui->graphics_vram_estimate_bar == nullptr) return;
+	const auto& gpus    = HostInfo::Gpus();
+	const int   gpu_idx = HostInfo::ResolveGpuIndex(info->gpu_index);
+	const quint64 total_mib = (gpu_idx >= 0 && gpu_idx < gpus.size()) ? (gpus.at(gpu_idx).vram_bytes / (1024ULL * 1024ULL)) : 0ULL;
+	const int est_mib = EstimateVramMib(*info);
+	const double est_gb = static_cast<double>(est_mib) / 1024.0;
+	QString color = QStringLiteral("#3fb950");
+	int pct = 50;
+	if (total_mib > 0ULL) {
+		const double tot_gb = static_cast<double>(total_mib) / 1024.0;
+		const double ratio  = static_cast<double>(est_mib) / static_cast<double>(total_mib);
+		pct = std::clamp(static_cast<int>(std::llround(ratio * 100.0)), 0, 100);
+		QString status = tr("Comfortable");
+		if (ratio > 0.95) {
+			color  = QStringLiteral("#f85149");
+			status = tr("High \u2014 may stutter/spill");
+		} else if (ratio >= 0.80) {
+			color  = QStringLiteral("#d29922");
+			status = tr("Tight");
+		}
+		m_ui->graphics_vram_estimate_label->setText(tr("~%1 GB / %2 GB (%3)").arg(est_gb, 0, 'f', 1).arg(tot_gb, 0, 'f', 1).arg(status));
+	} else {
+		m_ui->graphics_vram_estimate_label->setText(tr("~%1 GB estimated").arg(est_gb, 0, 'f', 1));
+	}
+	m_ui->graphics_vram_estimate_bar->setRange(0, 100);
+	m_ui->graphics_vram_estimate_bar->setValue(pct);
+	m_ui->graphics_vram_estimate_bar->setStyleSheet(
+	    QStringLiteral("QProgressBar { background: rgba(128,128,128,0.22); border: none; border-radius: 6px; }"
+	                   "QProgressBar::chunk { background: %1; border-radius: 6px; }").arg(color));
+}
 void MainDialogPrivate::LoadSettingsPages() {
 	const auto* item    = m_ui->widget->GetSelectedItem();
 	const auto* info    = m_ui->widget->EditableConfiguration();
@@ -1230,6 +1352,11 @@ void MainDialogPrivate::LoadSettingsPages() {
 	const QSignalBlocker block_fullscreen(m_ui->display_fullscreen);
 	const QSignalBlocker block_overlay(m_ui->display_overlay);
 	const QSignalBlocker block_skip_intro(m_ui->display_skip_sony_intro);
+	const QSignalBlocker block_gpreset(m_ui->graphics_quality_preset);
+	const QSignalBlocker block_texq(m_ui->graphics_texture_quality);
+	const QSignalBlocker block_rtgi(m_ui->graphics_rtgi_mode);
+	const QSignalBlocker block_csm(m_ui->graphics_sun_shadows);
+	const QSignalBlocker block_aniso(m_ui->graphics_aniso);
 	const QSignalBlocker block_gpu(m_ui->graphics_gpu);
 	const QSignalBlocker block_dlss_fg(m_ui->graphics_dlss_fg);
 	const QSignalBlocker block_dlss_mult(m_ui->graphics_dlss_mult);
@@ -1262,6 +1389,39 @@ void MainDialogPrivate::LoadSettingsPages() {
 	m_ui->display_overlay->setCurrentIndex(info->overlay_enabled ? 1 : 0);
 	m_ui->display_skip_sony_intro->setChecked(info->skip_sony_intro);
 
+	m_ui->graphics_quality_preset->clear();
+	m_ui->graphics_quality_preset->addItem(tr("Low"), QStringLiteral("low"));
+	m_ui->graphics_quality_preset->addItem(tr("Medium"), QStringLiteral("medium"));
+	m_ui->graphics_quality_preset->addItem(tr("High"), QStringLiteral("high"));
+	m_ui->graphics_quality_preset->addItem(tr("Ultra"), QStringLiteral("ultra"));
+	m_ui->graphics_quality_preset->addItem(tr("Custom"), QStringLiteral("custom"));
+	const QString detected_preset = DetectGraphicsPreset(*info);
+	m_ui->graphics_quality_preset->setCurrentIndex(std::max(0, m_ui->graphics_quality_preset->findData(detected_preset)));
+
+	m_ui->graphics_texture_quality->clear();
+	m_ui->graphics_texture_quality->addItem(tr("Low (Saves ~2.5 GB VRAM)"), QStringLiteral("low"));
+	m_ui->graphics_texture_quality->addItem(tr("Medium (Balanced)"), QStringLiteral("medium"));
+	m_ui->graphics_texture_quality->addItem(tr("High (Adaptive)"), QStringLiteral("high"));
+	m_ui->graphics_texture_quality->addItem(tr("Ultra (Native Full Mips)"), QStringLiteral("ultra"));
+	const int tex_idx = m_ui->graphics_texture_quality->findData(info->texture_quality.trimmed().toLower());
+	m_ui->graphics_texture_quality->setCurrentIndex(tex_idx >= 0 ? tex_idx : 1);
+
+	m_ui->graphics_rtgi_mode->clear();
+	m_ui->graphics_rtgi_mode->addItem(tr("Off (Best FPS & VRAM)"), QStringLiteral("off"));
+	m_ui->graphics_rtgi_mode->addItem(tr("On (Full RTGI)"), QStringLiteral("on"));
+	m_ui->graphics_rtgi_mode->addItem(tr("On \u2014 Fast RT (Skip AABBs)"), QStringLiteral("fast"));
+	const int rtgi_idx = m_ui->graphics_rtgi_mode->findData(info->rtgi_mode.trimmed().toLower());
+	m_ui->graphics_rtgi_mode->setCurrentIndex(rtgi_idx >= 0 ? rtgi_idx : 0);
+
+	m_ui->graphics_sun_shadows->setChecked(info->sun_shadows_enabled);
+
+	m_ui->graphics_aniso->clear();
+	m_ui->graphics_aniso->addItem(tr("Game Default"), 0);
+	m_ui->graphics_aniso->addItem(tr("4x"), 4);
+	m_ui->graphics_aniso->addItem(tr("8x"), 8);
+	m_ui->graphics_aniso->addItem(tr("16x"), 16);
+	const int aniso_idx = m_ui->graphics_aniso->findData(info->anisotropic_filtering);
+	m_ui->graphics_aniso->setCurrentIndex(aniso_idx >= 0 ? aniso_idx : 2);
 	m_ui->graphics_dlss_fg->setChecked(info->dlss_fg_enabled);
 	if (m_ui->graphics_recommended_preset != nullptr && m_ui->graphics_recommended_preset->count() == 0) {
 		const QSignalBlocker block_preset(m_ui->graphics_recommended_preset);
@@ -1328,6 +1488,7 @@ void MainDialogPrivate::LoadSettingsPages() {
 		m_ui->graphics_gpu->addItem(tr("Card %1 (not found)").arg(info->gpu_index + 1), info->gpu_index);
 	}
 	m_ui->graphics_gpu->setCurrentIndex(std::max(0, m_ui->graphics_gpu->findData(info->gpu_index)));
+	UpdateVramEstimate();
 }
 
 void MainDialogPrivate::ConnectSettingsPages() {
@@ -1336,19 +1497,31 @@ void MainDialogPrivate::ConnectSettingsPages() {
 		change(*m_ui->widget->EditableConfiguration());
 		m_ui->widget->CommitSettings();
 	};
+	const auto sync_preset_and_vram = [this](bool sync_patches) {
+		if (auto* cfg = m_ui->widget->EditableConfiguration(); cfg != nullptr) {
+			const QString detected = DetectGraphicsPreset(*cfg);
+			if (cfg->graphics_preset != detected) {
+				cfg->graphics_preset = detected;
+				m_ui->widget->CommitSettings();
+			}
+			const QSignalBlocker b(m_ui->graphics_quality_preset);
+			m_ui->graphics_quality_preset->setCurrentIndex(std::max(0, m_ui->graphics_quality_preset->findData(detected)));
+			if (sync_patches) SyncManagedGamePatches(*cfg);
+		}
+		UpdateVramEstimate();
+	};
 	connect(m_ui->display_resolution, &QComboBox::activated, this, [this, apply](int) {
 		apply([this](Configuration& info) {
 			info.screen_resolution =
 			    TextToEnum<Configuration::Resolution>(m_ui->display_resolution->currentData().toString());
 		});
+		UpdateVramEstimate();
 	});
-	connect(m_ui->display_render_resolution, &QComboBox::activated, this, [this, apply](int) {
+	connect(m_ui->display_render_resolution, &QComboBox::activated, this, [this, apply, sync_preset_and_vram](int) {
 		apply([this](Configuration& info) {
 			info.render_resolution = m_ui->display_render_resolution->currentData().toString();
 		});
-		if (const auto* cfg = m_ui->widget->EditableConfiguration(); cfg != nullptr) {
-			SyncRenderResolutionPatch(*cfg);
-		}
+		sync_preset_and_vram(true);
 	});
 	connect(m_ui->display_fullscreen, &QCheckBox::toggled, this,
 	        [apply](bool checked) { apply([checked](Configuration& info) { info.fullscreen_enabled = checked; }); });
@@ -1357,15 +1530,43 @@ void MainDialogPrivate::ConnectSettingsPages() {
 	});
 	connect(m_ui->display_skip_sony_intro, &QCheckBox::toggled, this,
 	        [apply](bool checked) { apply([checked](Configuration& info) { info.skip_sony_intro = checked; }); });
+	connect(m_ui->graphics_quality_preset, &QComboBox::activated, this, [this, apply](int) {
+		const QString preset = m_ui->graphics_quality_preset->currentData().toString();
+		if (preset == QLatin1String("custom")) return;
+		apply([preset](Configuration& info) { ApplyGraphicsPreset(info, preset); });
+		if (const auto* cfg = m_ui->widget->EditableConfiguration(); cfg != nullptr) {
+			SyncManagedGamePatches(*cfg);
+		}
+		LoadSettingsPages();
+	});
+	connect(m_ui->graphics_texture_quality, &QComboBox::activated, this, [this, apply, sync_preset_and_vram](int) {
+		apply([this](Configuration& info) { info.texture_quality = m_ui->graphics_texture_quality->currentData().toString(); });
+		sync_preset_and_vram(false);
+	});
+	connect(m_ui->graphics_rtgi_mode, &QComboBox::activated, this, [this, apply, sync_preset_and_vram](int) {
+		apply([this](Configuration& info) { info.rtgi_mode = m_ui->graphics_rtgi_mode->currentData().toString(); });
+		sync_preset_and_vram(true);
+	});
+	connect(m_ui->graphics_sun_shadows, &QCheckBox::toggled, this, [apply, sync_preset_and_vram](bool checked) {
+		apply([checked](Configuration& info) { info.sun_shadows_enabled = checked; });
+		sync_preset_and_vram(true);
+	});
+	connect(m_ui->graphics_aniso, &QComboBox::activated, this, [this, apply, sync_preset_and_vram](int) {
+		apply([this](Configuration& info) { info.anisotropic_filtering = m_ui->graphics_aniso->currentData().toInt(); });
+		sync_preset_and_vram(false);
+	});
 	connect(m_ui->graphics_gpu, &QComboBox::activated, this, [this, apply](int) {
 		apply([this](Configuration& info) { info.gpu_index = m_ui->graphics_gpu->currentData().toInt(); });
+		UpdateVramEstimate();
 	});
 	connect(m_ui->graphics_dlss_fg, &QCheckBox::toggled, this, [this, apply](bool checked) {
 		m_ui->graphics_dlss_mult->setEnabled(checked);
 		apply([checked](Configuration& info) { info.dlss_fg_enabled = checked; });
+		UpdateVramEstimate();
 	});
 	connect(m_ui->graphics_dlss_mult, &QComboBox::activated, this, [this, apply](int) {
 		apply([this](Configuration& info) { info.dlss_fg_multiplier = m_ui->graphics_dlss_mult->currentData().toInt(); });
+		UpdateVramEstimate();
 	});
 	connect(m_ui->graphics_zero_debug, &QCheckBox::toggled, this,
 	        [apply](bool checked) { apply([checked](Configuration& info) { info.zero_debug_mode_enabled = checked; }); });
@@ -1434,10 +1635,7 @@ void MainDialogPrivate::ApplyRecommendedSettings(bool silent) {
 	}
 
 	constexpr quint32 VENDOR_NVIDIA = 0x10DE;
-	constexpr quint32 VENDOR_AMD    = 0x1002;
 	const bool is_nvidia = gpu.vendor_id == VENDOR_NVIDIA || gpu.name.contains(QStringLiteral("NVIDIA"), Qt::CaseInsensitive);
-	const bool is_amd    = gpu.vendor_id == VENDOR_AMD || gpu.name.contains(QStringLiteral("AMD"), Qt::CaseInsensitive) ||
-	                       gpu.name.contains(QStringLiteral("Radeon"), Qt::CaseInsensitive);
 	const quint64 vram_mib = gpu.vram_bytes / (1024ULL * 1024ULL);
 	const quint64 ram_gib  = HostInfo::TotalRamBytes() / (1024ULL * 1024ULL * 1024ULL);
 	const int     cores    = std::max(1, QThread::idealThreadCount());
@@ -1525,6 +1723,12 @@ void MainDialogPrivate::ApplyRecommendedSettings(bool silent) {
 	info->vram_headroom_pct          = rec_headroom_pct;
 	info->ram_shader_cache_mb        = rec_ram_cache_mb;
 	info->ssd_temp_cache_mb          = 4096;
+	const QString rec_preset = (vram_mib >= 20480ULL && max_mode) ? QStringLiteral("ultra")
+	                         : (vram_mib >= 15360ULL)             ? QStringLiteral("high")
+	                         : (vram_mib >= 10240ULL)             ? QStringLiteral("medium")
+	                                                              : QStringLiteral("low");
+	ApplyGraphicsPreset(*info, rec_preset);
+	SyncManagedGamePatches(*info);
 
 	m_ui->widget->CommitSettings();
 	if (m_ui->precompile_threads != nullptr && m_ui->precompile_threads->isEnabled()) {
@@ -1914,7 +2118,7 @@ static QStringList CreateEmulatorArgs(const Configuration& info) {
 	args << "--game" << game;
 
 	WriteDefaultMods(info.title_id, info.gameVersion);
-	SyncRenderResolutionPatch(info);
+	SyncManagedGamePatches(info);
 	const auto patch_plan = Cheats::PlanPath(info.title_id);
 	if (QFileInfo::exists(patch_plan)) {
 		args << "--game-patch" << patch_plan;
@@ -2161,6 +2365,21 @@ QProcessEnvironment MainDialogPrivate::GameEnvironment(const Configuration& info
 		env.remove(QStringLiteral("KYTY_ZERO_DEBUG"));
 	}
 	env.insert(QStringLiteral("KYTY_PERF_IR_DOM_LOADS"), QStringLiteral("1"));
+	const QString tex_q = info.texture_quality.trimmed().toLower();
+	if (tex_q == QLatin1String("low"))        env.insert(QStringLiteral("KYTY_TEXTURE_MIP_CAP"), QStringLiteral("2"));
+	else if (tex_q == QLatin1String("high"))  env.insert(QStringLiteral("KYTY_TEXTURE_MIP_CAP"), QStringLiteral("auto"));
+	else if (tex_q == QLatin1String("ultra")) env.insert(QStringLiteral("KYTY_TEXTURE_MIP_CAP"), QStringLiteral("0"));
+	else                                      env.insert(QStringLiteral("KYTY_TEXTURE_MIP_CAP"), QStringLiteral("1"));
+	if (info.rtgi_mode.trimmed().toLower() == QLatin1String("fast")) {
+		env.insert(QStringLiteral("KYTY_RT_SKIP_AABBS"), QStringLiteral("1"));
+	} else {
+		env.remove(QStringLiteral("KYTY_RT_SKIP_AABBS"));
+	}
+	if (info.anisotropic_filtering > 0) {
+		env.insert(QStringLiteral("KYTY_ANISO_MAX"), QString::number(std::clamp(info.anisotropic_filtering, 1, 16)));
+	} else {
+		env.remove(QStringLiteral("KYTY_ANISO_MAX"));
+	}
 	env.insert(QStringLiteral("KYTY_VRAM_BUDGET_MB"), QString::number(std::clamp(info.vram_budget_mb, 0, 32768)));
 	env.insert(QStringLiteral("KYTY_VRAM_HEADROOM_PCT"), QString::number(std::clamp(info.vram_headroom_pct, 5, 40)));
 	env.insert(QStringLiteral("KYTY_PERF_SHADER_REUSE_MB"), QString::number(std::clamp(info.ram_shader_cache_mb, 512, 16384)));
