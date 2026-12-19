@@ -1228,17 +1228,11 @@ void MainDialogPrivate::LoadSettingsPages() {
 	const QSignalBlocker block_resolution(m_ui->display_resolution);
 	const QSignalBlocker block_render_res(m_ui->display_render_resolution);
 	const QSignalBlocker block_fullscreen(m_ui->display_fullscreen);
-	const QSignalBlocker block_present(m_ui->display_present);
 	const QSignalBlocker block_overlay(m_ui->display_overlay);
 	const QSignalBlocker block_skip_intro(m_ui->display_skip_sony_intro);
-	const QSignalBlocker block_tessellation(m_ui->graphics_tessellation);
 	const QSignalBlocker block_gpu(m_ui->graphics_gpu);
 	const QSignalBlocker block_dlss_fg(m_ui->graphics_dlss_fg);
 	const QSignalBlocker block_dlss_mult(m_ui->graphics_dlss_mult);
-	const QSignalBlocker block_wave32(m_ui->graphics_wave32);
-	const QSignalBlocker block_gpl(m_ui->graphics_gpl);
-	const QSignalBlocker block_fast_first_compute(m_ui->graphics_fast_first_compute);
-	const QSignalBlocker block_ir_dom_loads(m_ui->graphics_ir_dom_loads);
 	const QSignalBlocker block_zero_debug(m_ui->graphics_zero_debug);
 	const QSignalBlocker block_cpu_sched(m_ui->graphics_cpu_scheduling);
 	const QSignalBlocker block_vram_budget(m_ui->graphics_vram_budget_mb);
@@ -1262,16 +1256,12 @@ void MainDialogPrivate::LoadSettingsPages() {
 	const int rres_idx = m_ui->display_render_resolution->findData(info->render_resolution.trimmed().toLower());
 	m_ui->display_render_resolution->setCurrentIndex(rres_idx >= 0 ? rres_idx : 0);
 	m_ui->display_fullscreen->setChecked(info->fullscreen_enabled);
-	m_ui->display_present->clear();
-	m_ui->display_present->addItems(EnumToList<Configuration::PresentMode>());
-	m_ui->display_present->setCurrentText(EnumToText(info->present_mode));
 	m_ui->display_overlay->clear();
 	m_ui->display_overlay->addItem(tr("Off"), false);
 	m_ui->display_overlay->addItem(tr("On"), true);
 	m_ui->display_overlay->setCurrentIndex(info->overlay_enabled ? 1 : 0);
 	m_ui->display_skip_sony_intro->setChecked(info->skip_sony_intro);
 
-	m_ui->graphics_tessellation->setChecked(info->tessellation_enabled);
 	m_ui->graphics_dlss_fg->setChecked(info->dlss_fg_enabled);
 	if (m_ui->graphics_recommended_preset != nullptr && m_ui->graphics_recommended_preset->count() == 0) {
 		const QSignalBlocker block_preset(m_ui->graphics_recommended_preset);
@@ -1286,10 +1276,6 @@ void MainDialogPrivate::LoadSettingsPages() {
 	m_ui->graphics_dlss_mult->addItem(tr("4x (RTX 50)"), 4);
 	m_ui->graphics_dlss_mult->setCurrentIndex(std::clamp(info->dlss_fg_multiplier, 2, 4) - 2);
 	m_ui->graphics_dlss_mult->setEnabled(info->dlss_fg_enabled);
-	m_ui->graphics_wave32->setChecked(info->wave32_compute_enabled);
-	m_ui->graphics_gpl->setChecked(info->gpl_enabled);
-	m_ui->graphics_fast_first_compute->setChecked(info->compute_fast_first_enabled);
-	m_ui->graphics_ir_dom_loads->setChecked(info->ir_dom_loads_enabled);
 	m_ui->graphics_zero_debug->setChecked(info->zero_debug_mode_enabled);
 	m_ui->graphics_cpu_scheduling->clear();
 	m_ui->graphics_cpu_scheduling->addItem(tr("Auto (Recommended)"), QStringLiteral("auto"));
@@ -1312,23 +1298,7 @@ void MainDialogPrivate::LoadSettingsPages() {
 	m_ui->graphics_dlss_mult->setToolTip(tr(
 	    "How many total frames are shown per rendered game frame.\n"
 	    "2x = 1 AI frame (lowest latency). 3x/4x = 2-3 AI frames (RTX 50 only, smoother on 240Hz+ monitors)."));
-	m_ui->graphics_wave32->setToolTip(tr(
-	    "Runs eligible PS5 Wave64 compute shaders natively in 32-thread waves instead of 2-lane emulation.\n"
-	    "Performance: Can boost GPU & CPU FPS by ~1.5x-2x in heavy scenes on NVIDIA/AMD Wave32 GPUs.\n"
-	    "Default OFF for maximum upstream compatibility."));
-	m_ui->graphics_gpl->setToolTip(tr(
-	    "Splits graphics pipelines into 4 reusable parts so new shader/blend combos link in <0.5 ms.\n"
-	    "Performance: Cuts stutter when entering new areas for the first time,\n"
-	    "but lowers steady-state FPS compared to a warm monolithic cache. Keep OFF if cache is warm."));
-	m_ui->graphics_fast_first_compute->setToolTip(tr(
-	    "On cold compute shader misses, builds a quick unoptimized pipeline immediately so gameplay does not freeze,\n"
-	    "then compiles the full-speed optimized pipeline on background threads and swaps it in automatically.\n"
-	    "Recommended ON for NVIDIA GPUs (KYTY_PIPELINE_FAST_FIRST_COMPUTE=1)."));
 	m_ui->graphics_zero_debug->setToolTip(tr("0 Debug Mode (KYTY_ZERO_DEBUG=1): disables validation, perf overlay, profiler, RenderDoc, trace vars, and Streamline/runtime debug logging to maximize FPS. Default OFF."));
-	m_ui->graphics_ir_dom_loads->setToolTip(tr(
-	    "Reuses identical read-only buffer loads across dominated IR blocks (KYTY_PERF_IR_DOM_LOADS=1).\n"
-	    "Never reuses writable/atomic/coherent buffers and invalidates on barriers, stores, or loop headers.\n"
-	    "Default OFF (opt-in); helps reduce GPU memory pressure in foliage-heavy camera pans."));
 	m_ui->graphics_vram_budget_mb->setToolTip(tr(
 	    "Hard VRAM threshold cap in MiB (KYTY_VRAM_BUDGET_MB). Set to 0 (Auto) to follow live GPU budget minus headroom.\n"
 	    "Effective GC target = min(VRAM cap, live driver budget * (100 - headroom)%)."));
@@ -1382,18 +1352,11 @@ void MainDialogPrivate::ConnectSettingsPages() {
 	});
 	connect(m_ui->display_fullscreen, &QCheckBox::toggled, this,
 	        [apply](bool checked) { apply([checked](Configuration& info) { info.fullscreen_enabled = checked; }); });
-	connect(m_ui->display_present, &QComboBox::activated, this, [this, apply](int) {
-		apply([this](Configuration& info) {
-			info.present_mode = TextToEnum<Configuration::PresentMode>(m_ui->display_present->currentText());
-		});
-	});
 	connect(m_ui->display_overlay, &QComboBox::activated, this, [this, apply](int) {
 		apply([this](Configuration& info) { info.overlay_enabled = m_ui->display_overlay->currentData().toBool(); });
 	});
 	connect(m_ui->display_skip_sony_intro, &QCheckBox::toggled, this,
 	        [apply](bool checked) { apply([checked](Configuration& info) { info.skip_sony_intro = checked; }); });
-	connect(m_ui->graphics_tessellation, &QCheckBox::toggled, this,
-	        [apply](bool checked) { apply([checked](Configuration& info) { info.tessellation_enabled = checked; }); });
 	connect(m_ui->graphics_gpu, &QComboBox::activated, this, [this, apply](int) {
 		apply([this](Configuration& info) { info.gpu_index = m_ui->graphics_gpu->currentData().toInt(); });
 	});
@@ -1404,14 +1367,6 @@ void MainDialogPrivate::ConnectSettingsPages() {
 	connect(m_ui->graphics_dlss_mult, &QComboBox::activated, this, [this, apply](int) {
 		apply([this](Configuration& info) { info.dlss_fg_multiplier = m_ui->graphics_dlss_mult->currentData().toInt(); });
 	});
-	connect(m_ui->graphics_wave32, &QCheckBox::toggled, this,
-	        [apply](bool checked) { apply([checked](Configuration& info) { info.wave32_compute_enabled = checked; }); });
-	connect(m_ui->graphics_gpl, &QCheckBox::toggled, this,
-	        [apply](bool checked) { apply([checked](Configuration& info) { info.gpl_enabled = checked; }); });
-	connect(m_ui->graphics_fast_first_compute, &QCheckBox::toggled, this,
-	        [apply](bool checked) { apply([checked](Configuration& info) { info.compute_fast_first_enabled = checked; }); });
-	connect(m_ui->graphics_ir_dom_loads, &QCheckBox::toggled, this,
-	        [apply](bool checked) { apply([checked](Configuration& info) { info.ir_dom_loads_enabled = checked; }); });
 	connect(m_ui->graphics_zero_debug, &QCheckBox::toggled, this,
 	        [apply](bool checked) { apply([checked](Configuration& info) { info.zero_debug_mode_enabled = checked; }); });
 	connect(m_ui->graphics_cpu_scheduling, qOverload<int>(&QComboBox::currentIndexChanged), this,
@@ -1562,10 +1517,10 @@ void MainDialogPrivate::ApplyRecommendedSettings(bool silent) {
 	info->readback_linear_images     = true;
 	info->dlss_fg_enabled            = supports_dlss_fg;
 	info->dlss_fg_multiplier         = 2;
-	info->wave32_compute_enabled     = is_nvidia || (is_amd && gpu.discrete);
-	info->compute_fast_first_enabled = is_nvidia;
-	info->gpl_enabled                = false;
-	info->ir_dom_loads_enabled       = false;
+	info->wave32_compute_enabled     = true;
+	info->compute_fast_first_enabled = true;
+	info->gpl_enabled                = true;
+	info->ir_dom_loads_enabled       = true;
 	info->vram_budget_mb             = rec_vram_mb;
 	info->vram_headroom_pct          = rec_headroom_pct;
 	info->ram_shader_cache_mb        = rec_ram_cache_mb;
@@ -1900,7 +1855,7 @@ static QStringList CreateEmulatorArgs(const Configuration& info) {
 	}
 	args << "--controller-volume" << QString::number(info.controller.speaker_volume);
 	args << "--controller-vibration" << QString::number(info.controller.vibration_intensity);
-	args << "--present-mode" << EnumToText(info.present_mode);
+	args << "--present-mode" << QStringLiteral("Mailbox");
 	if (info.gpu_index >= 0) {
 		args << "--gpu" << QString::number(info.gpu_index);
 	}
@@ -1923,7 +1878,7 @@ static QStringList CreateEmulatorArgs(const Configuration& info) {
 		args << "--no-splash" << "--skip-notice-screen";
 	}
 	// Both ways: the emulator's default is on, so "off" must be said.
-	args << (info.tessellation_enabled ? "--tessellation" : "--no-tessellation");
+	args << "--tessellation";
 	args << "--vblank-frequency" << QString::number(info.vblank_frequency);
 	args << "--console-language" << QString::number(info.console_language);
 	args << "--vulkan-validation" << BoolArg(!zero_debug && info.vulkan_validation_enabled);
@@ -2190,18 +2145,9 @@ QProcessEnvironment MainDialogPrivate::GameEnvironment(const Configuration& info
 	} else {
 		env.remove(QStringLiteral("KYTY_STREAMLINE_DIR"));
 	}
-	if (info.wave32_compute_enabled) {
-		env.insert(QStringLiteral("KYTY_WAVE32_COMPUTE"), QStringLiteral("1"));
-	} else {
-		env.remove(QStringLiteral("KYTY_WAVE32_COMPUTE"));
-	}
-	if (info.gpl_enabled) {
-		env.insert(QStringLiteral("KYTY_GPL"), QStringLiteral("1"));
-	} else {
-		env.remove(QStringLiteral("KYTY_GPL"));
-	}
-	env.insert(QStringLiteral("KYTY_PIPELINE_FAST_FIRST_COMPUTE"),
-	           info.compute_fast_first_enabled ? QStringLiteral("1") : QStringLiteral("0"));
+	env.insert(QStringLiteral("KYTY_WAVE32_COMPUTE"), QStringLiteral("1"));
+	env.insert(QStringLiteral("KYTY_GPL"), QStringLiteral("1"));
+	env.insert(QStringLiteral("KYTY_PIPELINE_FAST_FIRST_COMPUTE"), QStringLiteral("1"));
 	if (info.zero_debug_mode_enabled) {
 		env.insert(QStringLiteral("KYTY_ZERO_DEBUG"), QStringLiteral("1"));
 		env.insert(QStringLiteral("VK_LOADER_DEBUG"), QStringLiteral("none"));
@@ -2214,11 +2160,7 @@ QProcessEnvironment MainDialogPrivate::GameEnvironment(const Configuration& info
 	} else {
 		env.remove(QStringLiteral("KYTY_ZERO_DEBUG"));
 	}
-	if (info.ir_dom_loads_enabled) {
-		env.insert(QStringLiteral("KYTY_PERF_IR_DOM_LOADS"), QStringLiteral("1"));
-	} else {
-		env.remove(QStringLiteral("KYTY_PERF_IR_DOM_LOADS"));
-	}
+	env.insert(QStringLiteral("KYTY_PERF_IR_DOM_LOADS"), QStringLiteral("1"));
 	env.insert(QStringLiteral("KYTY_VRAM_BUDGET_MB"), QString::number(std::clamp(info.vram_budget_mb, 0, 32768)));
 	env.insert(QStringLiteral("KYTY_VRAM_HEADROOM_PCT"), QString::number(std::clamp(info.vram_headroom_pct, 5, 40)));
 	env.insert(QStringLiteral("KYTY_PERF_SHADER_REUSE_MB"), QString::number(std::clamp(info.ram_shader_cache_mb, 512, 16384)));

@@ -125,10 +125,10 @@ public:
 	int                    dlss_fg_multiplier          = 2;
 	QString                render_resolution           = QStringLiteral("dynamic");
 	QString                streamline_dir;
-	bool                   wave32_compute_enabled      = false;
-	bool                   gpl_enabled                 = false;
+	bool                   wave32_compute_enabled      = true;
+	bool                   gpl_enabled                 = true;
 	bool                   compute_fast_first_enabled  = true;
-	bool                   ir_dom_loads_enabled        = false;
+	bool                   ir_dom_loads_enabled        = true;
 	bool                   zero_debug_mode_enabled     = false;
 	QString                cpu_scheduling              = QStringLiteral("auto");
 	int                    vram_budget_mb              = 11264;
