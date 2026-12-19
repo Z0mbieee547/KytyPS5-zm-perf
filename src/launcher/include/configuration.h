@@ -124,6 +124,11 @@ public:
 	bool                   dlss_fg_enabled             = false;
 	int                    dlss_fg_multiplier          = 2;
 	QString                render_resolution           = QStringLiteral("dynamic");
+	QString                graphics_preset             = QStringLiteral("medium");
+	QString                texture_quality             = QStringLiteral("medium");
+	QString                rtgi_mode                   = QStringLiteral("off");
+	bool                   sun_shadows_enabled         = true;
+	int                    anisotropic_filtering       = 8;
 	QString                streamline_dir;
 	bool                   wave32_compute_enabled      = true;
 	bool                   gpl_enabled                 = true;
@@ -176,6 +181,11 @@ public:
 		dlss_fg_enabled             = other.dlss_fg_enabled;
 		dlss_fg_multiplier          = other.dlss_fg_multiplier;
 		render_resolution           = other.render_resolution;
+		graphics_preset             = other.graphics_preset;
+		texture_quality             = other.texture_quality;
+		rtgi_mode                   = other.rtgi_mode;
+		sun_shadows_enabled         = other.sun_shadows_enabled;
+		anisotropic_filtering       = other.anisotropic_filtering;
 		streamline_dir              = other.streamline_dir;
 		wave32_compute_enabled      = other.wave32_compute_enabled;
 		gpl_enabled                 = other.gpl_enabled;
@@ -241,6 +251,11 @@ public:
 		KYTY_CFG_SET(dlss_fg_enabled);
 		KYTY_CFG_SET(dlss_fg_multiplier);
 		KYTY_CFG_SET(render_resolution);
+		KYTY_CFG_SET(graphics_preset);
+		KYTY_CFG_SET(texture_quality);
+		KYTY_CFG_SET(rtgi_mode);
+		KYTY_CFG_SET(sun_shadows_enabled);
+		KYTY_CFG_SET(anisotropic_filtering);
 		KYTY_CFG_SET(streamline_dir);
 		KYTY_CFG_SET(wave32_compute_enabled);
 		KYTY_CFG_SET(gpl_enabled);
@@ -304,6 +319,11 @@ public:
 		KYTY_CFG_GET(dlss_fg_enabled);
 		KYTY_CFG_GET(dlss_fg_multiplier);
 		KYTY_CFG_GET(render_resolution);
+		graphics_preset       = s->value("graphics_preset", graphics_preset).toString();
+		texture_quality       = s->value("texture_quality", texture_quality).toString();
+		rtgi_mode             = s->value("rtgi_mode", rtgi_mode).toString();
+		sun_shadows_enabled   = s->value("sun_shadows_enabled", sun_shadows_enabled).toBool();
+		anisotropic_filtering = s->value("anisotropic_filtering", anisotropic_filtering).toInt();
 		KYTY_CFG_GET(streamline_dir);
 		KYTY_CFG_GET(wave32_compute_enabled);
 		KYTY_CFG_GET(gpl_enabled);
