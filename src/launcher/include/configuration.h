@@ -129,6 +129,7 @@ public:
 	QString                rtgi_mode                   = QStringLiteral("off");
 	bool                   sun_shadows_enabled         = true;
 	int                    anisotropic_filtering       = 8;
+	QString                nvidia_reflex               = QStringLiteral("off");
 	QString                streamline_dir;
 	bool                   wave32_compute_enabled      = true;
 	bool                   gpl_enabled                 = true;
@@ -186,6 +187,7 @@ public:
 		rtgi_mode                   = other.rtgi_mode;
 		sun_shadows_enabled         = other.sun_shadows_enabled;
 		anisotropic_filtering       = other.anisotropic_filtering;
+		nvidia_reflex               = other.nvidia_reflex;
 		streamline_dir              = other.streamline_dir;
 		wave32_compute_enabled      = other.wave32_compute_enabled;
 		gpl_enabled                 = other.gpl_enabled;
@@ -256,6 +258,7 @@ public:
 		KYTY_CFG_SET(rtgi_mode);
 		KYTY_CFG_SET(sun_shadows_enabled);
 		KYTY_CFG_SET(anisotropic_filtering);
+		KYTY_CFG_SET(nvidia_reflex);
 		KYTY_CFG_SET(streamline_dir);
 		KYTY_CFG_SET(wave32_compute_enabled);
 		KYTY_CFG_SET(gpl_enabled);
@@ -324,6 +327,7 @@ public:
 		rtgi_mode             = s->value("rtgi_mode", rtgi_mode).toString();
 		sun_shadows_enabled   = s->value("sun_shadows_enabled", sun_shadows_enabled).toBool();
 		anisotropic_filtering = s->value("anisotropic_filtering", anisotropic_filtering).toInt();
+		nvidia_reflex         = s->value("nvidia_reflex", nvidia_reflex).toString();
 		KYTY_CFG_GET(streamline_dir);
 		KYTY_CFG_GET(wave32_compute_enabled);
 		KYTY_CFG_GET(gpl_enabled);

@@ -1577,6 +1577,16 @@ void WindowContext::CreateVulkan() {
 			device_extensions.push_back(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
 		}
 		Vr::OpenXrAppendExtensions(device_extensions, available_extensions, true);
+#ifdef VK_NV_LOW_LATENCY_2_EXTENSION_NAME
+		if (!StreamlineDlss::FgRequested()) {
+			const char* rfx = std::getenv("KYTY_NVIDIA_REFLEX");
+			const bool want_rfx = (rfx != nullptr && (std::strcmp(rfx, "on") == 0 || std::strcmp(rfx, "boost") == 0 ||
+			                                          std::strcmp(rfx, "1") == 0 || std::strcmp(rfx, "2") == 0));
+			if (want_rfx && HasExtension(available_extensions, VK_NV_LOW_LATENCY_2_EXTENSION_NAME)) {
+				device_extensions.push_back(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
+			}
+		}
+#endif
 		StreamlineDlss::AppendDeviceExtensions(device_extensions, available_extensions);
 	}
 

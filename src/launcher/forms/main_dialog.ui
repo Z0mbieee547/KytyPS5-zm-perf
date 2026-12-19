@@ -765,6 +765,13 @@
 </widget></item>
 </layout></item></layout></item>
 <item><widget class="QFrame" name="row_dlss_fg_divider"><property name="divider" stdset="0"><bool>true</bool></property></widget></item>
+<item><layout class="QHBoxLayout" name="rowNvidiaReflex"><property name="spacing"><number>24</number></property><property name="topMargin"><number>12</number></property><property name="bottomMargin"><number>12</number></property>
+<item alignment="Qt::AlignTop"><widget class="QLabel" name="rowNvidiaReflex_label"><property name="minimumSize"><size><width>280</width><height>0</height></size></property><property name="maximumSize"><size><width>280</width><height>16777215</height></size></property><property name="text"><string>NVIDIA Reflex Low Latency</string></property><property name="textStyle" stdset="0"><string notr="true">Body/Strong</string></property></widget></item>
+<item><layout class="QVBoxLayout" name="rowNvidiaReflexControl"><property name="spacing"><number>8</number></property>
+<item><widget class="QComboBox" name="graphics_nvidia_reflex"><property name="minimumSize"><size><width>280</width><height>40</height></size></property><property name="maximumSize"><size><width>280</width><height>40</height></size></property><property name="select" stdset="0"><bool>true</bool></property><property name="textStyle" stdset="0"><string notr="true">Body/Default</string></property></widget></item>
+<item><widget class="QLabel" name="row_nvidia_reflex_description"><property name="text"><string>Reduces GPU render-queue input latency on NVIDIA GPUs (VK_NV_low_latency2). Default Off for zero overhead; automatically On/Boost when DLSS Frame Generation is enabled.</string></property><property name="wordWrap"><bool>true</bool></property><property name="textStyle" stdset="0"><string notr="true">Body/Description</string></property><property name="tone" stdset="0"><string notr="true">secondary</string></property></widget></item>
+</layout></item></layout></item>
+<item><widget class="QFrame" name="row_nvidia_reflex_divider"><property name="divider" stdset="0"><bool>true</bool></property></widget></item>
 <item><layout class="QHBoxLayout" name="rowCpuScheduling"><property name="spacing"><number>24</number></property><property name="topMargin"><number>12</number></property>
 <item alignment="Qt::AlignTop"><widget class="QLabel" name="rowCpuScheduling_label"><property name="minimumSize"><size><width>280</width><height>0</height></size></property>
 <property name="maximumSize"><size><width>280</width><height>16777215</height></size></property><property name="text"><string>CPU Thread Scheduling</string></property><property name="textStyle" stdset="0"><string notr="true">Body/Strong</string></property></widget></item>
