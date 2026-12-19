@@ -668,7 +668,9 @@ bool OnDeviceCreated(GraphicContext& ctx) {
 				if (g_sl.slGetFeatureFunction(kFeatureReflex, "slReflexSetOptions", &fn_rfx) == 0 && fn_rfx != nullptr) {
 					g_sl.slReflexSetOptions = reinterpret_cast<PfnSlReflexSetOptions>(fn_rfx);
 					SlReflexOptions ropt {};
-					ropt.mode = kReflexLowLatencyBoost;
+					const char* rfx_env = std::getenv("KYTY_NVIDIA_REFLEX");
+					const bool  rfx_on_only = (rfx_env != nullptr && (std::strcmp(rfx_env, "on") == 0 || std::strcmp(rfx_env, "1") == 0));
+					ropt.mode = rfx_on_only ? 1u : kReflexLowLatencyBoost;
 					(void)g_sl.slReflexSetOptions(&ropt);
 				}
 				g_sl.max_gen     = 5u;
