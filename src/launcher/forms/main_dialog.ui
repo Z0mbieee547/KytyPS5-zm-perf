@@ -749,16 +749,16 @@
 <item><widget class="QFrame" name="row_gpu_divider"><property name="divider" stdset="0"><bool>true</bool></property></widget></item>
 <item><layout class="QHBoxLayout" name="rowDlssFg"><property name="spacing"><number>24</number></property><property name="topMargin"><number>12</number></property>
 <item alignment="Qt::AlignTop"><widget class="QLabel" name="rowDlssFg_label"><property name="minimumSize"><size><width>280</width><height>0</height></size></property>
-<property name="maximumSize"><size><width>280</width><height>16777215</height></size></property><property name="text"><string>NVIDIA DLSS Frame Generation</string></property><property name="textStyle" stdset="0"><string notr="true">Body/Strong</string></property></widget></item>
+<property name="maximumSize"><size><width>280</width><height>16777215</height></size></property><property name="text"><string>Frame Generation</string></property><property name="textStyle" stdset="0"><string notr="true">Body/Strong</string></property></widget></item>
 <item><layout class="QVBoxLayout" name="rowDlssFgControl"><property name="spacing"><number>8</number></property>
 <item><layout class="QHBoxLayout" name="rowDlssFgControlsLine"><property name="spacing"><number>12</number></property>
-<item><widget class="QCheckBox" name="graphics_dlss_fg"><property name="toggle" stdset="0"><bool>true</bool></property></widget></item>
+<item><widget class="QComboBox" name="graphics_frame_gen_mode"><property name="minimumSize"><size><width>260</width><height>40</height></size></property><property name="maximumSize"><size><width>280</width><height>40</height></size></property><property name="select" stdset="0"><bool>true</bool></property><property name="textStyle" stdset="0"><string notr="true">Body/Default</string></property></widget></item>
 <item><widget class="QComboBox" name="graphics_dlss_mult"><property name="minimumSize"><size><width>180</width><height>40</height></size></property>
 <property name="maximumSize"><size><width>180</width><height>40</height></size></property>
 <property name="select" stdset="0"><bool>true</bool></property><property name="textStyle" stdset="0"><string notr="true">Body/Default</string></property></widget></item>
 <item><spacer name="rowDlssFgSpacer"><property name="orientation"><enum>Qt::Horizontal</enum></property><property name="sizeHint" stdset="0"><size><width>40</width><height>20</height></size></property></spacer></item>
 </layout></item>
-<item><widget class="QLabel" name="row_dlss_fg_description"><property name="text"><string>Generates AI frames between rendered frames on RTX 40/50 GPUs (2x–4x smoothness, slight input latency, extra VRAM).</string></property>
+<item><widget class="QLabel" name="row_dlss_fg_description"><property name="text"><string>Generates interpolated frames between rendered frames. NVIDIA DLSS FG supports RTX 40/50 GPUs (2x-4x); AMD FSR FG works on all Vulkan 1.2 GPUs (2x, FSR 4 ML on RX 9000 / FSR 3.1 on others). Zero overhead when Off.</string></property>
 <property name="wordWrap"><bool>true</bool></property>
 <property name="textStyle" stdset="0"><string notr="true">Body/Description</string></property>
 <property name="tone" stdset="0"><string notr="true">secondary</string></property>

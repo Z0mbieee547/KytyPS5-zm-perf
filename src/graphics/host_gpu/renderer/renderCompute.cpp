@@ -2,6 +2,7 @@
 #include "common/slowFrame.h" // KYTY_TRACE_SLOW_FRAMES (diagnostic)
 #include "common/stallWatchdog.h"
 #include "graphics/presentation/streamlineDlss.h"
+#include "graphics/presentation/fsrFrameGen.h"
 #if defined(_WIN32)
 #include <windows.h>
 #undef MemoryBarrier
@@ -461,7 +462,9 @@ bool TryCaptureFsr3ForStreamline(RenderContext& ctx, vk::CommandBuffer cmd, cons
 			RawCbFsr3 r {};
 			if (SafeReadCbFsr3(bs.address, bs.size, r)) {
 				const auto col_att = (g_prep_col < b.images.size()) ? MakeSlAtt(ctx, b.images[g_prep_col]) : StreamlineDlss::SceneAttachment {};
-				StreamlineDlss::NoteFsr3PrepareInputs(cmd, MakeSlAtt(ctx, b.images[g_prep_d]), MakeSlAtt(ctx, b.images[g_prep_mv]), col_att, to_cb(r));
+				const auto d_att = MakeSlAtt(ctx, b.images[g_prep_d]); const auto mv_att = MakeSlAtt(ctx, b.images[g_prep_mv]); const auto cb_out = to_cb(r);
+				StreamlineDlss::NoteFsr3PrepareInputs(cmd, d_att, mv_att, col_att, cb_out);
+				FsrFrameGen::NoteFsr3PrepareInputs(cmd, d_att, mv_att, cb_out);
 			}
 		}
 		return false;
@@ -470,6 +473,7 @@ bool TryCaptureFsr3ForStreamline(RenderContext& ctx, vk::CommandBuffer cmd, cons
 		if (g_acc_out < b.images.size()) {
 			const auto out_att = MakeSlAtt(ctx, b.images[g_acc_out]);
 			StreamlineDlss::NoteFsr3HudlessColor(out_att);
+			FsrFrameGen::NoteFsr3HudlessColor(out_att);
 			if (StreamlineDlss::SrActive()) {
 				const auto col_att = (g_acc_col < b.images.size()) ? MakeSlAtt(ctx, b.images[g_acc_col]) : StreamlineDlss::SceneAttachment {};
 				const auto exp_att = (g_acc_exp < b.images.size()) ? MakeSlAtt(ctx, b.images[g_acc_exp]) : StreamlineDlss::SceneAttachment {};
@@ -525,7 +529,9 @@ bool TryCaptureFsr3ForStreamline(RenderContext& ctx, vk::CommandBuffer cmd, cons
 		std::fprintf(stderr, "DLSS_FSR3_HOOK prepare_inputs: hash=0x%016llx cb=%u dep=%u mv=%u col=%d rw=%u\n",
 		             (unsigned long long)g_prep_h, cb_i, d_i, mv_i, col_i == UINT32_MAX ? -1 : int(col_i), rw);
 		const auto col_att = (col_i != UINT32_MAX) ? MakeSlAtt(ctx, b.images[col_i]) : StreamlineDlss::SceneAttachment {};
-		StreamlineDlss::NoteFsr3PrepareInputs(cmd, MakeSlAtt(ctx, b.images[d_i]), MakeSlAtt(ctx, b.images[mv_i]), col_att, to_cb(r));
+		const auto d_att = MakeSlAtt(ctx, b.images[d_i]); const auto mv_att = MakeSlAtt(ctx, b.images[mv_i]); const auto cb_out = to_cb(r);
+				StreamlineDlss::NoteFsr3PrepareInputs(cmd, d_att, mv_att, col_att, cb_out);
+				FsrFrameGen::NoteFsr3PrepareInputs(cmd, d_att, mv_att, cb_out);
 	} else if (g_acc_h == 0 && rw == 3u && o_i != UINT32_MAX) {
 		g_acc_h = prog.shader_hash; g_acc_cb = cb_i; g_acc_out = o_i; g_acc_col = col_i; g_acc_exp = exp_i;
 		std::fprintf(stderr, "DLSS_FSR3_HOOK accumulate: hash=0x%016llx cb=%u col=%d exp=%d out=%u rw=%u\n",
@@ -539,6 +545,7 @@ bool TryCaptureFsr3ForStreamline(RenderContext& ctx, vk::CommandBuffer cmd, cons
 		}
 		const auto out_att = MakeSlAtt(ctx, b.images[o_i]);
 		StreamlineDlss::NoteFsr3HudlessColor(out_att);
+			FsrFrameGen::NoteFsr3HudlessColor(out_att);
 		if (StreamlineDlss::SrActive()) {
 			const auto col_att = (col_i != UINT32_MAX) ? MakeSlAtt(ctx, b.images[col_i]) : StreamlineDlss::SceneAttachment {};
 			const auto exp_att = (exp_i != UINT32_MAX) ? MakeSlAtt(ctx, b.images[exp_i]) : StreamlineDlss::SceneAttachment {};
@@ -773,7 +780,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
 	sub_timer.reset();
-	if (StreamlineDlss::Active()) [[unlikely]] {
+	if (StreamlineDlss::Active() || FsrFrameGen::Active()) [[unlikely]] {
 		if (TryCaptureFsr3ForStreamline(m_context, vk_buffer, program, bindings)) {
 			m_context.GetBufferCache().NoteCommandEmitted();
 			SetComputeAccessPending();

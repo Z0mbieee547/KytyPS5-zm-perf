@@ -27,6 +27,7 @@
 #include "graphics/presentation/renderDoc.h"
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/streamlineDlss.h"
+#include "graphics/presentation/fsrFrameGen.h"
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window/windowInternal.h"
 
@@ -557,8 +558,10 @@ void Swapchain::Create() {
 		}
 	}
 #endif
-	RequireVulkanSuccess(graphics.device.createSwapchainKHR(&create_info, nullptr, &m_handle),
-	                     "vkCreateSwapchainKHR");
+	if (!FsrFrameGen::CreateSwapchain(graphics, create_info, &m_handle)) {
+		RequireVulkanSuccess(graphics.device.createSwapchainKHR(&create_info, nullptr, &m_handle),
+		                     "vkCreateSwapchainKHR");
+	}
 	EXIT_IF(m_handle == nullptr);
 	LOGF("Vulkan presentation: %s\n", m_hdr_active ? "HDR10 (PQ)" : "SDR");
 #ifdef VK_NV_LOW_LATENCY_2_EXTENSION_NAME
@@ -588,7 +591,7 @@ void Swapchain::Create() {
 
 	m_images = EnumerateVulkan<vk::Image>(
 	    "vkGetSwapchainImagesKHR", [&](uint32_t* count, vk::Image* images) {
-		    return graphics.device.getSwapchainImagesKHR(m_handle, count, images);
+		    return FsrFrameGen::Active() ? FsrFrameGen::GetSwapchainImages(graphics.device, m_handle, count, images) : graphics.device.getSwapchainImagesKHR(m_handle, count, images);
 	    });
 	EXIT_NOT_IMPLEMENTED(m_images.empty());
 
@@ -679,7 +682,11 @@ void Swapchain::Destroy() {
 	m_reflex_present_id = 0;
 #endif
 	if (m_handle != nullptr) {
-		graphics.device.destroySwapchainKHR(m_handle, nullptr);
+		if (FsrFrameGen::Active()) {
+			FsrFrameGen::DestroySwapchain(graphics, m_handle);
+		} else {
+			graphics.device.destroySwapchainKHR(m_handle, nullptr);
+		}
 	}
 
 	m_handle        = nullptr;
@@ -741,9 +748,13 @@ Swapchain::Status Swapchain::AcquireNextImage(CommandScheduler& scheduler) {
 #endif
 	scheduler.Wait(m_image_acquired_ticks[m_frame_index]);
 	m_image_index     = static_cast<uint32_t>(-1);
-	const auto result = m_window.graphic_ctx.device.acquireNextImageKHR(
-	    m_handle, std::numeric_limits<uint64_t>::max(), m_image_acquired[m_frame_index], nullptr,
-	    &m_image_index);
+	const auto result = FsrFrameGen::Active()
+	                        ? FsrFrameGen::AcquireNextImage(m_window.graphic_ctx.device, m_handle,
+	                                                        std::numeric_limits<uint64_t>::max(),
+	                                                        m_image_acquired[m_frame_index], nullptr, &m_image_index)
+	                        : m_window.graphic_ctx.device.acquireNextImageKHR(
+	                              m_handle, std::numeric_limits<uint64_t>::max(), m_image_acquired[m_frame_index], nullptr,
+	                              &m_image_index);
 	switch (result) {
 		case vk::Result::eSuccess: break;
 		case vk::Result::eSuboptimalKHR:
@@ -1077,6 +1088,9 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 		hudless.height = m_extent.height;
 		StreamlineDlss::TagFrameForPresent(vk_command, hudless, m_extent);
 	}
+	if (FsrFrameGen::Active()) {
+		FsrFrameGen::OnBeforePresent(vk_command, m_images[m_image_index], m_format, m_extent, m_hdr_active);
+	}
 }
 
 uint64_t Swapchain::Submit(CommandScheduler& scheduler) {
@@ -1111,7 +1125,10 @@ Swapchain::Status Swapchain::Present() {
 	SetReflexMarker(VK_LATENCY_MARKER_PRESENT_START_NV);
 #endif
 	vk::Result result;
-	{
+	if (FsrFrameGen::Active()) {
+		CommandRecorder::SyncQueue();
+		result = FsrFrameGen::QueuePresent(m_window.graphic_ctx.queue, &present);
+	} else {
 		CommandRecorder::SyncQueue(); // before the queue lock
 		QueueLockGuard lock(m_window.graphic_ctx.queue_mutex, "swapchain.cpp:1019");
 		result = m_window.graphic_ctx.queue.presentKHR(&present);
