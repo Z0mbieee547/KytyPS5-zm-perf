@@ -110,6 +110,16 @@ struct GraphicContext {
 	Common::Mutex                      queue_mutex;
 	uint32_t                           queue_family = static_cast<uint32_t>(-1);
 	vk::Queue                          queue        = nullptr;
+	// Extra queues allocated only when AMD FSR Frame Generation (KYTY_FSR_FG=1) is requested.
+	uint32_t                           fsr_async_family   = static_cast<uint32_t>(-1);
+	uint32_t                           fsr_async_index    = 0;
+	vk::Queue                          fsr_async_queue    = nullptr;
+	uint32_t                           fsr_present_family = static_cast<uint32_t>(-1);
+	uint32_t                           fsr_present_index  = 0;
+	vk::Queue                          fsr_present_queue  = nullptr;
+	uint32_t                           fsr_acquire_family = static_cast<uint32_t>(-1);
+	uint32_t                           fsr_acquire_index  = 0;
+	vk::Queue                          fsr_acquire_queue  = nullptr;
 
 	[[nodiscard]] const vk::PhysicalDeviceProperties& GetPhysicalDeviceProperties() const {
 		return physical_device_properties;
