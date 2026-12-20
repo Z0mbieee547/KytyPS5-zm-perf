@@ -13,6 +13,17 @@ namespace Libs::Graphics::FsrFrameGen {
 // Returns true iff AMD FidelityFX Frame Generation + Swapchain are active.
 [[nodiscard]] bool Active();
 
+struct OverlayStats {
+	bool     active         = false;
+	bool     interpolating  = false;
+	bool     has_depth      = false;
+	bool     has_mvec       = false;
+	uint32_t presented_last = 1;
+	double   fg_fps         = 0.0;
+	char     provider[32]   = {};
+};
+[[nodiscard]] OverlayStats GetOverlayStats() noexcept;
+
 // Creates the AMD FSR Frame Generation Vulkan swapchain + FG context.
 // Returns false on missing DLLs or error so the caller falls back cleanly to standard vkCreateSwapchainKHR.
 bool CreateSwapchain(GraphicContext& ctx, const vk::SwapchainCreateInfoKHR& create_info,

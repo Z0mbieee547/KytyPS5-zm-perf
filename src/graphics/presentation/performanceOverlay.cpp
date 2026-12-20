@@ -1,4 +1,5 @@
 #include "graphics/presentation/performanceOverlay.h"
+#include "graphics/presentation/fsrFrameGen.h"
 #include "graphics/presentation/streamlineDlss.h"
 
 #include "common/debugCounters.h"
@@ -423,17 +424,32 @@ void Refresh(Snapshot& shown, const GraphicContext& graphics, Clock::time_point 
 
 void DlssOverlayRows(const Snapshot& shown) {
 	const auto dlss = StreamlineDlss::GetOverlayStats();
-	if (!dlss.active && !dlss.sr_active) return;
-	if (dlss.sr_active) {
-		const char* sr_state = dlss.sr_evals > 0u ? "Active" : "Waiting";
-		Row("DLSS Super Res", Fmt("%s  (%s)", dlss.sr_mode, sr_state), dlss.sr_evals > 0u ? GOOD : MEDIUM);
+	if (dlss.active || dlss.sr_active) {
+		if (dlss.sr_active) {
+			const char* sr_state = dlss.sr_evals > 0u ? "Active" : "Waiting";
+			Row("DLSS Super Res", Fmt("%s  (%s)", dlss.sr_mode, sr_state), dlss.sr_evals > 0u ? GOOD : MEDIUM);
+		}
+		if (dlss.active) {
+			const double fg_fps = dlss.fg_fps > 0.1 ? dlss.fg_fps : (shown.fps * static_cast<double>(dlss.presented_last));
+			const char*  state  = dlss.presented_last > 1u ? "Active" : (dlss.has_depth && dlss.has_mvec ? "Armed" : "Waiting");
+			Row("DLSS Frame Gen", Fmt("%ux  (%s)", dlss.target_mult, state), dlss.presented_last > 1u ? GOOD : MEDIUM);
+			Row("Original FPS", Fmt("%.1f FPS  (%.1f ms)", shown.fps, shown.frame_ms), FrameTimeColor(shown.frame_ms));
+			Row("Frame Gen FPS", Fmt("%.1f FPS  (%ux out)", fg_fps, dlss.presented_last),
+			    FrameTimeColor(fg_fps > 0.1 ? 1000.0 / fg_fps : shown.frame_ms));
+		}
+		return;
 	}
-	if (!dlss.active) return;
-	const double fg_fps = dlss.fg_fps > 0.1 ? dlss.fg_fps : (shown.fps * static_cast<double>(dlss.presented_last));
-	const char*  state  = dlss.presented_last > 1u ? "Active" : (dlss.has_depth && dlss.has_mvec ? "Armed" : "Waiting");
-	Row("DLSS Frame Gen", Fmt("%ux  (%s)", dlss.target_mult, state), dlss.presented_last > 1u ? GOOD : MEDIUM);
+	if (!FsrFrameGen::Active()) return;
+	const auto   fsr    = FsrFrameGen::GetOverlayStats();
+	const double fg_fps = fsr.fg_fps > 0.1 ? fsr.fg_fps : (shown.fps * static_cast<double>(fsr.presented_last));
+	const char*  state  = fsr.interpolating ? "Active" : (fsr.has_depth && fsr.has_mvec ? "Armed" : "Waiting");
+	if (fsr.provider[0] != '\0') {
+		Row("FSR Frame Gen", Fmt("2x  (%s, %s)", state, fsr.provider), fsr.interpolating ? GOOD : MEDIUM);
+	} else {
+		Row("FSR Frame Gen", Fmt("2x  (%s)", state), fsr.interpolating ? GOOD : MEDIUM);
+	}
 	Row("Original FPS", Fmt("%.1f FPS  (%.1f ms)", shown.fps, shown.frame_ms), FrameTimeColor(shown.frame_ms));
-	Row("Frame Gen FPS", Fmt("%.1f FPS  (%ux out)", fg_fps, dlss.presented_last),
+	Row("Frame Gen FPS", Fmt("%.1f FPS  (%ux out)", fg_fps, fsr.presented_last),
 	    FrameTimeColor(fg_fps > 0.1 ? 1000.0 / fg_fps : shown.frame_ms));
 }
 

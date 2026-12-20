@@ -4,6 +4,8 @@
 #include "graphics/host_gpu/queueLockSite.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -34,6 +36,7 @@ namespace Libs::Graphics::FsrFrameGen {
 
 bool Requested() { return false; }
 bool Active() { return false; }
+OverlayStats GetOverlayStats() noexcept { return {}; }
 bool CreateSwapchain(GraphicContext&, const vk::SwapchainCreateInfoKHR&, vk::SwapchainKHR*) { return false; }
 void DestroySwapchain(GraphicContext&, vk::SwapchainKHR) {}
 vk::Result GetSwapchainImages(vk::Device, vk::SwapchainKHR, uint32_t*, vk::Image*) { return vk::Result::eErrorFeatureNotPresent; }
@@ -49,9 +52,17 @@ void Shutdown() {}
 namespace {
 
 struct State {
-	bool         tried_load     = false;
-	bool         dll_loaded     = false;
-	bool         active         = false;
+	bool                  tried_load     = false;
+	bool                  dll_loaded     = false;
+	std::atomic<bool>     active         {false};
+	std::atomic<bool>     has_depth      {false};
+	std::atomic<bool>     has_mvec       {false};
+	std::atomic<bool>     interpolating  {false};
+	std::atomic<uint32_t> presented_last {1u};
+	std::atomic<double>   fg_fps         {0.0};
+	char                  provider[32]   {};
+	uint64_t              last_present_count = 0;
+	std::chrono::steady_clock::time_point last_fps_tp {};
 	HMODULE      loader_dll     = nullptr;
 	ffxFunctions fn {};
 
@@ -140,8 +151,13 @@ FfxApiResource MakeFfxImageResource(const StreamlineDlss::SceneAttachment& att, 
 }
 
 ffxReturnCode_t FfxDispatchCallback(ffxDispatchDescFrameGeneration* params, void*) {
-	if (!g_fg.active || g_fg.fg_ctx == nullptr || params == nullptr) return FFX_API_RETURN_ERROR;
-	return g_fg.fn.Dispatch(&g_fg.fg_ctx, &params->header);
+	if (!g_fg.active.load(std::memory_order_relaxed) || g_fg.fg_ctx == nullptr || params == nullptr) return FFX_API_RETURN_ERROR;
+	const auto rc = g_fg.fn.Dispatch(&g_fg.fg_ctx, &params->header);
+	if (rc == FFX_API_RETURN_OK) {
+		g_fg.interpolating.store(true, std::memory_order_relaxed);
+		g_fg.presented_last.store(2u, std::memory_order_relaxed);
+	}
+	return rc;
 }
 
 } // namespace
@@ -152,7 +168,19 @@ bool Requested() {
 	return v != nullptr && v[0] == '1';
 }
 
-bool Active() { return g_fg.active; }
+bool Active() { return g_fg.active.load(std::memory_order_relaxed); }
+
+OverlayStats GetOverlayStats() noexcept {
+	OverlayStats s {};
+	s.active         = g_fg.active.load(std::memory_order_relaxed);
+	s.interpolating  = g_fg.interpolating.load(std::memory_order_relaxed);
+	s.has_depth      = g_fg.has_depth.load(std::memory_order_relaxed);
+	s.has_mvec       = g_fg.has_mvec.load(std::memory_order_relaxed);
+	s.presented_last = g_fg.presented_last.load(std::memory_order_relaxed);
+	s.fg_fps         = g_fg.fg_fps.load(std::memory_order_relaxed);
+	std::memcpy(s.provider, g_fg.provider, sizeof(s.provider));
+	return s;
+}
 bool CreateSwapchain(GraphicContext& ctx, const vk::SwapchainCreateInfoKHR& create_info,
                      vk::SwapchainKHR* out_swapchain) {
 	if (!Requested() || out_swapchain == nullptr) return false;
@@ -164,10 +192,14 @@ bool CreateSwapchain(GraphicContext& ctx, const vk::SwapchainCreateInfoKHR& crea
 	g_fg.hdr     = (create_info.imageFormat == vk::Format::eA2B10G10R10UnormPack32 ||
 	                create_info.imageFormat == vk::Format::eR16G16B16A16Sfloat);
 
-	VkQueueInfoFFXAPI qinfo {};
-	qinfo.queue       = static_cast<VkQueue>(ctx.queue);
-	qinfo.familyIndex = ctx.queue_family;
-	qinfo.submitFunc  = &FfxLockedQueueSubmit;
+	auto make_qinfo = [&](vk::Queue q, uint32_t fam) -> VkQueueInfoFFXAPI {
+		VkQueueInfoFFXAPI qi {};
+		const bool is_game_q = (q == nullptr || q == ctx.queue);
+		qi.queue       = static_cast<VkQueue>(is_game_q ? ctx.queue : q);
+		qi.familyIndex = is_game_q ? ctx.queue_family : fam;
+		qi.submitFunc  = is_game_q ? &FfxLockedQueueSubmit : nullptr;
+		return qi;
+	};
 
 	VkSwapchainKHR vk_sw = VK_NULL_HANDLE;
 	ffxCreateContextDescFrameGenerationSwapChainVersionVK sw_ver {};
@@ -182,10 +214,10 @@ bool CreateSwapchain(GraphicContext& ctx, const vk::SwapchainCreateInfoKHR& crea
 	sw_desc.swapchain         = &vk_sw;
 	sw_desc.allocator         = nullptr;
 	sw_desc.createInfo        = static_cast<VkSwapchainCreateInfoKHR>(create_info);
-	sw_desc.gameQueue         = qinfo;
-	sw_desc.asyncComputeQueue = qinfo;
-	sw_desc.presentQueue      = qinfo;
-	sw_desc.imageAcquireQueue = qinfo;
+	sw_desc.gameQueue         = make_qinfo(ctx.queue, ctx.queue_family);
+	sw_desc.asyncComputeQueue = make_qinfo(ctx.fsr_async_queue, ctx.fsr_async_family);
+	sw_desc.presentQueue      = make_qinfo(ctx.fsr_present_queue, ctx.fsr_present_family);
+	sw_desc.imageAcquireQueue = make_qinfo(ctx.fsr_acquire_queue, ctx.fsr_acquire_family);
 
 	const ffxReturnCode_t sw_rc = g_fg.fn.CreateContext(&g_fg.swapchain_ctx, &sw_desc.header, nullptr);
 	if (sw_rc != FFX_API_RETURN_OK || vk_sw == VK_NULL_HANDLE) {
@@ -240,19 +272,35 @@ bool CreateSwapchain(GraphicContext& ctx, const vk::SwapchainCreateInfoKHR& crea
 		return false;
 	}
 
-	g_fg.swapchain = vk_sw;
-	g_fg.frame_id  = 0;
-	g_fg.active    = true;
+	g_fg.provider[0] = '\0';
+	{
+		ffxQueryGetProviderVersion pv {};
+		pv.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
+		if (g_fg.fn.Query(&g_fg.fg_ctx, &pv.header) == FFX_API_RETURN_OK && pv.versionName != nullptr) {
+			std::snprintf(g_fg.provider, sizeof(g_fg.provider), "%s", pv.versionName);
+		}
+	}
+	g_fg.swapchain          = vk_sw;
+	g_fg.frame_id           = 0;
+	g_fg.last_present_count = 0;
+	g_fg.last_fps_tp        = std::chrono::steady_clock::now();
+	g_fg.has_depth.store(false, std::memory_order_relaxed);
+	g_fg.has_mvec.store(false, std::memory_order_relaxed);
+	g_fg.interpolating.store(false, std::memory_order_relaxed);
+	g_fg.presented_last.store(1u, std::memory_order_relaxed);
+	g_fg.fg_fps.store(0.0, std::memory_order_relaxed);
+	g_fg.active.store(true, std::memory_order_release);
 	*out_swapchain = vk::SwapchainKHR(vk_sw);
-	std::fprintf(stderr, "FSR_FG: active on '%s' (%ux%u, %s)\n",
+	std::fprintf(stderr, "FSR_FG: active on '%s' (%ux%u, %s, FSR %s)\n",
 	             ctx.physical_device_properties.deviceName.data(),
 	             create_info.imageExtent.width, create_info.imageExtent.height,
-	             g_fg.hdr ? "HDR" : "SDR");
+	             g_fg.hdr ? "HDR" : "SDR",
+	             g_fg.provider[0] != '\0' ? g_fg.provider : "unknown");
 	return true;
 }
 void DestroySwapchain(GraphicContext& ctx, vk::SwapchainKHR swapchain) {
-	if (!g_fg.active && g_fg.swapchain_ctx == nullptr && g_fg.fg_ctx == nullptr) return;
-	g_fg.active = false;
+	if (!g_fg.active.load(std::memory_order_relaxed) && g_fg.swapchain_ctx == nullptr && g_fg.fg_ctx == nullptr) return;
+	g_fg.active.store(false, std::memory_order_release);
 	if (g_fg.swapchain_ctx != nullptr && g_fg.fn.Dispatch != nullptr) {
 		ffxDispatchDescFrameGenerationSwapChainWaitForPresentsVK wait_desc {};
 		wait_desc.header.type = FFX_API_DISPATCH_DESC_TYPE_FGSWAPCHAIN_WAIT_FOR_PRESENTS_VK;
@@ -276,7 +324,7 @@ void DestroySwapchain(GraphicContext& ctx, vk::SwapchainKHR swapchain) {
 }
 
 vk::Result GetSwapchainImages(vk::Device device, vk::SwapchainKHR swapchain, uint32_t* count, vk::Image* images) {
-	if (!g_fg.active || g_fg.sw_fns.pOutGetSwapchainImagesKHR == nullptr) return vk::Result::eErrorFeatureNotPresent;
+	if (!g_fg.active.load(std::memory_order_relaxed) || g_fg.sw_fns.pOutGetSwapchainImagesKHR == nullptr) return vk::Result::eErrorFeatureNotPresent;
 	return static_cast<vk::Result>(g_fg.sw_fns.pOutGetSwapchainImagesKHR(
 	    static_cast<VkDevice>(device), static_cast<VkSwapchainKHR>(swapchain), count,
 	    reinterpret_cast<VkImage*>(images)));
@@ -284,21 +332,34 @@ vk::Result GetSwapchainImages(vk::Device device, vk::SwapchainKHR swapchain, uin
 
 vk::Result AcquireNextImage(vk::Device device, vk::SwapchainKHR swapchain, uint64_t timeout,
                             vk::Semaphore semaphore, vk::Fence fence, uint32_t* image_index) {
-	if (!g_fg.active || g_fg.sw_fns.pOutAcquireNextImageKHR == nullptr) return vk::Result::eErrorFeatureNotPresent;
+	if (!g_fg.active.load(std::memory_order_relaxed) || g_fg.sw_fns.pOutAcquireNextImageKHR == nullptr) return vk::Result::eErrorFeatureNotPresent;
 	return static_cast<vk::Result>(g_fg.sw_fns.pOutAcquireNextImageKHR(
 	    static_cast<VkDevice>(device), static_cast<VkSwapchainKHR>(swapchain), timeout,
 	    static_cast<VkSemaphore>(semaphore), static_cast<VkFence>(fence), image_index));
 }
 
 vk::Result QueuePresent(vk::Queue queue, const vk::PresentInfoKHR* present_info) {
-	if (!g_fg.active || g_fg.sw_fns.pOutQueuePresentKHR == nullptr) return vk::Result::eErrorFeatureNotPresent;
-	return static_cast<vk::Result>(g_fg.sw_fns.pOutQueuePresentKHR(
+	if (!g_fg.active.load(std::memory_order_relaxed) || g_fg.sw_fns.pOutQueuePresentKHR == nullptr) return vk::Result::eErrorFeatureNotPresent;
+	const auto res = static_cast<vk::Result>(g_fg.sw_fns.pOutQueuePresentKHR(
 	    static_cast<VkQueue>(queue), reinterpret_cast<const VkPresentInfoKHR*>(present_info)));
+	if (g_fg.sw_fns.pOutGetLastPresentCountFFXAPI != nullptr && g_fg.swapchain != VK_NULL_HANDLE) {
+		const auto now = std::chrono::steady_clock::now();
+		const double dt = std::chrono::duration<double>(now - g_fg.last_fps_tp).count();
+		if (dt >= 0.5) {
+			const uint64_t pc = g_fg.sw_fns.pOutGetLastPresentCountFFXAPI(g_fg.swapchain);
+			if (g_fg.last_present_count > 0 && pc >= g_fg.last_present_count) {
+				g_fg.fg_fps.store(static_cast<double>(pc - g_fg.last_present_count) / dt, std::memory_order_relaxed);
+			}
+			g_fg.last_present_count = pc;
+			g_fg.last_fps_tp        = now;
+		}
+	}
+	return res;
 }
 
 void NoteFsr3PrepareInputs(vk::CommandBuffer cmd, const StreamlineDlss::SceneAttachment& depth,
                            const StreamlineDlss::SceneAttachment& mvec, const StreamlineDlss::Fsr3Constants& cb) {
-	if (!g_fg.active || g_fg.fg_ctx == nullptr || cmd == nullptr) return;
+	if (!g_fg.active.load(std::memory_order_relaxed) || g_fg.fg_ctx == nullptr || cmd == nullptr) return;
 	if (depth.image == nullptr || mvec.image == nullptr || !cb.valid) return;
 
 	std::lock_guard<std::mutex> lk(g_fg.inputs_mu);
@@ -326,24 +387,30 @@ void NoteFsr3PrepareInputs(vk::CommandBuffer cmd, const StreamlineDlss::SceneAtt
 	prep.cameraRight[0]      = 1.0f;
 	prep.cameraForward[2]    = 1.0f;
 
+	g_fg.has_depth.store(true, std::memory_order_relaxed);
+	g_fg.has_mvec.store(true, std::memory_order_relaxed);
 	if (g_fg.fn.Dispatch(&g_fg.fg_ctx, &prep.header) == FFX_API_RETURN_OK) {
 		g_fg.prepared_this_frame = true;
 	}
 }
 
 void NoteFsr3HudlessColor(const StreamlineDlss::SceneAttachment& hudless) {
-	if (!g_fg.active) return;
+	if (!g_fg.active.load(std::memory_order_relaxed)) return;
 	std::lock_guard<std::mutex> lk(g_fg.inputs_mu);
 	g_fg.hudless = hudless;
 }
 
 void OnBeforePresent(vk::CommandBuffer, vk::Image, vk::Format, vk::Extent2D extent, bool) {
-	if (!g_fg.active || g_fg.fg_ctx == nullptr || g_fg.swapchain == VK_NULL_HANDLE) return;
+	if (!g_fg.active.load(std::memory_order_relaxed) || g_fg.fg_ctx == nullptr || g_fg.swapchain == VK_NULL_HANDLE) return;
 
 	std::lock_guard<std::mutex> lk(g_fg.inputs_mu);
 	const uint64_t fid = ++g_fg.frame_id;
 	const bool enable_fg = g_fg.prepared_this_frame;
 	g_fg.prepared_this_frame = false;
+	if (!enable_fg) {
+		g_fg.interpolating.store(false, std::memory_order_relaxed);
+		g_fg.presented_last.store(1u, std::memory_order_relaxed);
+	}
 
 	ffxConfigureDescFrameGeneration cfg {};
 	cfg.header.type             = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
@@ -363,7 +430,7 @@ void OnBeforePresent(vk::CommandBuffer, vk::Image, vk::Format, vk::Extent2D exte
 }
 
 void Shutdown() {
-	g_fg.active = false;
+	g_fg.active.store(false, std::memory_order_release);
 	if (g_fg.loader_dll != nullptr) {
 		FreeLibrary(g_fg.loader_dll);
 		g_fg.loader_dll = nullptr;
