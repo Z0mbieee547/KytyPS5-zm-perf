@@ -38,7 +38,9 @@
 #include <cstdlib>
 #include <filesystem>
 #include <string_view>
+#include <cstdint>
 #include <thread>
+#include <vector>
 
 namespace Emulator {
 
@@ -135,13 +137,49 @@ static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& 
 		subsystems.Initialize<Libs::Controller::Lifecycle>();
 		subsystems.Initialize<Libs::Audio::Lifecycle>();
 #if defined(_WIN32)
-		// Keep DriverDmemBase (0x0fe0000000) free while Vulkan/Streamline/CUDA initializes its UVA pool.
-		void* dmem_guard = VirtualAlloc(reinterpret_cast<void*>(0x0800000000ull), 128ull * 1024ull * 1024ull * 1024ull,
-		                                MEM_RESERVE, PAGE_NOACCESS);
+		// Keep DriverDmemBase (0x0fe0000000) and the full PS5 HOST_USER VA range
+		// (0x1000000000..0xfbffffffff) free while Vulkan/Streamline/CUDA initializes its UVA pool.
+		// On 32 GB+ GPUs (e.g. RTX 5090), NVIDIA's UVA reservation can exceed 128 GiB and overlap
+		// 0x5000000000 if only 0x0800000000..0x2800000000 is guarded.
+		constexpr uint64_t kGuestVaGuardStart = 0x0800000000ull;
+		constexpr uint64_t kGuestVaGuardEnd   = 0xfc00000000ull;
+		SYSTEM_INFO si {};
+		GetSystemInfo(&si);
+		const uint64_t gran = si.dwAllocationGranularity != 0 ? static_cast<uint64_t>(si.dwAllocationGranularity) : 0x10000ull;
+		std::vector<void*> guest_va_guards;
+		uint64_t cursor = kGuestVaGuardStart;
+		while (cursor < kGuestVaGuardEnd) {
+			MEMORY_BASIC_INFORMATION mbi {};
+			if (VirtualQuery(reinterpret_cast<LPCVOID>(cursor), &mbi, sizeof(mbi)) == 0 || mbi.RegionSize == 0) {
+				break;
+			}
+			const uint64_t reg_base = reinterpret_cast<uint64_t>(mbi.BaseAddress);
+			const uint64_t reg_end  = reg_base + static_cast<uint64_t>(mbi.RegionSize);
+			if (mbi.State == MEM_FREE) {
+				const uint64_t clamped_start = reg_base > kGuestVaGuardStart ? reg_base : kGuestVaGuardStart;
+				const uint64_t clamped_end   = reg_end < kGuestVaGuardEnd ? reg_end : kGuestVaGuardEnd;
+				const uint64_t aligned_start = (clamped_start + gran - 1ull) & ~(gran - 1ull);
+				const uint64_t aligned_end   = clamped_end & ~(gran - 1ull);
+				if (aligned_end > aligned_start) {
+					void* guard = VirtualAlloc(reinterpret_cast<void*>(aligned_start),
+					                           static_cast<SIZE_T>(aligned_end - aligned_start),
+					                           MEM_RESERVE, PAGE_NOACCESS);
+					if (guard != nullptr) {
+						guest_va_guards.push_back(guard);
+					}
+				}
+			}
+			if (reg_end <= cursor) {
+				break;
+			}
+			cursor = reg_end;
+		}
 #endif
 		Libs::Graphics::PreInitWindow();
 #if defined(_WIN32)
-		if (dmem_guard != nullptr) { VirtualFree(dmem_guard, 0, MEM_RELEASE); }
+		for (void* guard: guest_va_guards) {
+			VirtualFree(guard, 0, MEM_RELEASE);
+		}
 #endif
 		subsystems.Initialize<Libs::LibKernel::Memory::Lifecycle>();
 		subsystems.Initialize<Libs::Graphics::Lifecycle>();
