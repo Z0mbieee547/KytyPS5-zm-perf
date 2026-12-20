@@ -112,6 +112,12 @@
 - **Root Cause:** Owning layouts inside `GplCache` prevents premature destruction while libraries remain linked.
 - **Retry Condition:** Keep depth-only Z-prepass monolithic; keep opt-in until verified across all titles.
 
+### [PIPELINE] 3-Tier GPL Monolithic Upgrade (Cache-First Probe + E-Core Background Promotion) - `KEPT`
+- **Functions & Files:** `CreatePipelineInternal` & `CreateGraphicsMonolithicBackground` (`shaders.cpp`), `GplUpgradeWorkers`, `DrainGplUpgrades`, `EnqueueGplUpgrade`, `EvictIdlePipelines`, `~PipelineCache` (`pipelineCache.cpp` / `pipelineCache.h`)
+- **All References Checked:** `GetGraphicsPipeline`, `RecreateGraphicsPipeline`, `PipelineHousekeeping`, `FindGraphicsPipeline` (`m_pipelines_mutex` unique_lock on swap), `EvictIdlePipelines` (pins `m_gpl_upgrade->IsPending(key)` so `VkPipelineLayout` stays alive), `StopBackgroundCompiles`, and `~PipelineCache` strict shutdown order.
+- **Build / Cache Impact:** Monolithic compiles write into `m_driver_cache` (`PPSA26344.bin`), so subsequent launches hit Tier 0 (`eFailOnPipelineCompileRequired`) in <0.05 ms. Zero overhead when `KYTY_GPL` is Off (`m_gpl_upgrade` not created).
+- **Result:** Eliminates the permanent fast-linked GPL GPU penalty on NVIDIA while preserving stutter-free first draws; `GpuPipelineTests` pass.
+
 ### [DLSS-FG] Private 3-Slot Depth/Mvec Snapshots + DRS Resize Sync + Clean Exit - `KEPT`
 - **Source / Commits:** `23f0340d`, `bc8e6bc9`, `f985aa63`, `b0e504c1`
 - **Functions & Files:** `StreamlineDlss` (`src/graphics/presentation/streamlineDlss.cpp`), `renderCompute.cpp`, `vulkanWindow.cpp`

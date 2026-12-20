@@ -281,6 +281,7 @@ private:
 	struct TableCompileJob;
 	class TableCompileWorkers;
 	class FastFirstComputeWorkers;
+	class GplUpgradeWorkers;
 
 public:
 	struct GraphicsPipelineKey {
@@ -379,6 +380,7 @@ private:
 	std::unordered_map<GraphicsPipelineKey, std::shared_ptr<TableCompileJob>, GraphicsPipelineKeyHash> m_table_pending;
 	bool                                 m_table_workers_stopped = false;
 	std::unique_ptr<FastFirstComputeWorkers> m_fast_first_compute;
+	std::unique_ptr<GplUpgradeWorkers>       m_gpl_upgrade;
 	// KYTY_TRACE_MEM_CENSUS: driver-cache bytes loaded at start, and written by the last save (its thread stores it).
 	uint64_t                               m_cache_loaded_bytes = 0;
 	std::shared_ptr<std::atomic<uint64_t>> m_cache_saved_bytes  = std::make_shared<std::atomic<uint64_t>>(0);
@@ -388,6 +390,10 @@ private:
 	// What every request of a pipeline does first: StartBackgroundCompiles and SaveIfDue.
 	void PipelineHousekeeping();
 	void DrainFastFirstCompute();
+	void DrainGplUpgrades();
+	void EnqueueGplUpgrade(const GraphicsPipelineKey& key, std::span<const ShaderVertexInputInfo> vertex_info,
+	                       const ShaderPixelInputInfo* ps_input_info, const GraphicsPrograms& programs,
+	                       const Pipeline& fast_pipeline);
 
 public:
 	// KYTY_SHADER_PRECOMPILE: joins the background compiles; RenderContext calls it before it destroys the
@@ -432,7 +438,17 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
                             const ShaderPixelInputInfo*            ps_input_info,
                             const PipelineCache::GraphicsPrograms& programs,
                             const PipelineStaticParameters&        static_params,
-                            vk::PipelineCache                      driver_cache);
+                            vk::PipelineCache                      driver_cache,
+                            bool*                                  out_gpl_fast_linked = nullptr);
+vk::Pipeline CreateGraphicsMonolithicBackground(GraphicContext&                        graphics,
+                                                const PipelineRenderingState&          rendering,
+                                                const PipelineVertexInputState&        vertex_input,
+                                                std::span<const ShaderVertexInputInfo> vertex_info,
+                                                const ShaderPixelInputInfo*            ps_input_info,
+                                                const PipelineCache::GraphicsPrograms& programs,
+                                                const PipelineStaticParameters&        static_params,
+                                                vk::PipelineLayout                     existing_layout,
+                                                vk::PipelineCache                      driver_cache);
 struct ComputeFastFirstResult {
 	bool allow_fast_first = false;
 	bool used_fast_first  = false;
