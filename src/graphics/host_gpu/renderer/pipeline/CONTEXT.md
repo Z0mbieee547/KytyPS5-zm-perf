@@ -12,7 +12,7 @@
 ## Hard Invariants (Verify All Callers Before Editing)
 1. **Never replace `std::unique_ptr<Pipeline>` in `m_compute_pipelines`:** `m_compute_fast[256]` (`pipelineCache.h`) holds raw `Pipeline*` pointers. Always swap ONLY `found.pipeline` (`vk::Pipeline`) in place on the GPU thread inside `PipelineHousekeeping()`, and retire the old handle for 60 s.
 2. **Shutdown order in `~PipelineCache()` is strict:**
-   1. `m_fast_first_compute.reset()` (joins workers while `VkShaderModule`s are alive)
+   1. `m_fast_first_compute.reset()` and `m_gpl_upgrade.reset()` (joins workers while `VkShaderModule`s and `VkPipelineLayout`s are alive)
    2. `m_precompiler.reset()` (closes `shader_spill.bin` handle)
    3. `PipelineBinaryCache::Flush()`
    4. `Save()` + `m_save_thread.join()`

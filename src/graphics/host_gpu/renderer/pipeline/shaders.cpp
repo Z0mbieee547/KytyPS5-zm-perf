@@ -634,7 +634,7 @@ struct GplCache {
 	};
 	tracy::unordered_flat_map<GplKey, OwnedLayout, GplKeyHash> layout_cache;
 
-	std::atomic<uint64_t> links {0}, fallbacks {0};
+	std::atomic<uint64_t> links {0}, fallbacks {0}, mono_cache_hits {0};
 	std::atomic<uint64_t> vi_hits {0}, vi_misses {0};
 	std::atomic<uint64_t> pr_hits {0}, pr_misses {0};
 	std::atomic<uint64_t> fs_hits {0}, fs_misses {0};
@@ -678,7 +678,9 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
                             const ShaderPixelInputInfo*            ps_input_info,
                             const PipelineCache::GraphicsPrograms& programs,
                             const PipelineStaticParameters&        static_params,
-                            vk::PipelineCache                      driver_cache) {
+                            vk::PipelineCache                      driver_cache,
+                            bool*                                  out_gpl_fast_linked) {
+	if (out_gpl_fast_linked != nullptr) *out_gpl_fast_linked = false;
 	const auto& vs_input_info  = vertex_info.front();
 	const auto& vertex_program = programs.vertex[0];
 	const auto& pixel_program  = programs.pixel;
@@ -940,46 +942,48 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		pipeline.uses_bindless |= UsesBindless(*ps_input_info->stage.program);
 		pipeline.uses_image_heap |= ps_input_info->stage.program->info.uses_image_heap;
 	}
-	if (!CreateDescriptorLayout(graphics, pipeline, descriptor_bindings) ||
-	    (background && pipeline.uses_bindless && graphics.bindless_layout == nullptr)) {
-		destroy_rect_list_modules();
-		return;
-	}
 	const vk::PushConstantRange push_constants {graphics_stages, 0,
 	                                            ShaderRecompiler::IR::NativePushConstantSize};
-
 	std::array<vk::DescriptorSetLayout, 2> set_layouts {};
 	uint32_t                               set_layout_count = 0;
-	FillSetLayouts(graphics, pipeline, set_layouts, set_layout_count);
-	vk::PipelineLayoutCreateInfo pipeline_layout_info {};
-	// All GPL parts (PR, FS, link) share the full pipeline_layout (no null descriptor sets), so
-	// eIndependentSetsEXT is unnecessary and avoids NVIDIA push-descriptor + bindless layout issues.
-	pipeline_layout_info.setLayoutCount         = set_layout_count;
-	pipeline_layout_info.pSetLayouts            = set_layouts.data();
-	pipeline_layout_info.pushConstantRangeCount = 1;
-	pipeline_layout_info.pPushConstantRanges    = &push_constants;
+	vk::Result                             result           = vk::Result::eSuccess;
+	const bool reuse_existing_layout = background && (pipeline.pipeline_layout != nullptr);
+	if (!reuse_existing_layout) {
+		if (!CreateDescriptorLayout(graphics, pipeline, descriptor_bindings) ||
+		    (background && pipeline.uses_bindless && graphics.bindless_layout == nullptr)) {
+			destroy_rect_list_modules();
+			return;
+		}
+		FillSetLayouts(graphics, pipeline, set_layouts, set_layout_count);
+		vk::PipelineLayoutCreateInfo pipeline_layout_info {};
+		// All GPL parts (PR, FS, link) share the full pipeline_layout (no null descriptor sets), so
+		// eIndependentSetsEXT is unnecessary and avoids NVIDIA push-descriptor + bindless layout issues.
+		pipeline_layout_info.setLayoutCount         = set_layout_count;
+		pipeline_layout_info.pSetLayouts            = set_layouts.data();
+		pipeline_layout_info.pushConstantRangeCount = 1;
+		pipeline_layout_info.pPushConstantRanges    = &push_constants;
 
-	EXIT_IF(pipeline.pipeline_layout != nullptr);
+		EXIT_IF(pipeline.pipeline_layout != nullptr);
 
-	if (graphics_debug_dump_enabled()) {
-		LOGF("PipelineTrace: vkCreatePipelineLayout begin VS=%" PRIu64 " PS=%" PRIu64
-		     " set_layouts=1 push_constants=%" PRIu32 "\n",
-		     vertex_program.id, ps_active ? pixel_program.id : 0, 1u);
+		if (graphics_debug_dump_enabled()) {
+			LOGF("PipelineTrace: vkCreatePipelineLayout begin VS=%" PRIu64 " PS=%" PRIu64
+			     " set_layouts=1 push_constants=%" PRIu32 "\n",
+			     vertex_program.id, ps_active ? pixel_program.id : 0, 1u);
+		}
+		result = graphics.device.createPipelineLayout(&pipeline_layout_info, nullptr,
+		                                              &pipeline.pipeline_layout);
+		if (graphics_debug_dump_enabled()) {
+			LOGF("PipelineTrace: vkCreatePipelineLayout done result=%s layout=%p\n",
+			     vk::to_string(result).c_str(), static_cast<void*>(pipeline.pipeline_layout));
+		}
+		if (background && (result != vk::Result::eSuccess || pipeline.pipeline_layout == nullptr)) {
+			pipeline.pipeline_layout = nullptr;
+			destroy_rect_list_modules();
+			return;
+		}
+		EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+		EXIT_NOT_IMPLEMENTED(pipeline.pipeline_layout == nullptr);
 	}
-	auto result = graphics.device.createPipelineLayout(&pipeline_layout_info, nullptr,
-	                                                   &pipeline.pipeline_layout);
-	if (graphics_debug_dump_enabled()) {
-		LOGF("PipelineTrace: vkCreatePipelineLayout done result=%s layout=%p\n",
-		     vk::to_string(result).c_str(), static_cast<void*>(pipeline.pipeline_layout));
-	}
-	if (background && (result != vk::Result::eSuccess || pipeline.pipeline_layout == nullptr)) {
-		pipeline.pipeline_layout = nullptr;
-		destroy_rect_list_modules();
-		return;
-	}
-	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
-
-	EXIT_NOT_IMPLEMENTED(pipeline.pipeline_layout == nullptr);
 
 	vk::PipelineDepthStencilStateCreateInfo depth_stencil_info {};
 
@@ -1058,6 +1062,20 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	const auto create_begin = std::chrono::steady_clock::now();
 	bool       gpl_linked   = false;
 	if (graphics.gpl_enabled && !background && ps_active && !rect_list && !want_stats) {
+		auto& gpl = GetGplCache();
+		// Tier 0: probe driver_cache for an already-compiled monolithic pipeline (<0.05 ms, full GPU speed).
+		if (driver_cache != nullptr) {
+			vk::GraphicsPipelineCreateInfo probe = pipeline_info;
+			probe.flags |= vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired;
+			const auto pr = graphics.device.createGraphicsPipelines(driver_cache, 1, &probe, nullptr, &pipeline.pipeline);
+			if (pr == vk::Result::eSuccess && pipeline.pipeline != nullptr) {
+				result     = vk::Result::eSuccess;
+				gpl_linked = true;
+				gpl.mono_cache_hits.fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+	}
+	if (!gpl_linked && graphics.gpl_enabled && !background && ps_active && !rect_list && !want_stats) {
 		static const bool gpl_lto = [] {
 			const char* v = std::getenv("KYTY_GPL_LTO");
 			return v != nullptr && v[0] != '\0' && v[0] != '0';
@@ -1275,13 +1293,15 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 			    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - link_t0).count());
 			if (result == vk::Result::eSuccess && pipeline.pipeline != nullptr) {
 				gpl_linked = true;
+				if (out_gpl_fast_linked != nullptr && !gpl_lto) *out_gpl_fast_linked = true;
 				const uint64_t n = gpl.links.fetch_add(1, std::memory_order_relaxed) + 1;
 				const uint64_t tot = gpl.link_us_total.fetch_add(link_us, std::memory_order_relaxed) + link_us;
 				auto cur_max = gpl.link_us_max.load(std::memory_order_relaxed);
 				while (link_us > cur_max && !gpl.link_us_max.compare_exchange_weak(cur_max, link_us, std::memory_order_relaxed)) {}
 				if (n == 50 || n == 200 || n == 500 || (n % 1000 == 0)) {
-					std::fprintf(stderr, "GPL_STATS links=%llu fallbacks=%llu avg_link=%.3fms max_link=%.3fms VI=%llu/%llu PR=%llu/%llu FS=%llu/%llu FO=%llu/%llu\n",
+					std::fprintf(stderr, "GPL_STATS links=%llu mono_hits=%llu fallbacks=%llu avg_link=%.3fms max_link=%.3fms VI=%llu/%llu PR=%llu/%llu FS=%llu/%llu FO=%llu/%llu\n",
 					             static_cast<unsigned long long>(n),
+					             static_cast<unsigned long long>(gpl.mono_cache_hits.load(std::memory_order_relaxed)),
 					             static_cast<unsigned long long>(gpl.fallbacks.load(std::memory_order_relaxed)),
 					             static_cast<double>(tot) / (1000.0 * static_cast<double>(n)),
 					             static_cast<double>(gpl.link_us_max.load(std::memory_order_relaxed)) / 1000.0,
@@ -1384,6 +1404,23 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	if (tess_eval_shader_module != nullptr) {
 		graphics.device.destroyShaderModule(tess_eval_shader_module, nullptr);
 	}
+}
+
+vk::Pipeline CreateGraphicsMonolithicBackground(GraphicContext&                        graphics,
+                                                const PipelineRenderingState&          rendering,
+                                                const PipelineVertexInputState&        vertex_input,
+                                                std::span<const ShaderVertexInputInfo> vertex_info,
+                                                const ShaderPixelInputInfo*            ps_input_info,
+                                                const PipelineCache::GraphicsPrograms& programs,
+                                                const PipelineStaticParameters&        static_params,
+                                                vk::PipelineLayout                     existing_layout,
+                                                vk::PipelineCache                      driver_cache) {
+	if (existing_layout == nullptr) return nullptr;
+	PipelineCache::Pipeline tmp {};
+	tmp.pipeline_layout = existing_layout;
+	CreatePipelineInternal(graphics, tmp, rendering, vertex_input, vertex_info, ps_input_info, programs, static_params,
+	                       driver_cache, nullptr);
+	return tmp.pipeline;
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
