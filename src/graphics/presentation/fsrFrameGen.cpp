@@ -2,6 +2,7 @@
 
 #include "common/common.h"
 #include "graphics/host_gpu/queueLockSite.h"
+#include "graphics/host_gpu/renderer/commandRecorder.h"
 
 #include <algorithm>
 #include <atomic>
@@ -22,6 +23,9 @@
 #define _WINDOWS
 #endif
 #include <windows.h>
+#ifdef MemoryBarrier
+#undef MemoryBarrier
+#endif
 
 #include "api/include/ffx_api.h"
 #include "api/include/ffx_api_loader.h"
@@ -42,7 +46,7 @@ void DestroySwapchain(GraphicContext&, vk::SwapchainKHR) {}
 vk::Result GetSwapchainImages(vk::Device, vk::SwapchainKHR, uint32_t*, vk::Image*) { return vk::Result::eErrorFeatureNotPresent; }
 vk::Result AcquireNextImage(vk::Device, vk::SwapchainKHR, uint64_t, vk::Semaphore, vk::Fence, uint32_t*) { return vk::Result::eErrorFeatureNotPresent; }
 vk::Result QueuePresent(vk::Queue, const vk::PresentInfoKHR*) { return vk::Result::eErrorFeatureNotPresent; }
-void NoteFsr3PrepareInputs(vk::CommandBuffer, const StreamlineDlss::SceneAttachment&, const StreamlineDlss::SceneAttachment&, const StreamlineDlss::Fsr3Constants&) {}
+bool NoteFsr3PrepareInputs(vk::CommandBuffer, const StreamlineDlss::SceneAttachment&, const StreamlineDlss::SceneAttachment&, const StreamlineDlss::Fsr3Constants&) { return false; }
 void NoteFsr3HudlessColor(const StreamlineDlss::SceneAttachment&) {}
 void OnBeforePresent(vk::CommandBuffer, vk::Image, vk::Format, vk::Extent2D, bool) {}
 void Shutdown() {}
@@ -76,10 +80,12 @@ struct State {
 
 	ffxQueryDescSwapchainReplacementFunctionsVK sw_fns {};
 
+	std::mutex                         ctx_mu;
 	std::mutex                         inputs_mu;
 	StreamlineDlss::SceneAttachment    hudless {};
 	uint64_t                           frame_id            = 0;
 	bool                               prepared_this_frame = false;
+	std::atomic<bool>                  prepare_ok          {true};
 };
 
 State g_fg;
@@ -135,6 +141,26 @@ VkResult FfxLockedQueueSubmit(uint32_t submit_count, const VkSubmitInfo* submits
 	return VULKAN_HPP_DEFAULT_DISPATCHER.vkQueueSubmit(static_cast<VkQueue>(g_fg.gfx_ctx->queue), submit_count, submits, fence);
 }
 
+uint32_t FfxStateForLayout(vk::ImageLayout layout) noexcept {
+	switch (layout) {
+		case vk::ImageLayout::eShaderReadOnlyOptimal:
+		case vk::ImageLayout::eDepthStencilReadOnlyOptimal:
+			return FFX_API_RESOURCE_STATE_COMPUTE_READ;
+		case vk::ImageLayout::eTransferSrcOptimal:
+			return FFX_API_RESOURCE_STATE_COPY_SRC;
+		case vk::ImageLayout::eTransferDstOptimal:
+			return FFX_API_RESOURCE_STATE_COPY_DEST;
+		case vk::ImageLayout::eColorAttachmentOptimal:
+			return FFX_API_RESOURCE_STATE_RENDER_TARGET;
+		case vk::ImageLayout::eDepthStencilAttachmentOptimal:
+			return FFX_API_RESOURCE_STATE_DEPTH_ATTACHMENT;
+		case vk::ImageLayout::ePresentSrcKHR:
+			return FFX_API_RESOURCE_STATE_PRESENT;
+		default:
+			return FFX_API_RESOURCE_STATE_COMMON;
+	}
+}
+
 FfxApiResource MakeFfxImageResource(const StreamlineDlss::SceneAttachment& att, uint32_t state, uint32_t add_usage = 0) {
 	if (att.image == nullptr || att.width == 0 || att.height == 0) return {};
 	VkImageCreateInfo ici {};
@@ -151,13 +177,65 @@ FfxApiResource MakeFfxImageResource(const StreamlineDlss::SceneAttachment& att, 
 }
 
 ffxReturnCode_t FfxDispatchCallback(ffxDispatchDescFrameGeneration* params, void*) {
-	if (!g_fg.active.load(std::memory_order_relaxed) || g_fg.fg_ctx == nullptr || params == nullptr) return FFX_API_RETURN_ERROR;
+	if (!g_fg.active.load(std::memory_order_relaxed) || params == nullptr) return FFX_API_RETURN_ERROR;
+	std::lock_guard<std::mutex> lk(g_fg.ctx_mu);
+	if (!g_fg.active.load(std::memory_order_relaxed) || g_fg.fg_ctx == nullptr) return FFX_API_RETURN_ERROR;
 	const auto rc = g_fg.fn.Dispatch(&g_fg.fg_ctx, &params->header);
 	if (rc == FFX_API_RETURN_OK) {
 		g_fg.interpolating.store(true, std::memory_order_relaxed);
 		g_fg.presented_last.store(2u, std::memory_order_relaxed);
 	}
 	return rc;
+}
+
+struct FsrPreparePacket {
+	VkCommandBuffer                 cmd;
+	StreamlineDlss::SceneAttachment depth;
+	StreamlineDlss::SceneAttachment mvec;
+	StreamlineDlss::Fsr3Constants   cb;
+	uint64_t                        fid;
+};
+
+void RunFsrPrepare(const void* blob) {
+	const auto* pkt = static_cast<const FsrPreparePacket*>(blob);
+	if (pkt == nullptr || !g_fg.active.load(std::memory_order_relaxed)) return;
+	std::lock_guard<std::mutex> lk(g_fg.ctx_mu);
+	if (!g_fg.active.load(std::memory_order_relaxed) || g_fg.fg_ctx == nullptr) return;
+
+	ffxDispatchDescFrameGenerationPrepareV2 prep {};
+	prep.header.type             = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;
+	prep.frameID                 = pkt->fid;
+	prep.commandList             = static_cast<void*>(pkt->cmd);
+	prep.renderSize              = {pkt->cb.render_w > 0 ? pkt->cb.render_w : pkt->depth.width,
+	                                pkt->cb.render_h > 0 ? pkt->cb.render_h : pkt->depth.height};
+	prep.jitterOffset            = {pkt->cb.jitter[0], pkt->cb.jitter[1]};
+	prep.motionVectorScale       = {pkt->cb.mvec_scale[0] != 0.0f ? pkt->cb.mvec_scale[0] : static_cast<float>(prep.renderSize.width),
+	                                pkt->cb.mvec_scale[1] != 0.0f ? pkt->cb.mvec_scale[1] : static_cast<float>(prep.renderSize.height)};
+	prep.frameTimeDelta          = (pkt->cb.delta_time > 0.1f && pkt->cb.delta_time < 500.0f) ? pkt->cb.delta_time : 16.667f;
+	prep.reset                   = false;
+	prep.cameraNear              = 0.1f;
+	prep.cameraFar               = 10000.0f;
+	prep.cameraFovAngleVertical  = (pkt->cb.tan_half_fov > 0.01f && pkt->cb.tan_half_fov < 5.0f)
+	                                   ? (2.0f * std::atan(pkt->cb.tan_half_fov))
+	                                   : 1.0472f;
+	prep.viewSpaceToMetersFactor = 1.0f;
+	prep.depth                   = MakeFfxImageResource(pkt->depth, FfxStateForLayout(pkt->depth.layout));
+	prep.motionVectors           = MakeFfxImageResource(pkt->mvec, FfxStateForLayout(pkt->mvec.layout));
+	prep.cameraUp[1]             = 1.0f;
+	prep.cameraRight[0]          = 1.0f;
+	prep.cameraForward[2]        = 1.0f;
+
+	const auto rc = g_fg.fn.Dispatch(&g_fg.fg_ctx, &prep.header);
+	if (rc == FFX_API_RETURN_OK) {
+		g_fg.prepare_ok.store(true, std::memory_order_relaxed);
+	} else {
+		g_fg.prepare_ok.store(false, std::memory_order_relaxed);
+		static bool logged_err = false;
+		if (!logged_err) {
+			logged_err = true;
+			std::fprintf(stderr, "FSR_FG: FrameGenerationPrepareV2 failed (rc=%u)\n", rc);
+		}
+	}
 }
 
 } // namespace
@@ -289,6 +367,7 @@ bool CreateSwapchain(GraphicContext& ctx, const vk::SwapchainCreateInfoKHR& crea
 	g_fg.interpolating.store(false, std::memory_order_relaxed);
 	g_fg.presented_last.store(1u, std::memory_order_relaxed);
 	g_fg.fg_fps.store(0.0, std::memory_order_relaxed);
+	g_fg.prepare_ok.store(true, std::memory_order_relaxed);
 	g_fg.active.store(true, std::memory_order_release);
 	*out_swapchain = vk::SwapchainKHR(vk_sw);
 	std::fprintf(stderr, "FSR_FG: active on '%s' (%ux%u, %s, FSR %s)\n",
@@ -301,14 +380,18 @@ bool CreateSwapchain(GraphicContext& ctx, const vk::SwapchainCreateInfoKHR& crea
 void DestroySwapchain(GraphicContext& ctx, vk::SwapchainKHR swapchain) {
 	if (!g_fg.active.load(std::memory_order_relaxed) && g_fg.swapchain_ctx == nullptr && g_fg.fg_ctx == nullptr) return;
 	g_fg.active.store(false, std::memory_order_release);
+	CommandRecorder::DrainBeforeDestroy();
 	if (g_fg.swapchain_ctx != nullptr && g_fg.fn.Dispatch != nullptr) {
 		ffxDispatchDescFrameGenerationSwapChainWaitForPresentsVK wait_desc {};
 		wait_desc.header.type = FFX_API_DISPATCH_DESC_TYPE_FGSWAPCHAIN_WAIT_FOR_PRESENTS_VK;
 		(void)g_fg.fn.Dispatch(&g_fg.swapchain_ctx, &wait_desc.header);
 	}
-	if (g_fg.fg_ctx != nullptr && g_fg.fn.DestroyContext != nullptr) {
-		(void)g_fg.fn.DestroyContext(&g_fg.fg_ctx, nullptr);
-		g_fg.fg_ctx = nullptr;
+	{
+		std::lock_guard<std::mutex> lk(g_fg.ctx_mu);
+		if (g_fg.fg_ctx != nullptr && g_fg.fn.DestroyContext != nullptr) {
+			(void)g_fg.fn.DestroyContext(&g_fg.fg_ctx, nullptr);
+			g_fg.fg_ctx = nullptr;
+		}
 	}
 	void* sw_ctx_copy = g_fg.swapchain_ctx;
 	if (g_fg.swapchain_ctx != nullptr && g_fg.fn.DestroyContext != nullptr) {
@@ -357,41 +440,51 @@ vk::Result QueuePresent(vk::Queue queue, const vk::PresentInfoKHR* present_info)
 	return res;
 }
 
-void NoteFsr3PrepareInputs(vk::CommandBuffer cmd, const StreamlineDlss::SceneAttachment& depth,
+bool NoteFsr3PrepareInputs(vk::CommandBuffer cmd, const StreamlineDlss::SceneAttachment& depth,
                            const StreamlineDlss::SceneAttachment& mvec, const StreamlineDlss::Fsr3Constants& cb) {
-	if (!g_fg.active.load(std::memory_order_relaxed) || g_fg.fg_ctx == nullptr || cmd == nullptr) return;
-	if (depth.image == nullptr || mvec.image == nullptr || !cb.valid) return;
+	if (!g_fg.active.load(std::memory_order_relaxed) || g_fg.fg_ctx == nullptr || cmd == nullptr) return false;
+	if (depth.image == nullptr || mvec.image == nullptr || !cb.valid) return false;
 
-	std::lock_guard<std::mutex> lk(g_fg.inputs_mu);
-	const uint64_t fid = g_fg.frame_id + 1u;
-
-	ffxDispatchDescFrameGenerationPrepareV2 prep {};
-	prep.header.type         = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE;
-	prep.frameID             = fid;
-	prep.commandList         = static_cast<void*>(static_cast<VkCommandBuffer>(cmd));
-	prep.renderSize          = {cb.render_w > 0 ? cb.render_w : depth.width, cb.render_h > 0 ? cb.render_h : depth.height};
-	prep.jitterOffset        = {cb.jitter[0], cb.jitter[1]};
-	prep.motionVectorScale   = {cb.mvec_scale[0] != 0.0f ? cb.mvec_scale[0] : static_cast<float>(prep.renderSize.width),
-	                            cb.mvec_scale[1] != 0.0f ? cb.mvec_scale[1] : static_cast<float>(prep.renderSize.height)};
-	prep.frameTimeDelta      = (cb.delta_time > 0.1f && cb.delta_time < 500.0f) ? cb.delta_time : 16.667f;
-	prep.reset               = false;
-	prep.cameraNear          = 0.1f;
-	prep.cameraFar           = 10000.0f;
-	prep.cameraFovAngleVertical = (cb.tan_half_fov > 0.01f && cb.tan_half_fov < 5.0f)
-	                                  ? (2.0f * std::atan(cb.tan_half_fov))
-	                                  : 1.0472f;
-	prep.viewSpaceToMetersFactor = 1.0f;
-	prep.depth               = MakeFfxImageResource(depth, FFX_API_RESOURCE_STATE_COMPUTE_READ);
-	prep.motionVectors       = MakeFfxImageResource(mvec, FFX_API_RESOURCE_STATE_COMPUTE_READ);
-	prep.cameraUp[1]         = 1.0f;
-	prep.cameraRight[0]      = 1.0f;
-	prep.cameraForward[2]    = 1.0f;
+	uint64_t fid = 0;
+	{
+		std::lock_guard<std::mutex> lk(g_fg.inputs_mu);
+		fid                      = g_fg.frame_id + 1u;
+		g_fg.prepared_this_frame = true;
+	}
 
 	g_fg.has_depth.store(true, std::memory_order_relaxed);
 	g_fg.has_mvec.store(true, std::memory_order_relaxed);
-	if (g_fg.fn.Dispatch(&g_fg.fg_ctx, &prep.header) == FFX_API_RETURN_OK) {
-		g_fg.prepared_this_frame = true;
+
+	constexpr vk::PipelineStageFlags kPrepStages =
+	    vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eFragmentShader |
+	    vk::PipelineStageFlagBits::eColorAttachmentOutput | vk::PipelineStageFlagBits::eEarlyFragmentTests |
+	    vk::PipelineStageFlagBits::eLateFragmentTests | vk::PipelineStageFlagBits::eTransfer;
+	vk::MemoryBarrier pre_b {};
+	pre_b.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
+	pre_b.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+	cmd.pipelineBarrier(kPrepStages, vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer,
+	                    {}, 1, &pre_b, 0, nullptr, 0, nullptr);
+
+	FsrPreparePacket pkt {};
+	pkt.cmd   = static_cast<VkCommandBuffer>(cmd);
+	pkt.depth = depth;
+	pkt.mvec  = mvec;
+	pkt.cb    = cb;
+	pkt.fid   = fid;
+
+	if (void* out = CommandRecorder::ReserveCall(cmd, sizeof(FsrPreparePacket)); out != nullptr) {
+		std::memcpy(out, &pkt, sizeof(FsrPreparePacket));
+		CommandRecorder::CommitCall(&RunFsrPrepare);
+	} else {
+		RunFsrPrepare(&pkt);
 	}
+
+	vk::MemoryBarrier post_b {};
+	post_b.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
+	post_b.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+	cmd.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer, kPrepStages,
+	                    {}, 1, &post_b, 0, nullptr, 0, nullptr);
+	return true;
 }
 
 void NoteFsr3HudlessColor(const StreamlineDlss::SceneAttachment& hudless) {
@@ -401,16 +494,26 @@ void NoteFsr3HudlessColor(const StreamlineDlss::SceneAttachment& hudless) {
 }
 
 void OnBeforePresent(vk::CommandBuffer, vk::Image, vk::Format, vk::Extent2D extent, bool) {
-	if (!g_fg.active.load(std::memory_order_relaxed) || g_fg.fg_ctx == nullptr || g_fg.swapchain == VK_NULL_HANDLE) return;
+	if (!g_fg.active.load(std::memory_order_relaxed) || g_fg.swapchain == VK_NULL_HANDLE) return;
 
-	std::lock_guard<std::mutex> lk(g_fg.inputs_mu);
-	const uint64_t fid = ++g_fg.frame_id;
-	const bool enable_fg = g_fg.prepared_this_frame;
-	g_fg.prepared_this_frame = false;
+	uint64_t                        fid          = 0;
+	bool                            prepared     = false;
+	StreamlineDlss::SceneAttachment hudless_copy {};
+	{
+		std::lock_guard<std::mutex> lk(g_fg.inputs_mu);
+		fid                      = ++g_fg.frame_id;
+		prepared                 = g_fg.prepared_this_frame;
+		g_fg.prepared_this_frame = false;
+		hudless_copy             = g_fg.hudless;
+	}
+	const bool enable_fg = prepared && g_fg.prepare_ok.load(std::memory_order_relaxed);
 	if (!enable_fg) {
 		g_fg.interpolating.store(false, std::memory_order_relaxed);
 		g_fg.presented_last.store(1u, std::memory_order_relaxed);
 	}
+
+	std::lock_guard<std::mutex> ctx_lk(g_fg.ctx_mu);
+	if (!g_fg.active.load(std::memory_order_relaxed) || g_fg.fg_ctx == nullptr) return;
 
 	ffxConfigureDescFrameGeneration cfg {};
 	cfg.header.type             = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
@@ -421,10 +524,10 @@ void OnBeforePresent(vk::CommandBuffer, vk::Image, vk::Format, vk::Extent2D exte
 	cfg.onlyPresentGenerated    = false;
 	cfg.generationRect          = {0, 0, static_cast<int32_t>(extent.width), static_cast<int32_t>(extent.height)};
 	cfg.frameID                 = fid;
-	if (enable_fg && g_fg.hudless.image != nullptr &&
-	    g_fg.hudless.width == extent.width && g_fg.hudless.height == extent.height &&
-	    g_fg.hudless.format == g_fg.format) {
-		cfg.HUDLessColor = MakeFfxImageResource(g_fg.hudless, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+	if (enable_fg && hudless_copy.image != nullptr &&
+	    hudless_copy.width == extent.width && hudless_copy.height == extent.height &&
+	    hudless_copy.format == g_fg.format) {
+		cfg.HUDLessColor = MakeFfxImageResource(hudless_copy, FfxStateForLayout(hudless_copy.layout));
 	}
 	(void)g_fg.fn.Configure(&g_fg.fg_ctx, &cfg.header);
 }

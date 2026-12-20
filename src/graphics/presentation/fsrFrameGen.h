@@ -36,7 +36,7 @@ vk::Result AcquireNextImage(vk::Device device, vk::SwapchainKHR swapchain, uint6
 vk::Result QueuePresent(vk::Queue queue, const vk::PresentInfoKHR* present_info);
 
 // Captures FSR 3 depth, motion vectors, and HUD-less color from renderCompute.cpp (only called when Active()).
-void NoteFsr3PrepareInputs(vk::CommandBuffer cmd, const StreamlineDlss::SceneAttachment& depth,
+bool NoteFsr3PrepareInputs(vk::CommandBuffer cmd, const StreamlineDlss::SceneAttachment& depth,
                            const StreamlineDlss::SceneAttachment& mvec, const StreamlineDlss::Fsr3Constants& cb);
 void NoteFsr3HudlessColor(const StreamlineDlss::SceneAttachment& hudless);
 
