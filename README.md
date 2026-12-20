@@ -4,34 +4,37 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Linux%20x86__64%20%7C%20macOS%20x86__64-0078D4.svg)](#system-requirements)
 [![License](https://img.shields.io/badge/license-GPL--2.0-blue.svg)](LICENSE)
 
-**KytyPS5-zm-perf** is a performance-focused fork of [KytyPS5](https://github.com/KytyPS5/KytyPS5) and [Erlou93's KytyPS5-Erlou (Yōtei) fork](https://github.com/Erlou93/KytyPS5-Erlou), originally derived from [Kyty](https://github.com/InoriRus/Kyty). It ships **ThinLTO + PGO** Windows builds tuned for smooth frame pacing, lower RAM/VRAM pressure in heavy open-world areas, fast shader precompiling, optional NVIDIA DLSS Super Resolution & Frame Generation, and automatic in-place updates.
+**KytyPS5-zm-perf** is a performance-focused fork of [KytyPS5](https://github.com/KytyPS5/KytyPS5) and [Erlou93's KytyPS5-Erlou (Yōtei) fork](https://github.com/Erlou93/KytyPS5-Erlou), originally derived from [Kyty](https://github.com/InoriRus/Kyty). It ships **ThinLTO + PGO** Windows builds tuned for smooth frame pacing, lower RAM/VRAM pressure in heavy open-world areas, fast shader precompiling, optional NVIDIA DLSS Frame Generation, AMD FSR Frame Generation (FSR 3.1/4), NVIDIA Reflex Low Latency, PC-style graphics presets, and automatic in-place updates.
 
 > [!IMPORTANT]
 > KytyPS5-zm-perf is not affiliated with Sony Interactive Entertainment or PlayStation. This project does not distribute games, keys, or copyrighted system software. Use only game dumps that you have legally obtained from your own console.
 
-## Highlights in v8 (`stable-2026-12-13-v8`)
+## Latest Stable Highlights (`perf/phase2-memmap`)
 
-- **Faster CPU/GPU frame pacing (ThinLTO + PGO-v9):** `O(K)` incremental bindless table diff translation, pre-extracted/sorted descriptor word addresses, lock-free buffer-cache verification, `O(log N)` kernel memory mapping lookup, and 2nd-visit open-world streaming stall fixes.
-- **3.67× faster cold shader translation & precompile hang fix:** Flat-bitset/dense-vector shader passes (100% bit-identical SPIR-V, `_PipelineCache` stays warm) plus iterative `RuntimeValidator` dependency walk fixing infinite precompile hangs on cyclic Phi DAGs.
-- **Cross-CPU Startup Scheduling:** Launcher option (`Auto` / `Intel P-Core` / `AMD X3D V-Cache` / `Off`) to tune thread affinity for hybrid Intel and dual-CCD AMD X3D CPUs.
-- **Opt-in NVIDIA DLSS Super Resolution, DLAA & Frame Generation:** Streamline `kFeatureDLSS` (`Quality`, `Balanced`, `Performance`, `DLAA`) alongside 2×–4× DLSS Frame Generation, configurable directly under **Graphics → Display Settings**.
-- **Launcher & Windowed-Mode Fixes:** Clamped windowed startup size inside usable monitor bounds (fixes scaled DPI displays like 1440p @ 125%), clean env-var persistence, and semantic-version auto-updater (fixes false-positive update popups on latest builds).
+- **Major CPU & GPU Performance Gains (ThinLTO + PGO-v10):** Async caller-driven buffer downloads, fast buffer-write & BDA dirty-page filtering, local 4 MiB region buffer proofs (`+4–7%` FPS in heavy open-world spin/standing), shared-lock repeat render-target acquisition, and compute shader wave-pair optimizations cutting top compute shader times by up to 49%.
+- **Native Vulkan AMD FSR Frame Generation (FSR 3.1 / 4):** Works on AMD, Intel, and NVIDIA GPUs with async compute workloads, real frame-delta timing, dedicated Vulkan queues, `F2` overlay stats, and zero overhead when Off (fetch official DLLs via **`Get-AMD-FSR.cmd`**).
+- **NVIDIA Reflex Low Latency & 2×–4× DLSS Frame Generation:** Native `VK_NV_low_latency2` and Streamline Reflex (`Off` / `On` / `On + Boost`) alongside RTX 40/50 DLSS Frame Generation (**`Get-NVIDIA-DLSS.cmd`**), plus clean native **Screen + Render resolution** controls.
+- **3-Tier Vulkan GPL Monolithic Upgrade (`KYTY_GPL=1`):** Cache-first monolithic probe, fast-link on miss to prevent stutter, and E-core background promotion to full-speed monolithic pipelines (zero overhead when GPL is Off).
+- **Automatic zstd Pipeline Cache Compression:** Transparently compresses `_PipelineCache/<title>.bin` on disk (`KYTY_PIPELINE_CACHE_ZSTD=1` default) to save disk space with zero startup penalty.
+- **PC-Style Graphics Launcher & Live VRAM Meter:** Redesigned Graphics tab with quality presets, custom settings, a pinned live VRAM usage bar in the header banner, and Cross-CPU Startup Scheduling (`Auto` / `Intel P-Core` / `AMD X3D V-Cache` / `Off`).
 
 ## Beginner's Quick Start (First-Time Setup)
 
 Follow these steps in order — it takes just a few minutes and avoids almost every common setup error:
 
 ### Step 1 — Download & Extract to a Short Folder Path
-1. Go to the [**Latest Release**](https://github.com/Z0mbieee547/KytyPS5-zm-perf/releases/latest) page and download **`KytyPS5-zm-perf-v8-windows-x64.zip`** (or the newest version listed).
+1. Go to the [**Latest Release**](https://github.com/Z0mbieee547/KytyPS5-zm-perf/releases/latest) page and download **`KytyPS5-zm-perf.zip`**.
 2. Right-click the ZIP and extract it into a **clean, short folder path** on an SSD (for example, `C:\Games\KytyPS5\`).
    - Avoid `C:\Program Files` (Windows blocks saving settings there) and avoid deeply nested folder names (Windows has a 260-character path limit that can cause black-screen loading loops).
 3. *(Upgrading from an older build?)* Copy your existing `_SaveData` folder and `_PipelineCache` into the new folder (warm shader caches from `v6`/`v6.1`/`v7` remain 100% compatible). The launcher can update itself automatically in place whenever a newer release is published.
 
-### Step 2 — Optional: Enable NVIDIA DLSS Super Resolution & Frame Generation (RTX GPUs)
-- If you have an **NVIDIA RTX GPU** and want **DLSS Super Resolution / DLAA** (RTX 20/30/40/50) or **DLSS Frame Generation** (RTX 40/50):
+### Step 2 — Optional: Enable Frame Generation (NVIDIA DLSS FG or AMD FSR FG)
+- **NVIDIA RTX 40/50 (DLSS Frame Generation):**
   1. Double-click **`Get-NVIDIA-DLSS.cmd`** inside the extracted folder. It downloads the official NVIDIA Streamline DLLs into `streamline\`.
-  2. *(Optional)* If you keep your Streamline DLLs in another folder, you can point to it later under **Launcher → Advanced → Folders → DLSS Streamline Folder**.
-- Skip this step if you have an AMD or Intel GPU.
+  2. *(Optional)* Point to a custom folder under **Launcher → Advanced → Folders → DLSS Streamline Folder**.
+- **AMD / Intel / NVIDIA GPUs (AMD FSR 3.1 / 4 Frame Generation):**
+  1. Double-click **`Get-AMD-FSR.cmd`** inside the extracted folder. It downloads the official AMD FidelityFX SDK DLLs into `fsr\`.
+- Both options have **zero overhead when Off**, and you can switch between them anytime in **Launcher → Graphics**.
 
 ### Step 3 — Open the Launcher & Add Your Game
 1. Run **`launcher.exe`**.
@@ -43,7 +46,7 @@ Follow these steps in order — it takes just a few minutes and avoids almost ev
 1. Click the **Graphics** tab in the left sidebar.
 2. Select the **Normal (Safe)** preset (recommended for most PCs) and click **Apply Recommended Settings**.
    - The launcher automatically checks your **GPU VRAM**, **System RAM**, **CPU cores/threads**, and whether **DLSS** DLLs are installed, then sets the safest high-performance values for your exact PC.
-   - Under **Display Settings**, you can adjust **Fullscreen / Windowed**, **Render resolution** (`Dynamic`, `1080p`, `900p`, `720p`), **DLSS Super Resolution** (`Quality`, `Balanced`, `Performance`, `DLAA`), **DLSS Frame Generation**, and **CPU Scheduling** (`Auto`, `Intel P-Core`, `AMD X3D V-Cache`, `Off`).
+   - Under **Graphics**, you can pick a PC-style quality preset or customize **Screen & Render resolution**, **Frame Generation** (`Off`, `NVIDIA DLSS FG`, `AMD FSR FG`), **NVIDIA Reflex Low Latency**, **Vulkan GPL** (`KYTY_GPL`), and **CPU Scheduling** (`Auto`, `Intel P-Core`, `AMD X3D V-Cache`, `Off`), while watching the pinned **VRAM usage bar** in the header.
    - Any manual changes you make afterward are saved to `Kyty.ini` and will **not** be overwritten on future launches.
 
 ### Step 5 — Import Shader Hints & Precompile (Do Not Skip!)
@@ -62,7 +65,7 @@ Follow these steps in order — it takes just a few minutes and avoids almost ev
 |---|---|---|
 | **OS** | Windows 10/11 (64-bit), Linux x86_64, or macOS (x86_64 / Apple Silicon via Rosetta 2) | Windows 11 64-bit (primary target, ThinLTO + PGO) |
 | **CPU** | 6-core / 12-thread x86-64 CPU (AVX2) | 8+ core modern CPU (auto-tuned for Intel hybrid P/E-cores and AMD X3D V-Cache) |
-| **GPU** | Vulkan 1.3 capable GPU with **8 GB VRAM** (NVIDIA / AMD) | **12–16 GB+ VRAM** GPU (RTX 20+ for DLSS SR/DLAA, RTX 40/50 for DLSS Frame Generation) |
+| **GPU** | Vulkan 1.3 capable GPU with **8 GB VRAM** (NVIDIA / AMD) | **12–16 GB+ VRAM** GPU (RTX 40/50 for DLSS Frame Generation; AMD/Intel/NVIDIA for FSR Frame Generation) |
 | **RAM** | **16 GB** (keep RAM Shader Cache at `1024–2048 MiB` + Windows pagefile enabled) | **32 GB+** (keeps ~4 GB pinned GPU memory + `2048–3072 MiB` shader store without paging) |
 | **Storage** | SSD with at least **10 GB** free for `_PipelineCache` and temporary session cache | Fast **NVMe SSD** (optional dedicated drive for **Temp SSD Cache Folder**) |
 
@@ -100,10 +103,13 @@ If **Apply Recommended Settings** already runs smoothly, you don't need to chang
 | Variable | Default | Description |
 |---|---|---|
 | `KYTY_CPU_SCHEDULING` | `auto` | Startup CPU thread affinity mode (`auto`, `intel_pcore`, `amd_x3d`, `off`). |
-| `KYTY_DLSS_SR` | `0` | Opt-in NVIDIA Streamline DLSS Super Resolution / DLAA (`1` enables). |
-| `KYTY_DLSS_SR_MODE` | `quality` | DLSS SR preset (`quality`, `balanced`, `performance`, `dlaa`). |
 | `KYTY_DLSS_FG` | `0` | Opt-in NVIDIA Streamline DLSS Frame Generation (`1` enables on RTX 40/50). |
 | `KYTY_STREAMLINE_DIR` | `streamline` | Optional custom folder for NVIDIA Streamline / DLSS DLLs. |
+| `KYTY_FSR_FG` | `0` | Opt-in native Vulkan AMD FSR 3.1/4 Frame Generation (`1` enables; zero overhead when `0`). |
+| `KYTY_FSR_DIR` | `fsr` | Optional custom folder for AMD FidelityFX SDK DLLs. |
+| `KYTY_NVIDIA_REFLEX` | `off` | NVIDIA Reflex Low Latency mode (`off`, `on`, `boost`) via `VK_NV_low_latency2` / Streamline. |
+| `KYTY_GPL` | `0` | Opt-in 3-tier Vulkan Graphics Pipeline Library (cache-first monolithic probe + E-core monolithic upgrade). |
+| `KYTY_PIPELINE_CACHE_ZSTD` | `1` | Automatic transparent zstd compression for `_PipelineCache/<title>.bin` (`0` disables). |
 | `KYTY_RT_SKIP_AABBS` | `0` | Opt-in Ray Tracing triangle-only fast path (`RayFlagSkipAABBsKHR`, `1` enables). |
 | `KYTY_SSD_TEMP_CACHE_MB` | `4096` | Per-session temporary SSD cache cap in MiB (`0–32768`; `0` disables). Cumulative session fuse is `2×` this cap. |
 | `KYTY_SSD_TEMP_CACHE_DIR` | `_TempCache` | Optional custom root folder for temporary `session-<pid>` folders. |
