@@ -438,7 +438,7 @@ bool IsSrColorFmt(vk::Format f) {
 	return IsColor4Fmt(f) || f == vk::Format::eB10G11R11UfloatPack32;
 }
 
-bool TryCaptureFsr3ForStreamline(RenderContext& ctx, vk::CommandBuffer cmd, const ShaderRecompiler::IR::CompiledShaderInfo& prog, const PreparedBindings& b) {
+bool TryCaptureFsr3ForStreamline(RenderContext& ctx, vk::CommandBuffer cmd, const ShaderRecompiler::IR::CompiledShaderInfo& prog, const PreparedBindings& b, bool& clobbered_compute) {
 	static uint64_t g_prep_h = 0, g_acc_h = 0;
 	static uint32_t g_prep_cb = 0, g_prep_d = 0, g_prep_mv = 0, g_prep_col = UINT32_MAX;
 	static uint32_t g_acc_cb = UINT32_MAX, g_acc_out = 0, g_acc_col = UINT32_MAX, g_acc_exp = UINT32_MAX;
@@ -464,7 +464,7 @@ bool TryCaptureFsr3ForStreamline(RenderContext& ctx, vk::CommandBuffer cmd, cons
 				const auto col_att = (g_prep_col < b.images.size()) ? MakeSlAtt(ctx, b.images[g_prep_col]) : StreamlineDlss::SceneAttachment {};
 				const auto d_att = MakeSlAtt(ctx, b.images[g_prep_d]); const auto mv_att = MakeSlAtt(ctx, b.images[g_prep_mv]); const auto cb_out = to_cb(r);
 				StreamlineDlss::NoteFsr3PrepareInputs(cmd, d_att, mv_att, col_att, cb_out);
-				FsrFrameGen::NoteFsr3PrepareInputs(cmd, d_att, mv_att, cb_out);
+				clobbered_compute = FsrFrameGen::NoteFsr3PrepareInputs(cmd, d_att, mv_att, cb_out);
 			}
 		}
 		return false;
@@ -531,7 +531,7 @@ bool TryCaptureFsr3ForStreamline(RenderContext& ctx, vk::CommandBuffer cmd, cons
 		const auto col_att = (col_i != UINT32_MAX) ? MakeSlAtt(ctx, b.images[col_i]) : StreamlineDlss::SceneAttachment {};
 		const auto d_att = MakeSlAtt(ctx, b.images[d_i]); const auto mv_att = MakeSlAtt(ctx, b.images[mv_i]); const auto cb_out = to_cb(r);
 				StreamlineDlss::NoteFsr3PrepareInputs(cmd, d_att, mv_att, col_att, cb_out);
-				FsrFrameGen::NoteFsr3PrepareInputs(cmd, d_att, mv_att, cb_out);
+				clobbered_compute = FsrFrameGen::NoteFsr3PrepareInputs(cmd, d_att, mv_att, cb_out);
 	} else if (g_acc_h == 0 && rw == 3u && o_i != UINT32_MAX) {
 		g_acc_h = prog.shader_hash; g_acc_cb = cb_i; g_acc_out = o_i; g_acc_col = col_i; g_acc_exp = exp_i;
 		std::fprintf(stderr, "DLSS_FSR3_HOOK accumulate: hash=0x%016llx cb=%u col=%d exp=%d out=%u rw=%u\n",
@@ -781,11 +781,16 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	               std::span {&descriptor_stage, 1u});
 	sub_timer.reset();
 	if (StreamlineDlss::Active() || FsrFrameGen::Active()) [[unlikely]] {
-		if (TryCaptureFsr3ForStreamline(m_context, vk_buffer, program, bindings)) {
+		bool clobbered_compute = false;
+		if (TryCaptureFsr3ForStreamline(m_context, vk_buffer, program, bindings, clobbered_compute)) {
 			m_context.GetBufferCache().NoteCommandEmitted();
 			SetComputeAccessPending();
 			ResetBindings();
 			return;
+		}
+		if (clobbered_compute) {
+			CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
+			               std::span {&descriptor_stage, 1u});
 		}
 	}
 	bool has_storage_writes = bindings.shared_memory.buffer != nullptr ||
