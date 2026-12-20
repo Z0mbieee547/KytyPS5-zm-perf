@@ -76,7 +76,9 @@ struct State {
 	VkSwapchainKHR  swapchain     = VK_NULL_HANDLE;
 	vk::Format      format        = vk::Format::eUndefined;
 	vk::Extent2D    extent {};
-	bool            hdr           = false;
+	bool            hdr             = false;
+	bool            async_supported = false;
+	std::chrono::steady_clock::time_point last_prep_tp {};
 
 	ffxQueryDescSwapchainReplacementFunctionsVK sw_fns {};
 
@@ -194,6 +196,7 @@ struct FsrPreparePacket {
 	StreamlineDlss::SceneAttachment mvec;
 	StreamlineDlss::Fsr3Constants   cb;
 	uint64_t                        fid;
+	float                           frame_time_ms;
 };
 
 void RunFsrPrepare(const void* blob) {
@@ -211,10 +214,22 @@ void RunFsrPrepare(const void* blob) {
 	prep.jitterOffset            = {pkt->cb.jitter[0], pkt->cb.jitter[1]};
 	prep.motionVectorScale       = {pkt->cb.mvec_scale[0] != 0.0f ? pkt->cb.mvec_scale[0] : static_cast<float>(prep.renderSize.width),
 	                                pkt->cb.mvec_scale[1] != 0.0f ? pkt->cb.mvec_scale[1] : static_cast<float>(prep.renderSize.height)};
-	prep.frameTimeDelta          = (pkt->cb.delta_time > 0.1f && pkt->cb.delta_time < 500.0f) ? pkt->cb.delta_time : 16.667f;
+	prep.frameTimeDelta          = pkt->frame_time_ms;
 	prep.reset                   = false;
-	prep.cameraNear              = 0.1f;
-	prep.cameraFar               = 10000.0f;
+	float cam_near               = 0.1f;
+	float cam_far                = 10000.0f;
+	const float d0               = pkt->cb.device_to_view_depth[0];
+	const float d1               = pkt->cb.device_to_view_depth[1];
+	const float d2               = pkt->cb.device_to_view_depth[2];
+	if (std::fabs(d2) > 1e-6f) {
+		const bool  inv_z = (d0 <= 0.0f || d2 < 0.0f);
+		const float z1    = std::fabs(d0 + d1) > 1e-7f ? std::fabs(d2 / (d0 + d1)) : 0.1f;
+		const float z0    = std::fabs(d1) > 1e-7f ? std::fabs(d2 / d1) : 10000.0f;
+		cam_near          = std::clamp(inv_z ? z1 : z0, 0.01f, 1000.0f);
+		cam_far           = std::clamp(inv_z ? z0 : z1, cam_near + 1.0f, 100000.0f);
+	}
+	prep.cameraNear              = cam_near;
+	prep.cameraFar               = cam_far;
 	prep.cameraFovAngleVertical  = (pkt->cb.tan_half_fov > 0.01f && pkt->cb.tan_half_fov < 5.0f)
 	                                   ? (2.0f * std::atan(pkt->cb.tan_half_fov))
 	                                   : 1.0472f;
@@ -332,6 +347,8 @@ bool CreateSwapchain(GraphicContext& ctx, const vk::SwapchainCreateInfoKHR& crea
 	fg_desc.flags            = FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED |
 	                           FFX_FRAMEGENERATION_ENABLE_DEPTH_INFINITE |
 	                           FFX_FRAMEGENERATION_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION;
+	g_fg.async_supported = (ctx.fsr_async_queue != nullptr && ctx.fsr_async_queue != ctx.queue);
+	if (g_fg.async_supported) fg_desc.flags |= FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT;
 	if (g_fg.hdr) fg_desc.flags |= FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE;
 	fg_desc.displaySize      = {create_info.imageExtent.width, create_info.imageExtent.height};
 	fg_desc.maxRenderSize    = {create_info.imageExtent.width, create_info.imageExtent.height};
@@ -362,6 +379,7 @@ bool CreateSwapchain(GraphicContext& ctx, const vk::SwapchainCreateInfoKHR& crea
 	g_fg.frame_id           = 0;
 	g_fg.last_present_count = 0;
 	g_fg.last_fps_tp        = std::chrono::steady_clock::now();
+	g_fg.last_prep_tp       = {};
 	g_fg.has_depth.store(false, std::memory_order_relaxed);
 	g_fg.has_mvec.store(false, std::memory_order_relaxed);
 	g_fg.interpolating.store(false, std::memory_order_relaxed);
@@ -370,10 +388,11 @@ bool CreateSwapchain(GraphicContext& ctx, const vk::SwapchainCreateInfoKHR& crea
 	g_fg.prepare_ok.store(true, std::memory_order_relaxed);
 	g_fg.active.store(true, std::memory_order_release);
 	*out_swapchain = vk::SwapchainKHR(vk_sw);
-	std::fprintf(stderr, "FSR_FG: active on '%s' (%ux%u, %s, FSR %s)\n",
+	std::fprintf(stderr, "FSR_FG: active on '%s' (%ux%u, %s, async=%s, FSR %s)\n",
 	             ctx.physical_device_properties.deviceName.data(),
 	             create_info.imageExtent.width, create_info.imageExtent.height,
 	             g_fg.hdr ? "HDR" : "SDR",
+	             g_fg.async_supported ? "on" : "off",
 	             g_fg.provider[0] != '\0' ? g_fg.provider : "unknown");
 	return true;
 }
@@ -445,11 +464,22 @@ bool NoteFsr3PrepareInputs(vk::CommandBuffer cmd, const StreamlineDlss::SceneAtt
 	if (!g_fg.active.load(std::memory_order_relaxed) || g_fg.fg_ctx == nullptr || cmd == nullptr) return false;
 	if (depth.image == nullptr || mvec.image == nullptr || !cb.valid) return false;
 
-	uint64_t fid = 0;
+	uint64_t fid           = 0;
+	float    frame_time_ms = 16.667f;
+	const auto now         = std::chrono::steady_clock::now();
 	{
 		std::lock_guard<std::mutex> lk(g_fg.inputs_mu);
 		fid                      = g_fg.frame_id + 1u;
 		g_fg.prepared_this_frame = true;
+		if (cb.delta_time > 0.1f && cb.delta_time < 500.0f) {
+			frame_time_ms = cb.delta_time;
+		} else if (cb.delta_time > 0.0005f && cb.delta_time <= 0.1f) {
+			frame_time_ms = cb.delta_time * 1000.0f;
+		} else if (g_fg.last_prep_tp.time_since_epoch().count() != 0) {
+			const float wall_ms = std::chrono::duration<float, std::milli>(now - g_fg.last_prep_tp).count();
+			frame_time_ms       = std::clamp(wall_ms, 1.0f, 250.0f);
+		}
+		g_fg.last_prep_tp = now;
 	}
 
 	g_fg.has_depth.store(true, std::memory_order_relaxed);
@@ -470,7 +500,8 @@ bool NoteFsr3PrepareInputs(vk::CommandBuffer cmd, const StreamlineDlss::SceneAtt
 	pkt.depth = depth;
 	pkt.mvec  = mvec;
 	pkt.cb    = cb;
-	pkt.fid   = fid;
+	pkt.fid           = fid;
+	pkt.frame_time_ms = frame_time_ms;
 
 	if (void* out = CommandRecorder::ReserveCall(cmd, sizeof(FsrPreparePacket)); out != nullptr) {
 		std::memcpy(out, &pkt, sizeof(FsrPreparePacket));
@@ -520,7 +551,7 @@ void OnBeforePresent(vk::CommandBuffer, vk::Image, vk::Format, vk::Extent2D exte
 	cfg.swapChain               = static_cast<void*>(g_fg.swapchain);
 	cfg.frameGenerationCallback = &FfxDispatchCallback;
 	cfg.frameGenerationEnabled  = enable_fg;
-	cfg.allowAsyncWorkloads     = false;
+	cfg.allowAsyncWorkloads     = g_fg.async_supported;
 	cfg.onlyPresentGenerated    = false;
 	cfg.generationRect          = {0, 0, static_cast<int32_t>(extent.width), static_cast<int32_t>(extent.height)};
 	cfg.frameID                 = fid;
