@@ -311,8 +311,12 @@ const std::filesystem::path& GetGameDir() {
 // cores 1, 3, 4 and 2), away from the interrupt-heavy core 0; only the threads that own the stream get the higher
 // priority (the recording and resolve threads spin). KYTY_GPU_THREAD_CPUS=<e>,<r>,<v>,<c> or off: the user's choice.
 void ConfigureGpuStageThread(GpuStageThread stage, uint32_t helper_index) {
+	static const Common::CpuSchedulingPlan sched_plan = [] {
+		return Common::BuildCpuSchedulingPlan(Common::Thread::SystemLogicalCpus(),
+		                                      Common::ParseCpuSchedulingMode(std::getenv("KYTY_CPU_SCHEDULING")));
+	}();
 	static const std::array<int, 4> cpus = [] {
-		std::array<int, 4> result = Common::ChooseGpuStageCpus(Common::Thread::SystemLogicalCpus());
+		std::array<int, 4> result = sched_plan.gpu_stage_cpus;
 		const char*        value  = std::getenv("KYTY_GPU_THREAD_CPUS");
 		if (value == nullptr) {
 			return result;
@@ -339,27 +343,7 @@ void ConfigureGpuStageThread(GpuStageThread stage, uint32_t helper_index) {
 		Common::Thread::PinCurrent(cpus[static_cast<uint32_t>(GpuStageThread::Resolve)]);
 		return;
 	}
-	static const std::array<int, 3> extra_helper_cpus = [&] {
-		std::array<int, 3> out {-1, -1, -1};
-		const auto all = Common::Thread::SystemLogicalCpus();
-		std::vector<uint32_t> used_cores;
-		for (int c: cpus) {
-			for (const auto& l: all) {
-				if (l.logical == c) used_cores.push_back(l.core);
-			}
-		}
-		std::vector<Common::LogicalCpu> avail;
-		for (const auto& l: all) {
-			if (std::ranges::find(used_cores, l.core) != used_cores.end()) continue;
-			if (std::ranges::any_of(avail, [&](const auto& a) { return a.core == l.core; })) continue;
-			avail.push_back(l);
-		}
-		// Only dedicate extra helper cores on high-core CPUs (>= 12 spare physical cores) so guest threads keep plenty.
-		if (avail.size() >= 12u) {
-			for (size_t i = 0; i < 3u && i < avail.size(); i++) out[i] = avail[i].logical;
-		}
-		return out;
-	}();
+	static const std::array<int, 3> extra_helper_cpus = sched_plan.extra_helper_cpus;
 	if (stage == GpuStageThread::ResolveHelper2) {
 		if (high_priority) Common::Thread::RaiseCurrentPriority();
 		if (helper_index >= 1u && helper_index <= 3u && extra_helper_cpus[helper_index - 1u] >= 0) {
@@ -398,6 +382,10 @@ void ConfigureGpuStageThread(GpuStageThread stage, uint32_t helper_index) {
 			if (c >= 0) all_reserved.push_back(c);
 		}
 		const auto   result    = Common::Thread::ReserveCores(all_reserved, min_cores);
+		std::fprintf(stderr, "CPU_SCHEDULING mode=%s resolved=%s helpers=%d,%d,%d\n",
+		             Common::CpuSchedulingModeName(sched_plan.requested),
+		             Common::CpuSchedulingModeName(sched_plan.resolved), extra_helper_cpus[0], extra_helper_cpus[1],
+		             extra_helper_cpus[2]);
 		std::fprintf(stderr, "GPU_THREAD_CPUS execution=%d recording=%d resolve=%d command_processor=%d: %s\n", cpus[0],
 		             cpus[1], cpus[2], cpus[3], result.c_str());
 	});

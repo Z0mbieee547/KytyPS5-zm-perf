@@ -61,6 +61,8 @@ struct ResourceSnapshot {
 	std::vector<DescriptorValue> images;
 	std::vector<DescriptorValue> samplers;
 	std::vector<uint32_t>        flattened_srt;
+	// Pre-extracted non-zero (guest_address, word_index) pairs for program.info.srt_gpu_words, sorted by (address, index).
+	std::vector<std::pair<uint64_t, uint32_t>> srt_gpu_word_addrs;
 	std::vector<uint32_t>        user_data;
 	std::vector<std::pair<uint64_t, uint64_t>> specialization_reads;
 	UniformFill                 uniform_fill;

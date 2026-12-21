@@ -488,34 +488,75 @@ void Thread::PinCurrent(int logical_cpu) {
 bool Thread::PinCurrentThreadToEfficiencyCpus() {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	static const auto mask_and_count = []() -> std::pair<DWORD_PTR, size_t> {
+		if (ParseCpuSchedulingMode(std::getenv("KYTY_CPU_SCHEDULING")) == CpuSchedulingMode::Off) {
+			return {0, 0};
+		}
 		if (const char* v = std::getenv("KYTY_SHADER_BG_ECORES"); v != nullptr && v[0] == '0' && v[1] == '\0') {
 			return {0, 0};
 		}
-		const auto cpus = SystemLogicalCpus();
-		if (cpus.empty()) return {0, 0};
-		uint8_t fastest = 0;
-		uint8_t slowest = 255;
-		for (const auto& cpu: cpus) {
-			fastest = std::max(fastest, cpu.efficiency);
-			slowest = std::min(slowest, cpu.efficiency);
-		}
-		if (fastest == slowest) return {0, 0};
+		const auto plan = BuildCpuSchedulingPlan(SystemLogicalCpus(), ParseCpuSchedulingMode(std::getenv("KYTY_CPU_SCHEDULING")));
+		if (plan.background_cpus.empty()) return {0, 0};
 		DWORD_PTR mask  = 0;
 		size_t    count = 0;
-		for (const auto& cpu: cpus) {
-			if (cpu.efficiency < fastest && cpu.logical >= 0 && cpu.logical < 64) {
-				mask |= (DWORD_PTR {1} << static_cast<uint32_t>(cpu.logical));
+		for (int logical: plan.background_cpus) {
+			if (logical >= 0 && logical < 64) {
+				mask |= (DWORD_PTR {1} << static_cast<uint32_t>(logical));
 				++count;
 			}
 		}
-		if (count < 8) return {0, 0};
-		std::fprintf(stderr, "SHADER_BG_ECORES pinned to %zu efficiency CPUs (mask=0x%llx)\n", count,
-		             static_cast<unsigned long long>(mask));
+		if (count == 0) return {0, 0};
+		std::fprintf(stderr, "SHADER_BG_ECORES pinned to %zu background CPUs (mode=%s mask=0x%llx)\n", count,
+		             CpuSchedulingModeName(plan.resolved), static_cast<unsigned long long>(mask));
 		std::fflush(stderr);
 		return {mask, count};
 	}();
 	if (mask_and_count.first == 0) return false;
 	return ::SetThreadAffinityMask(::GetCurrentThread(), mask_and_count.first) != 0;
+#else
+	return false;
+#endif
+}
+
+bool Thread::PinCurrentThreadToPreferredGuestCpus() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	static const auto cpu_set_ids = []() -> std::vector<ULONG> {
+		std::vector<ULONG> ids;
+		const auto requested = ParseCpuSchedulingMode(std::getenv("KYTY_CPU_SCHEDULING"));
+		if (requested == CpuSchedulingMode::Off) return ids;
+		const auto plan = BuildCpuSchedulingPlan(SystemLogicalCpus(), requested);
+		if (plan.guest_main_cpus.empty()) return ids;
+		ULONG length = 0;
+		(void)::GetSystemCpuSetInformation(nullptr, 0, &length, ::GetCurrentProcess(), 0);
+		if (length == 0) return ids;
+		std::vector<uint8_t> buffer(length);
+		if (!::GetSystemCpuSetInformation(reinterpret_cast<SYSTEM_CPU_SET_INFORMATION*>(buffer.data()), length, &length,
+		                                  ::GetCurrentProcess(), 0)) {
+			return ids;
+		}
+		for (ULONG offset = 0; offset + sizeof(SYSTEM_CPU_SET_INFORMATION) <= length;) {
+			const auto* info = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buffer.data() + offset);
+			if (info->Type == CpuSetInformation && info->CpuSet.Group == 0) {
+				const int logical = static_cast<int>(info->CpuSet.LogicalProcessorIndex);
+				if (std::ranges::find(plan.guest_main_cpus, logical) != plan.guest_main_cpus.end()) {
+					ids.push_back(info->CpuSet.Id);
+				}
+			}
+			offset += info->Size;
+		}
+		if (!ids.empty()) {
+			std::string list;
+			for (size_t i = 0; i < plan.guest_main_cpus.size(); ++i) {
+				if (i != 0) list += ',';
+				list += std::to_string(plan.guest_main_cpus[i]);
+			}
+			std::fprintf(stderr, "CPU_SCHEDULING_GUEST_MAIN mode=%s resolved=%s cpus=[%s] (SetThreadSelectedCpuSets)\n",
+			             CpuSchedulingModeName(plan.requested), CpuSchedulingModeName(plan.resolved), list.c_str());
+			std::fflush(stderr);
+		}
+		return ids;
+	}();
+	if (cpu_set_ids.empty()) return false;
+	return ::SetThreadSelectedCpuSets(::GetCurrentThread(), cpu_set_ids.data(), static_cast<ULONG>(cpu_set_ids.size())) != 0;
 #else
 	return false;
 #endif

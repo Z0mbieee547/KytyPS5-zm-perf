@@ -78,7 +78,75 @@ public:
 	void lock(bool write = true) noexcept {
 		const auto thread   = CurrentThread();
 		uint32_t   expected = 0u;
+		if (!m_state.compare_exchange_strong(expected, kWriteLock, std::memory_order_acquire, std::memory_order_relaxed)) [[unlikely]] {
+			LockSlow(thread, KYTY_LOCK_CALLER_PC());
+		}
+		m_owner.store(thread, std::memory_order_relaxed);
+		if (m_perf_site == PerfLockSiteTextureCache) {
+			t_tc_lock_held++;
+			if (write) OpenWrite();
+			if (PerfEnabled()) [[unlikely]] {
+				PerfTcOwnerPc().store(KYTY_LOCK_CALLER_PC(), std::memory_order_relaxed);
+			}
+		}
+	}
+	// The GPU thread is spinning for this lock now (a hint; relaxed).
+	[[nodiscard]] bool GpuWaiting() const noexcept { return m_gpu_waiting.load(std::memory_order_relaxed); }
+	// The resolve thread's lookups: takes the lock only if it is free, never waits. A failed
+	// attempt only reads the lock word (it does not pull the line away from the holder).
+	[[nodiscard]] bool try_lock() noexcept {
+		uint32_t expected = 0u;
 		if (!m_state.compare_exchange_strong(expected, kWriteLock, std::memory_order_acquire, std::memory_order_relaxed)) {
+			return false;
+		}
+		m_owner.store(CurrentThread(), std::memory_order_relaxed);
+		if (m_perf_site == PerfLockSiteTextureCache) {
+			t_tc_lock_held++;
+			OpenWrite();
+		}
+		return true;
+	}
+	void unlock() noexcept {
+		EXIT_NOT_IMPLEMENTED(m_owner.load(std::memory_order_relaxed) != CurrentThread());
+		if (m_perf_site == PerfLockSiteTextureCache) {
+			t_tc_lock_held--;
+			if (m_write_open) { // the section's writes are done (even again)
+				m_write_open = false;
+				g_tc_write_seq.store(g_tc_write_seq.load(std::memory_order_relaxed) + 1u, std::memory_order_release);
+			}
+		}
+		m_owner.store(0, std::memory_order_relaxed);
+		m_state.fetch_and(~kWriteLock, std::memory_order_release);
+	}
+	void lock_shared() noexcept {
+		uint32_t s = m_state.load(std::memory_order_relaxed);
+		if ((s & (kWriteLock | kWriterWaitMask)) == 0u &&
+		    m_state.compare_exchange_weak(s, s + 1u, std::memory_order_acquire, std::memory_order_relaxed)) [[likely]] {
+			if (m_perf_site == PerfLockSiteTextureCache) t_tc_lock_held++;
+			return;
+		}
+		LockSharedSlow();
+	}
+	void unlock_shared() noexcept {
+		if (m_perf_site == PerfLockSiteTextureCache) t_tc_lock_held--;
+		m_state.fetch_sub(1u, std::memory_order_release);
+	}
+
+private:
+	// The holder may write image state from here on (odd); the fence orders that before its writes.
+	void OpenWrite() noexcept {
+		if (t_translator != 0) TranslatorNoteSite(5); // project 15 S2a: an image-state write inside a peek
+		m_write_open = true;
+		g_tc_write_seq.store(g_tc_write_seq.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
+		std::atomic_thread_fence(std::memory_order_release);
+	}
+
+#if defined(_MSC_VER)
+	__declspec(noinline)
+#else
+	__attribute__((noinline))
+#endif
+	void LockSlow(uint32_t thread, uintptr_t caller_pc) noexcept {
 			Common::StallWatchdog::WaitScope stall_wait(
 			    m_perf_site == PerfLockSiteTextureCache ? Common::StallWatchdog::Doing::TextureCacheLock
 			                                            : Common::StallWatchdog::Doing::RegionLock,
@@ -116,7 +184,7 @@ public:
 						PerfNotePcWait(PerfTcWaiters(), waiter_pc, who, nanos);
 					}
 				}
-			} wait_timer(m_perf_site, KYTY_LOCK_CALLER_PC());
+			} wait_timer(m_perf_site, caller_pc);
 			// Other threads' lookup batches let a waiting GPU thread in (GpuWaiting).
 			const bool gpu_thread = PerfIsGpuThread();
 			if (gpu_thread) m_gpu_waiting.store(true, std::memory_order_relaxed);
@@ -142,52 +210,15 @@ public:
 				if (m_state.compare_exchange_weak(s, next, std::memory_order_acquire, std::memory_order_relaxed)) break;
 			}
 			if (gpu_thread) m_gpu_waiting.store(false, std::memory_order_relaxed);
-		}
-		m_owner.store(thread, std::memory_order_relaxed);
-		if (m_perf_site == PerfLockSiteTextureCache) {
-			t_tc_lock_held++;
-			if (write) OpenWrite();
-		}
-		// KYTY_TRACE_PERF: the texture cache lock's holder (PerfTcOwnerPc).
-		if (m_perf_site == PerfLockSiteTextureCache && PerfEnabled()) {
-			PerfTcOwnerPc().store(KYTY_LOCK_CALLER_PC(), std::memory_order_relaxed);
-		}
 	}
-	// The GPU thread is spinning for this lock now (a hint; relaxed).
-	[[nodiscard]] bool GpuWaiting() const noexcept { return m_gpu_waiting.load(std::memory_order_relaxed); }
-	// The resolve thread's lookups: takes the lock only if it is free, never waits. A failed
-	// attempt only reads the lock word (it does not pull the line away from the holder).
-	[[nodiscard]] bool try_lock() noexcept {
-		uint32_t expected = 0u;
-		if (!m_state.compare_exchange_strong(expected, kWriteLock, std::memory_order_acquire, std::memory_order_relaxed)) {
-			return false;
-		}
-		m_owner.store(CurrentThread(), std::memory_order_relaxed);
-		if (m_perf_site == PerfLockSiteTextureCache) {
-			t_tc_lock_held++;
-			OpenWrite();
-		}
-		return true;
-	}
-	void unlock() noexcept {
-		EXIT_NOT_IMPLEMENTED(m_owner.load(std::memory_order_relaxed) != CurrentThread());
-		if (m_perf_site == PerfLockSiteTextureCache) {
-			t_tc_lock_held--;
-			if (m_write_open) { // the section's writes are done (even again)
-				m_write_open = false;
-				g_tc_write_seq.store(g_tc_write_seq.load(std::memory_order_relaxed) + 1u, std::memory_order_release);
-			}
-		}
-		m_owner.store(0, std::memory_order_relaxed);
-		m_state.fetch_and(~kWriteLock, std::memory_order_release);
-	}
-	void lock_shared() noexcept {
-		uint32_t s = m_state.load(std::memory_order_relaxed);
-		if ((s & (kWriteLock | kWriterWaitMask)) == 0u &&
-		    m_state.compare_exchange_weak(s, s + 1u, std::memory_order_acquire, std::memory_order_relaxed)) {
-			if (m_perf_site == PerfLockSiteTextureCache) t_tc_lock_held++;
-			return;
-		}
+
+#if defined(_MSC_VER)
+	__declspec(noinline)
+#else
+	__attribute__((noinline))
+#endif
+	void LockSharedSlow() noexcept {
+		uint32_t   s          = 0;
 		const bool gpu_thread = PerfIsGpuThread();
 		uint32_t   spins      = 0;
 		uint32_t   yields     = 0;
@@ -209,23 +240,11 @@ public:
 		}
 		if (m_perf_site == PerfLockSiteTextureCache) t_tc_lock_held++;
 	}
-	void unlock_shared() noexcept {
-		if (m_perf_site == PerfLockSiteTextureCache) t_tc_lock_held--;
-		m_state.fetch_sub(1u, std::memory_order_release);
-	}
-
-private:
-	// The holder may write image state from here on (odd); the fence orders that before its writes.
-	void OpenWrite() noexcept {
-		if (t_translator != 0) TranslatorNoteSite(5); // project 15 S2a: an image-state write inside a peek
-		m_write_open = true;
-		g_tc_write_seq.store(g_tc_write_seq.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
-		std::atomic_thread_fence(std::memory_order_release);
-	}
 
 	static uint32_t CurrentThread() noexcept {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-		return GetCurrentThreadId();
+		static thread_local const uint32_t tid = GetCurrentThreadId();
+		return tid;
 #elif defined(__APPLE__)
 		// mach thread port is a nonzero per-thread id (0 is the "no owner" sentinel).
 		static thread_local const uint32_t tid =
@@ -544,6 +563,18 @@ public:
 		} else {
 			UpdateProtection<enable, true>();
 		}
+	}
+
+	// Fast GPU-dirty mark after CPU-dirty bits in [vaddr, vaddr+size) were already cleared (lock held):
+	// skips 128B RegionBits copies, global g_gpu_dirty_clock LOCK XADD, and UpdateProtection when already GPU-dirty.
+	void MarkGpuDirtyAfterCpuClean(uint64_t vaddr, uint64_t size) {
+		const auto [start, end] = GetPageRange(vaddr, size);
+		if (!m_gpu_dirty.SetRangeChanged(start, end)) {
+			return;
+		}
+		GetSummary<DirtySource::Gpu>().store(true, std::memory_order_release);
+		g_gpu_dirty_clock.fetch_add(1, std::memory_order_release);
+		UpdateProtection<true, true>();
 	}
 
 	// MemoryTracker::ReleaseGpuToCpu, with the lock held: ChangeState<Gpu, false>

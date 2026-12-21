@@ -27,6 +27,7 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/presentation/openxrHeadset.h"
 #include "graphics/presentation/streamlineDlss.h"
+#include "graphics/presentation/fsrFrameGen.h"
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/videoOut.h"
@@ -492,11 +493,53 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	EXIT_IF(physical_device == nullptr);
 	EXIT_IF(queue_family == static_cast<uint32_t>(-1));
 
-	const float               queue_priorities[2] = {1.0f, 1.0f};
-	vk::DeviceQueueCreateInfo queue_create_info {};
-	queue_create_info.queueFamilyIndex = queue_family;
-	queue_create_info.queueCount       = 1;
-	queue_create_info.pQueuePriorities = queue_priorities;
+	const float queue_priorities[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+	std::vector<vk::DeviceQueueCreateInfo> queue_create_infos;
+	{
+		vk::DeviceQueueCreateInfo qci {};
+		qci.queueFamilyIndex = queue_family;
+		qci.queueCount       = 1;
+		qci.pQueuePriorities = queue_priorities;
+		queue_create_infos.push_back(qci);
+	}
+	if (FsrFrameGen::Requested()) {
+		uint32_t qf_count = 0;
+		physical_device.getQueueFamilyProperties(&qf_count, nullptr);
+		std::vector<vk::QueueFamilyProperties> qfps(qf_count);
+		physical_device.getQueueFamilyProperties(&qf_count, qfps.data());
+		auto alloc_queue = [&](uint32_t fam, uint32_t* out_fam, uint32_t* out_idx) -> bool {
+			if (fam >= qf_count) return false;
+			for (auto& existing : queue_create_infos) {
+				if (existing.queueFamilyIndex == fam) {
+					if (existing.queueCount < qfps[fam].queueCount && existing.queueCount < 4u) {
+						*out_fam = fam;
+						*out_idx = existing.queueCount++;
+						return true;
+					}
+					return false;
+				}
+			}
+			vk::DeviceQueueCreateInfo extra {};
+			extra.queueFamilyIndex = fam;
+			extra.queueCount       = 1;
+			extra.pQueuePriorities = queue_priorities;
+			queue_create_infos.push_back(extra);
+			*out_fam = fam;
+			*out_idx = 0;
+			return true;
+		};
+		auto pick_queue = [&](vk::QueueFlags req, uint32_t* out_fam, uint32_t* out_idx) {
+			if (alloc_queue(queue_family, out_fam, out_idx)) return;
+			for (uint32_t f = 0; f < qf_count; ++f) {
+				if ((qfps[f].queueFlags & req) == req && alloc_queue(f, out_fam, out_idx)) return;
+			}
+			*out_fam = queue_family;
+			*out_idx = 0;
+		};
+		pick_queue(vk::QueueFlagBits::eCompute, &graphics.fsr_async_family, &graphics.fsr_async_index);
+		pick_queue(vk::QueueFlagBits::eTransfer, &graphics.fsr_present_family, &graphics.fsr_present_index);
+		pick_queue(vk::QueueFlags {}, &graphics.fsr_acquire_family, &graphics.fsr_acquire_index);
+	}
 
 	vk::PhysicalDeviceColorWriteEnableFeaturesEXT color_write_ext {};
 	color_write_ext.colorWriteEnable = VK_TRUE;
@@ -1059,8 +1102,8 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	enabled_features2.features = device_features;
 	enabled_features2.pNext    = const_cast<void*>(create_info.pNext);
 	create_info.pNext                   = &enabled_features2;
-	create_info.pQueueCreateInfos       = &queue_create_info;
-	create_info.queueCreateInfoCount    = 1;
+	create_info.pQueueCreateInfos       = queue_create_infos.data();
+	create_info.queueCreateInfoCount    = static_cast<uint32_t>(queue_create_infos.size());
 	create_info.enabledExtensionCount   = static_cast<uint32_t>(enabled_extensions.size());
 	create_info.ppEnabledExtensionNames = enabled_extensions.data();
 	create_info.pEnabledFeatures        = nullptr;
@@ -1512,11 +1555,10 @@ void WindowContext::CreateVulkan() {
 			GpuCheckpoints::EnabledFlag() = true;
 			std::fprintf(stderr, "TRACE_GPU_CHECKPOINTS enabled\n");
 		}
-		if (GpuCheckpoints::Requested() &&
-		    HasExtension(available_extensions, VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) {
+		if (HasExtension(available_extensions, VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) {
 			device_extensions.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
 			GpuCheckpoints::FaultEnabledFlag() = true;
-			std::fprintf(stderr, "TRACE_GPU_CHECKPOINTS device fault reports enabled\n");
+			std::fprintf(stderr, "GPU_FAULT: VK_EXT_device_fault enabled\n");
 		}
 		if (HasExtension(available_extensions, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) {
 			device_extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
@@ -1578,6 +1620,16 @@ void WindowContext::CreateVulkan() {
 			device_extensions.push_back(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
 		}
 		Vr::OpenXrAppendExtensions(device_extensions, available_extensions, true);
+#ifdef VK_NV_LOW_LATENCY_2_EXTENSION_NAME
+		if (!StreamlineDlss::FgRequested()) {
+			const char* rfx = std::getenv("KYTY_NVIDIA_REFLEX");
+			const bool want_rfx = (rfx != nullptr && (std::strcmp(rfx, "on") == 0 || std::strcmp(rfx, "boost") == 0 ||
+			                                          std::strcmp(rfx, "1") == 0 || std::strcmp(rfx, "2") == 0));
+			if (want_rfx && HasExtension(available_extensions, VK_NV_LOW_LATENCY_2_EXTENSION_NAME)) {
+				device_extensions.push_back(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
+			}
+		}
+#endif
 		StreamlineDlss::AppendDeviceExtensions(device_extensions, available_extensions);
 	}
 
@@ -1591,6 +1643,15 @@ void WindowContext::CreateVulkan() {
 	TexMoveInstallGuard(); // texture relocation's stale-view guard: wraps the recorder's hooks
 	graphic_ctx.device.getQueue(graphic_ctx.queue_family, 0, &graphic_ctx.queue);
 	EXIT_IF(graphic_ctx.queue == nullptr);
+	if (graphic_ctx.fsr_async_family != static_cast<uint32_t>(-1)) {
+		graphic_ctx.device.getQueue(graphic_ctx.fsr_async_family, graphic_ctx.fsr_async_index, &graphic_ctx.fsr_async_queue);
+	}
+	if (graphic_ctx.fsr_present_family != static_cast<uint32_t>(-1)) {
+		graphic_ctx.device.getQueue(graphic_ctx.fsr_present_family, graphic_ctx.fsr_present_index, &graphic_ctx.fsr_present_queue);
+	}
+	if (graphic_ctx.fsr_acquire_family != static_cast<uint32_t>(-1)) {
+		graphic_ctx.device.getQueue(graphic_ctx.fsr_acquire_family, graphic_ctx.fsr_acquire_index, &graphic_ctx.fsr_acquire_queue);
+	}
 
 	if (!graphic_ctx.CreateAllocator()) {
 		EXIT("Could not create Vulkan memory allocator");
@@ -1643,6 +1704,7 @@ WindowContext::~WindowContext() {
 		RequireVulkanSuccess(graphic_ctx.device.waitIdle(), "wait for Vulkan device shutdown");
 		graphic_ctx.DestroyAllocator();
 		StreamlineDlss::ShutdownAfterDevice();
+	FsrFrameGen::Shutdown();
 		graphic_ctx.device.destroy(nullptr);
 		graphic_ctx.device = nullptr;
 		graphic_ctx.queue  = nullptr;

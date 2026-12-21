@@ -613,8 +613,7 @@ private:
 		uint64_t             hash    = 0;
 		uint64_t             layouts = 0;
 	};
-	std::array<BindlessLayoutMemo, 8> m_bindless_layout_memos {};
-	uint32_t                          m_bindless_layout_memo_next = 0;
+	std::array<BindlessLayoutMemo, 64> m_bindless_layout_memos {};
 	// A running hash of this draw's image binds (BindImage / BindRenderTarget: id and order), reset by ResetBindings.
 	uint64_t                          m_bound_hash = 0;
 	// Uniform const buffers (ShaderIR.h): words padded to whole uvec4 elements before an upload read as a uniform buffer.
@@ -645,6 +644,12 @@ private:
 	std::vector<uint32_t>                      m_diff_seen;  // per slot, the stamp of the difference translation that listed it
 	std::vector<ImageId>                       m_diff_touch; // their images to touch (differential tables step 2)
 	std::vector<std::pair<uint32_t, uint32_t>> m_diff_slots;
+	struct DiffChange {
+		uint32_t old_slot;
+		uint32_t new_slot;
+		bool     was_dead;
+	};
+	std::vector<DiffChange>                    m_diff_changed;
 	uint64_t                              m_table_frame         = 0;
 	uint64_t                              m_table_release_frame = 0;
 	PreparedBindings                     m_compute_bindings;

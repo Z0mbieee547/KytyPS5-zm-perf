@@ -15,7 +15,7 @@
 #include <QVariant>
 
 #define KYTY_CFG_SET(n) s->setValue(#n, QVariant::fromValue(n).toString());
-#define KYTY_CFG_GET(n) n = s->value(#n).value<decltype(n)>();
+#define KYTY_CFG_GET(n) do { if (s->contains(#n)) { n = s->value(#n).value<decltype(n)>(); } } while (false)
 
 template <class T>
 inline QStringList EnumToList() {
@@ -122,16 +122,22 @@ public:
 	bool                   hide_cursor_enabled         = false;
 	bool                   readback_linear_images      = true; // v0.1.6: on by default (see ReadSettings)
 	bool                   dlss_fg_enabled             = false;
+	QString                frame_gen_mode              = QStringLiteral("off");
 	int                    dlss_fg_multiplier          = 2;
-	bool                   dlss_sr_enabled             = false;
-	QString                dlss_sr_mode                = QStringLiteral("quality");
-	QString                render_resolution           = QStringLiteral("1080p");
+	QString                render_resolution           = QStringLiteral("dynamic");
+	QString                graphics_preset             = QStringLiteral("medium");
+	QString                texture_quality             = QStringLiteral("medium");
+	QString                rtgi_mode                   = QStringLiteral("off");
+	bool                   sun_shadows_enabled         = true;
+	int                    anisotropic_filtering       = 8;
+	QString                nvidia_reflex               = QStringLiteral("off");
 	QString                streamline_dir;
-	bool                   wave32_compute_enabled      = false;
-	bool                   gpl_enabled                 = false;
+	bool                   wave32_compute_enabled      = true;
+	bool                   gpl_enabled                 = true;
 	bool                   compute_fast_first_enabled  = true;
-	bool                   ir_dom_loads_enabled        = false;
+	bool                   ir_dom_loads_enabled        = true;
 	bool                   zero_debug_mode_enabled     = false;
+	QString                cpu_scheduling              = QStringLiteral("auto");
 	int                    vram_budget_mb              = 11264;
 	int                    vram_headroom_pct           = 15;
 	int                    ram_shader_cache_mb         = 4096;
@@ -142,6 +148,7 @@ public:
 	// details).
 	bool                   overlay_enabled             = false;
 	bool                   trophy_enabled              = true;
+	bool                   skip_sony_intro             = false;
 	int                    vblank_frequency            = 60;
 	int                    console_language            = DEFAULT_CONSOLE_LANGUAGE;
 	bool                   vulkan_validation_enabled   = false;
@@ -174,16 +181,22 @@ public:
 		hide_cursor_enabled         = other.hide_cursor_enabled;
 		readback_linear_images      = other.readback_linear_images;
 		dlss_fg_enabled             = other.dlss_fg_enabled;
+		frame_gen_mode              = other.frame_gen_mode;
 		dlss_fg_multiplier          = other.dlss_fg_multiplier;
-		dlss_sr_enabled             = other.dlss_sr_enabled;
-		dlss_sr_mode                = other.dlss_sr_mode;
 		render_resolution           = other.render_resolution;
+		graphics_preset             = other.graphics_preset;
+		texture_quality             = other.texture_quality;
+		rtgi_mode                   = other.rtgi_mode;
+		sun_shadows_enabled         = other.sun_shadows_enabled;
+		anisotropic_filtering       = other.anisotropic_filtering;
+		nvidia_reflex               = other.nvidia_reflex;
 		streamline_dir              = other.streamline_dir;
 		wave32_compute_enabled      = other.wave32_compute_enabled;
 		gpl_enabled                 = other.gpl_enabled;
 		compute_fast_first_enabled  = other.compute_fast_first_enabled;
 		ir_dom_loads_enabled        = other.ir_dom_loads_enabled;
 		zero_debug_mode_enabled     = other.zero_debug_mode_enabled;
+		cpu_scheduling              = other.cpu_scheduling;
 		vram_budget_mb              = other.vram_budget_mb;
 		vram_headroom_pct           = other.vram_headroom_pct;
 		ram_shader_cache_mb         = other.ram_shader_cache_mb;
@@ -192,6 +205,7 @@ public:
 		tessellation_enabled        = other.tessellation_enabled;
 		overlay_enabled             = other.overlay_enabled;
 		trophy_enabled              = other.trophy_enabled;
+		skip_sony_intro             = other.skip_sony_intro;
 		vblank_frequency            = other.vblank_frequency;
 		console_language            = other.console_language;
 		vulkan_validation_enabled   = other.vulkan_validation_enabled;
@@ -239,16 +253,22 @@ public:
 		KYTY_CFG_SET(hide_cursor_enabled);
 		KYTY_CFG_SET(readback_linear_images);
 		KYTY_CFG_SET(dlss_fg_enabled);
+		KYTY_CFG_SET(frame_gen_mode);
 		KYTY_CFG_SET(dlss_fg_multiplier);
-		KYTY_CFG_SET(dlss_sr_enabled);
-		KYTY_CFG_SET(dlss_sr_mode);
 		KYTY_CFG_SET(render_resolution);
+		KYTY_CFG_SET(graphics_preset);
+		KYTY_CFG_SET(texture_quality);
+		KYTY_CFG_SET(rtgi_mode);
+		KYTY_CFG_SET(sun_shadows_enabled);
+		KYTY_CFG_SET(anisotropic_filtering);
+		KYTY_CFG_SET(nvidia_reflex);
 		KYTY_CFG_SET(streamline_dir);
 		KYTY_CFG_SET(wave32_compute_enabled);
 		KYTY_CFG_SET(gpl_enabled);
 		KYTY_CFG_SET(compute_fast_first_enabled);
 		KYTY_CFG_SET(ir_dom_loads_enabled);
 		KYTY_CFG_SET(zero_debug_mode_enabled);
+		KYTY_CFG_SET(cpu_scheduling);
 		KYTY_CFG_SET(vram_budget_mb);
 		KYTY_CFG_SET(vram_headroom_pct);
 		KYTY_CFG_SET(ram_shader_cache_mb);
@@ -258,6 +278,7 @@ public:
 		KYTY_CFG_SET(tessellation_enabled);
 		KYTY_CFG_SET(overlay_enabled);
 		KYTY_CFG_SET(trophy_enabled);
+		KYTY_CFG_SET(skip_sony_intro);
 		KYTY_CFG_SET(vblank_frequency);
 		KYTY_CFG_SET(console_language);
 		KYTY_CFG_SET(vulkan_validation_enabled);
@@ -302,16 +323,24 @@ public:
 		KYTY_CFG_GET(hide_cursor_enabled);
 		KYTY_CFG_GET(readback_linear_images);
 		KYTY_CFG_GET(dlss_fg_enabled);
+		frame_gen_mode        = s->value("frame_gen_mode", QString()).toString().trimmed().toLower();
+		if (frame_gen_mode.isEmpty()) frame_gen_mode = dlss_fg_enabled ? QStringLiteral("dlss") : QStringLiteral("off");
+		dlss_fg_enabled       = (frame_gen_mode == QLatin1String("dlss"));
 		KYTY_CFG_GET(dlss_fg_multiplier);
-		KYTY_CFG_GET(dlss_sr_enabled);
-		KYTY_CFG_GET(dlss_sr_mode);
 		KYTY_CFG_GET(render_resolution);
+		graphics_preset       = s->value("graphics_preset", graphics_preset).toString();
+		texture_quality       = s->value("texture_quality", texture_quality).toString();
+		rtgi_mode             = s->value("rtgi_mode", rtgi_mode).toString();
+		sun_shadows_enabled   = s->value("sun_shadows_enabled", sun_shadows_enabled).toBool();
+		anisotropic_filtering = s->value("anisotropic_filtering", anisotropic_filtering).toInt();
+		nvidia_reflex         = s->value("nvidia_reflex", nvidia_reflex).toString();
 		KYTY_CFG_GET(streamline_dir);
 		KYTY_CFG_GET(wave32_compute_enabled);
 		KYTY_CFG_GET(gpl_enabled);
 		compute_fast_first_enabled = s->value("compute_fast_first_enabled", compute_fast_first_enabled).toBool();
 		ir_dom_loads_enabled       = s->value("ir_dom_loads_enabled", ir_dom_loads_enabled).toBool();
 		zero_debug_mode_enabled     = s->value("zero_debug_mode_enabled", zero_debug_mode_enabled).toBool();
+		cpu_scheduling              = s->value("cpu_scheduling", cpu_scheduling).toString();
 		vram_budget_mb             = std::clamp(s->value("vram_budget_mb", vram_budget_mb).toInt(), 0, 32768);
 		vram_headroom_pct          = std::clamp(s->value("vram_headroom_pct", vram_headroom_pct).toInt(), 5, 40);
 		ram_shader_cache_mb        = std::clamp(s->value("ram_shader_cache_mb", ram_shader_cache_mb).toInt(), 512, 16384);
@@ -324,6 +353,7 @@ public:
 		KYTY_CFG_GET(tessellation_enabled);
 		overlay_enabled = s->value("overlay_enabled", overlay_enabled).toBool();
 		trophy_enabled = s->value("trophy_enabled", trophy_enabled).toBool();
+		skip_sony_intro = s->value("skip_sony_intro", skip_sony_intro).toBool();
 		vblank_frequency = s->value("vblank_frequency", vblank_frequency).toInt();
 		console_language = s->value("console_language", console_language).toInt();
 		if (console_language < 0 || console_language > MAX_CONSOLE_LANGUAGE) {

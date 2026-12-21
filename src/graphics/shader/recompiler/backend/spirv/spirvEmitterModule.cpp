@@ -280,7 +280,8 @@ void DefineDescriptors(EmitterState& state) {
 	// After the packed offsets, one dword per buffer binding holds its record stride.
 	if (buffer_count != 0u)
 		bindings.memory_stride_dword = bindings.memory_offset_dword + (buffer_count + 3u) / 4u;
-	const bool force_shader_data_ubo = state.input_info.compute != nullptr &&
+	const bool force_shader_data_ubo = state.program.stage == ShaderType::Compute &&
+	                                   state.input_info.compute != nullptr &&
 	                                   state.input_info.compute->indirect_dispatch_threads;
 	bindings.push_data_start_dword =
 	    force_shader_data_ubo

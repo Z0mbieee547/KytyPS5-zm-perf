@@ -182,14 +182,82 @@ public:
 	bool Run(Value value) { return Validate(value); }
 
 private:
+	// O(V + E) iterative reachability check for non-uniform dependency validation.
+	// Avoids O(2^N) exponential blowup when a loop Phi cycle sets m_cycle_hits and suppresses m_dep_memo.
+	bool ValidateDependencies(Value root) {
+		root = root.Resolve();
+		if (m_type != RuntimeValueType::Any && TypesOverlap(root.GetType(), Type::F16 | Type::F32 | Type::F32x2))
+			return false;
+		const auto* root_inst = root.TryInstruction();
+		if (root_inst == nullptr) return true;
+		if (const auto it = m_dep_memo.find(root_inst); it != m_dep_memo.end()) return it->second;
+		std::unordered_set<const Inst*> visited;
+		std::vector<const Inst*>        stack;
+		visited.insert(root_inst);
+		stack.push_back(root_inst);
+		while (!stack.empty()) {
+			const Inst* inst = stack.back();
+			stack.pop_back();
+			const auto op = inst->GetOpcode();
+			if (m_type == RuntimeValueType::ImmutableInteger &&
+			    (op == ValueOpcode::ReadConst || BufferAccessOf(op) != BufferAccess::None ||
+			     AddressOpcodeInfoOf(op).access != AddressAccess::None ||
+			     ImageOpcodeInfoOf(op).access != ImageAccess::None ||
+			     SharedAccessOf(op) != SharedAccess::None)) {
+				m_dep_memo.emplace(inst, false);
+				m_dep_memo.emplace(root_inst, false);
+				return false;
+			}
+			if (op == ValueOpcode::ReadConst) {
+				const auto slot = inst->NumArgs() == 2 ? inst->Arg(1).Resolve() : Value {};
+				if (inst->NumArgs() != 2 || inst->Arg(0).Resolve().TryInstruction() == nullptr ||
+				    inst->Arg(0).Resolve().TryInstruction()->GetOpcode() != ValueOpcode::GetSrtResource ||
+				    !slot.IsImmediate() || slot.GetType() != Type::U32 || slot.U32() >= m_program.srt_reads.size()) {
+					m_dep_memo.emplace(inst, false);
+					m_dep_memo.emplace(root_inst, false);
+					return false;
+				}
+				if (m_type != RuntimeValueType::Any) {
+					const auto active_mask = m_active_mask;
+					m_active_mask          = {};
+					const bool valid       = Validate(m_program.srt_reads[slot.U32()].value);
+					m_active_mask          = active_mask;
+					if (!valid) {
+						m_dep_memo.emplace(inst, false);
+						m_dep_memo.emplace(root_inst, false);
+						return false;
+					}
+				}
+			}
+			for (size_t index = 0; index < inst->NumArgs(); index++) {
+				const Value arg = inst->Arg(index).Resolve();
+				if (m_type != RuntimeValueType::Any && TypesOverlap(arg.GetType(), Type::F16 | Type::F32 | Type::F32x2)) {
+					m_dep_memo.emplace(inst, false);
+					m_dep_memo.emplace(root_inst, false);
+					return false;
+				}
+				const auto* arg_inst = arg.TryInstruction();
+				if (arg_inst == nullptr) continue;
+				if (const auto it = m_dep_memo.find(arg_inst); it != m_dep_memo.end()) {
+					if (!it->second) { m_dep_memo.emplace(root_inst, false); return false; }
+					continue;
+				}
+				if (visited.insert(arg_inst).second) stack.push_back(arg_inst);
+			}
+		}
+		for (const Inst* node: visited) m_dep_memo.emplace(node, true);
+		return true;
+	}
+
 	bool ValidateArguments(const Inst& inst, bool require_uniform) {
 		for (size_t index = 0; index < inst.NumArgs(); index++) {
-			if (!Validate(inst.Arg(index), require_uniform)) return false;
+			if (!(require_uniform ? Validate(inst.Arg(index), true) : ValidateDependencies(inst.Arg(index)))) return false;
 		}
 		return true;
 	}
 
 	bool Validate(Value value, bool require_uniform = true) {
+		if (!require_uniform) return ValidateDependencies(value);
 		value = value.Resolve();
 		// Host floating-point evaluation does not model shader rounding/denormal modes.
 		if (m_type != RuntimeValueType::Any &&
@@ -255,7 +323,6 @@ private:
 				if (!valid) return finish(false);
 			}
 		}
-		if (!require_uniform) return finish(ValidateArguments(*inst, false));
 		if (!m_active_mask.IsEmpty() && IsRuntimeSelect(op) && inst->NumArgs() == 3 &&
 		    inst->Arg(0).Resolve() == m_active_mask) {
 			// Empty EXEC reads lane zero, so ignored operands still require integer types.

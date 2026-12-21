@@ -1,4 +1,5 @@
 #include "libs/controller.h"
+#include "common/liveControl.h"
 
 #include "graphics/host_gpu/renderer/debugSample.h"
 
@@ -1128,6 +1129,24 @@ static bool ApplyPadReplay(ControllerState& state) {
 }
 
 // True while a script segment covers the current presented frame; its axes are applied to the state.
+static bool ApplyLivePadOverride(ControllerState& state) {
+	Common::LiveControl::PadOverride ov {};
+	if (!Common::LiveControl::GetPadOverride(ov)) return false;
+	if (ov.lx >= 0 && ov.lx <= 255) state.axes[static_cast<int>(Axis::LeftX)] = ov.lx;
+	if (ov.ly >= 0 && ov.ly <= 255) state.axes[static_cast<int>(Axis::LeftY)] = ov.ly;
+	if (ov.rx >= 0 && ov.rx <= 255) state.axes[static_cast<int>(Axis::RightX)] = ov.rx;
+	if (ov.ry >= 0 && ov.ry <= 255) state.axes[static_cast<int>(Axis::RightY)] = ov.ry;
+	if (ov.l2 >= 0 && ov.l2 <= 255) state.axes[static_cast<int>(Axis::TriggerLeft)] = ov.l2;
+	if (ov.r2 >= 0 && ov.r2 <= 255) state.axes[static_cast<int>(Axis::TriggerRight)] = ov.r2;
+	if (ov.full_replace) {
+		state.buttons = ov.buttons;
+	} else {
+		state.buttons |= ov.buttons;
+	}
+	state.time = LibKernel::KernelGetProcessTime();
+	return true;
+}
+
 static bool ApplyPadScript(ControllerState& state) {
 	const auto& script = PadScript();
 	if (script.empty()) return false;
@@ -1167,7 +1186,8 @@ void GameController::ReadState(ControllerState* state, bool* flag, int* count) {
 	*count = m_connected_count;
 	*state = m_state;
 	RecordPad(m_state); // KYTY_TEST_PAD_RECORD
-	if (ApplyPadReplay(*state) || ApplyPadScript(*state)) {
+	Common::LiveControl::RecordPadSample(m_state.buttons, m_state.axes);
+	if (ApplyLivePadOverride(*state) || ApplyPadReplay(*state) || ApplyPadScript(*state)) {
 		*flag  = true;
 		*count = std::max(*count, 1);
 	}
@@ -1187,8 +1207,9 @@ int GameController::ReadStates(ControllerState* states, int states_num, bool* fl
 	int ret_num = 0;
 
 	RecordPad(m_state); // KYTY_TEST_PAD_RECORD
+	Common::LiveControl::RecordPadSample(m_state.buttons, m_state.axes);
 	// KYTY_TEST_PAD_SCRIPT / KYTY_TEST_PAD_REPLAY: one fresh scripted state per read while active.
-	if (ControllerState scripted = m_state; ApplyPadReplay(scripted) || ApplyPadScript(scripted)) {
+	if (ControllerState scripted = m_state; ApplyLivePadOverride(scripted) || ApplyPadReplay(scripted) || ApplyPadScript(scripted)) {
 		*flag     = true;
 		*count    = std::max(*count, 1);
 		states[0] = scripted;

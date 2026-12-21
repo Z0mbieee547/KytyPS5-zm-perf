@@ -25,13 +25,14 @@ code is copied.
 
 ## Recent Performance & Launcher Progress
 
-All changes below are clean-room emulator, Vulkan renderer, shader recompiler, and launcher improvements verified on Windows 11 with Vulkan 1.3 (tested on NVIDIA GeForce RTX 5070):
+All changes below are clean-room emulator, Vulkan renderer, shader recompiler, and launcher improvements verified on Windows 11 with Vulkan 1.3/1.4 (tested on NVIDIA GeForce RTX 5070):
 
-- **NVIDIA Fast-First Compute Pipeline Compilation** (KYTY_PIPELINE_FAST_FIRST_COMPUTE=1, Launcher → Graphics toggle): compiles compute pipelines rapidly on the render thread and persists background-optimized pipelines into the Vulkan driver_cache (PPSA26344.bin), cutting gameplay compute-compile hitches from 127 down to 4 in 5-minute runs.
-- **Narrowed & Coalesced Vulkan Pipeline Barriers** (KYTY_PERF_NARROW_BARRIERS=1, default ON): replaces broad eAllCommands stalls in ufferCache.cpp and 	extureCache.cpp with targeted producer/consumer stage masks and batched upload barriers (CommitUploadBatch).
-- **Opt-In IR Dominated Read-Only Buffer Load Reuse** (KYTY_PERF_IR_DOM_LOADS=1, default OFF, Launcher → Graphics toggle) and **Static Sampler Descriptor Caching** in shader entry blocks.
-- **Launcher Memory, Graphics & Frame-Gen Controls**: VRAM Threshold Limit (KYTY_VRAM_BUDGET_MB), VRAM Headroom (KYTY_VRAM_HEADROOM_PCT), RAM Shader Cache Limit (KYTY_PERF_SHADER_REUSE_MB), Wave32 Compute (KYTY_WAVE32_COMPUTE), Fast GPL (VK_EXT_graphics_pipeline_library, opt-in KYTY_GPL=1), and optional runtime-loaded NVIDIA Streamline DLSS Frame Generation (2x/3x/4x, user-downloaded via Get-NVIDIA-DLSS.cmd; no NVIDIA SDK binaries are bundled in this repository).
-- **Stability & Build Pipeline**: host-space allocation for unresolved import thunks outside guest memory, async atomic .vkbin pipeline binary cache writes, private 3-slot DLSS snapshot ring, and ThinLTO + LLVM IR PGO build support.
+- **Phase 2 CPU & GPU Optimizations (ThinLTO + PGO-v10):** Async caller-driven buffer downloads (`KYTY_PERF_ASYNC_CALLER_DL=1`), single-region fast write walk + `WideWriteMemo`, BDA dirty-page subrange filtering, local 4 MiB region buffer-registry epoch proofs (`perf_region_buf_proof`, `+4.0%` standing / `+7.3%` spin FPS), shared-lock repeat render-target fast path (`perf_target_repeat_fast`), and compute shader `WavePairRule` exchange cap + branchless dead-store drop cutting heavy compute shaders by up to 49%.
+- **3-Tier Vulkan GPL Monolithic Upgrade (`KYTY_GPL=1`, opt-in):** Probes `driver_cache` first with `eFailOnPipelineCompileRequired` for full-speed monolithic hits, fast-links 4 GPL libraries on miss, and upgrades fast-linked pipelines to monolithic binaries on E-cores (`GplUpgradeWorkers`), with zero overhead when GPL is Off.
+- **Native Vulkan AMD FSR Frame Generation (FSR 3.1/4) & NVIDIA Reflex Low Latency:** Opt-in `KYTY_FSR_FG=1` (`Get-AMD-FSR.cmd`, dedicated Vulkan queues, async compute workloads, real frame-delta timing, `F2` overlay stats) alongside RTX 40/50 DLSS Frame Generation (`Get-NVIDIA-DLSS.cmd`) and `KYTY_NVIDIA_REFLEX` (`VK_NV_low_latency2` / Streamline). Zero overhead when Off; no proprietary SDK binaries are bundled.
+- **Automatic zstd Pipeline Cache Compression:** Transparently compresses `_PipelineCache/<title>.bin` on disk (`KYTY_PIPELINE_CACHE_ZSTD=1` default) alongside NVIDIA Fast-First compute compilation and async `.vkbin` writes.
+- **PC-Style Graphics Launcher:** One-click Graphics Quality presets, custom settings, clean Screen + Render resolution controls, pinned live VRAM usage bar in the header banner, and VRAM/RAM/Temp SSD cache controls.
+
 ## Requirements
 
 - Windows 10/11, 64-bit; a CPU with AVX2 (the release build uses `/arch:AVX2`).

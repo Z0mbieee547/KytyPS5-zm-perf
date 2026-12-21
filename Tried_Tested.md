@@ -112,6 +112,12 @@
 - **Root Cause:** Owning layouts inside `GplCache` prevents premature destruction while libraries remain linked.
 - **Retry Condition:** Keep depth-only Z-prepass monolithic; keep opt-in until verified across all titles.
 
+### [PIPELINE] 3-Tier GPL Monolithic Upgrade (Cache-First Probe + E-Core Background Promotion) - `KEPT`
+- **Functions & Files:** `CreatePipelineInternal` & `CreateGraphicsMonolithicBackground` (`shaders.cpp`), `GplUpgradeWorkers`, `DrainGplUpgrades`, `EnqueueGplUpgrade`, `EvictIdlePipelines`, `~PipelineCache` (`pipelineCache.cpp` / `pipelineCache.h`)
+- **All References Checked:** `GetGraphicsPipeline`, `RecreateGraphicsPipeline`, `PipelineHousekeeping`, `FindGraphicsPipeline` (`m_pipelines_mutex` unique_lock on swap), `EvictIdlePipelines` (pins `m_gpl_upgrade->IsPending(key)` so `VkPipelineLayout` stays alive), `StopBackgroundCompiles`, and `~PipelineCache` strict shutdown order.
+- **Build / Cache Impact:** Monolithic compiles write into `m_driver_cache` (`PPSA26344.bin`), so subsequent launches hit Tier 0 (`eFailOnPipelineCompileRequired`) in <0.05 ms. Zero overhead when `KYTY_GPL` is Off (`m_gpl_upgrade` not created).
+- **Result:** Eliminates the permanent fast-linked GPL GPU penalty on NVIDIA while preserving stutter-free first draws; `GpuPipelineTests` pass.
+
 ### [DLSS-FG] Private 3-Slot Depth/Mvec Snapshots + DRS Resize Sync + Clean Exit - `KEPT`
 - **Source / Commits:** `23f0340d`, `bc8e6bc9`, `f985aa63`, `b0e504c1`
 - **Functions & Files:** `StreamlineDlss` (`src/graphics/presentation/streamlineDlss.cpp`), `renderCompute.cpp`, `vulkanWindow.cpp`
@@ -302,3 +308,194 @@
   - `=1`: `6,840` app frames / `10,945` presented, `0` errors, `165` >100 ms stalls (`2.41%`, cold precompile), **`0` `WAVE32_OWN_BITS` matches** across all `4,832` compute + `8,611` graphics stages.
 - **Root Cause:** In KytyPS5, 64-thread compute shaders >= 2048 words (including tiled light/cull shaders) are already matched by `WavePairPlanned` (`WAVE64_PAIR ... paired barrier (rule)`), which passes `rewrite_reductions = false` to `EliminateReadLane` (`ShaderRecompiler.cpp:891`) so `SubgroupOrU32` is never synthesized for them; on non-paired shaders, the game's RDNA2 scalarized light loops did not lower to a 32-bit `SubgroupOrU32` DPP reduction.
 - **Retry Condition:** Only retry after dumping/inspecting the IR of actual `WAVE64_PAIR` lighting compute shaders and running own-bits recognition before `WavePairPlanned` disables `rewrite_reductions` (without polluting `shaderEnv.h` on `=0`).
+### [MEMORY / READS] FastVerifyLoggedReads Fast/Slow Split + Intra-Call Page Cache + Lazy OrdinaryReadSession + PageManager Atomic Counter - REVERTED
+- **Source / Commits:** Applied a6aa878 | Reverted to fb8576e (stable-2026-12-11-v12)
+- **Functions & Files:** src/kernel/memory.cpp (FastVerifyLoggedReads, FastVerifyLoggedReadsSlow), src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp (ReadsUnchangedFast), src/graphics/host_gpu/pageManager.cpp (ImageReadArmed, ImageReadArmedInRange, ImageReadBypass, UpdateImageRead)
+- **All References Checked:** Full unit test suite (page_manager_tests, memory_tracker_tests, it_array_tests, gpu_pipeline_tests) passed; fresh PGO-v8 (yotei-zm-perf-v8.profdata, 0 PGO hash mismatches) built and verified.
+- **Result (kyty-20261211-210408.log [v12] vs kyty-20261211-213655.log [Step 1 + PGO-v8], matched 3,000-4,000 draw bin):**
+  - Fresh PGO-v8 improved nearly every other hot bucket per call: commit -34.4% (281 -> 184 ns), draw_ind -13.8%, 
+ebind_img -9.1%, 
+efresh_img -7.2%, ind_view -7.0%, indless -5.6%, disp_op -5.0%, draw_op -4.0%, prep_today -2.7%, 
+ebind_buf -1.6%.
+  - However, 
+eads (the edited target) **regressed +14.7% per call** (650 -> 746 ns/call, +0.84 ms/frame, 4.24 -> 5.08 ms), cancelling out the PGO-v8 gains (66.97 -> 67.32 ms matched).
+- **Root Cause:** Out-of-line __declspec(noinline) FastVerifyLoggedReadsSlow call overhead + extra branch/state (last_fv_page/last_fv_ptr) and reordered checks inside the hot inner loop hurt branch prediction / icache / register allocation compared to 12's unified FastVerifyLoggedReads.
+- **Retry Condition:** Do not split FastVerifyLoggedReads or add intra-call page-cache branches without VTune assembly-level branch-miss / retired-instruction verification showing net cycle reduction.
+
+### [BUFFER CACHE] Skip SynchronizeBuffer When m_gpu_modified_ranges.Contains(vaddr, size) - REVERTED
+- **Source / Commits:** Applied 67910553 | Reverted to 39a2f9fa (12 code)
+- **Functions & Files:** src/graphics/host_gpu/renderer/cache/bufferCache.cpp (ObtainBufferPath)
+- **Result (kyty-20261211-215912.log):** Matched 3,000-4,000 draw bin mean 66.11 ms vs 66.97 ms (mostly from PGO-v8: commit -26.7%, disp_op -9.8%, 
+ebind_buf -5.5%, prep_today -5.4%), sync_buf did NOT drop (2.25 -> 2.41 ms), AND **caused vertex/geometry visual glitches/explosions** during gameplay.
+- **Root Cause:** Skipping SynchronizeBuffer bypassed CommitUploadBatch(BatchCommit::Sync) and ForEachUploadRange ordering invariants for written ranges overlapping or racing with batched uploads/buffer state transitions.
+- **Retry Condition:** Do not bypass SynchronizeBuffer on m_gpu_modified_ranges.Contains without preserving CommitUploadBatch and proving zero ValidateGpuDirtyPages/aliasing edge cases.
+### Step 3 (`96b0b97a`): Sparse pre-packed `NullShareEntry` in `ApplyNullFormattedShare` — KEPT (2026-12-13)
+- **Evidence:** Hardware-sampled VTune Hotspots (`vtune_v12_pgo8_hw`, `10.12s` on `v12 + PGO-v8`) showed `ApplyNullFormattedShare` inside `PipelineCache::AdoptResolvedPrograms` burning `~0.14s` self time (`CPI 37.0` at `0x14115697b`) scanning dense zero-filled `null_share_kinds` vectors and loading `r.specialization.buffers[i]` on cross-core L3 misses.
+- **Change:** Replaced dense `std::vector<uint8_t> null_share_kinds` with sparse `std::vector<NullShareEntry>` (`{index, kind, packed}`) so non-formatted shaders stay empty (0 allocs/copies/L3 misses) and `kind == 2` live entries compare `fast[i] == e.packed` without touching `r.specialization.buffers`.
+- **Result (`kyty-20261213-154104.log`, 3,600 app frames):** `GpuPipelineTests` passed; user confirmed smooth heavy-area gameplay, higher heavy-area FPS, and zero visual glitches.
+
+### Step 4 (`6e50ed5a`) + PGO-v9 (`yotei-zm-perf-v9.profdata`): Pre-extract & sort non-zero `srt_gpu_word_addrs` on Resolve Helper -- KEPT (2026-12-13)
+- **Evidence:** Hardware-sampled VTune Hotspots (`vtune_v12_pgo8_hw`) showed `0x14107777c` burning `0.110s` (`27%` of all `RebindBuffers`) on one instruction loading `snapshot.flattened_srt[word.hi]/[word.slot]` across cores, skipping `address == 0`, and re-sorting `m_gpu_word_addresses` on `Thread_GpuExecute` -- duplicating work already done in `PeekStageBuffers`.
+- **Change:** Added `std::vector<std::pair<uint64_t, uint32_t>> srt_gpu_word_addrs` to `ResourceSnapshot.h`, populated and sorted once in `ResourceMaterialization.cpp` right after `RefreshFlatBuffer` (L1-hot on Resolve Helper). Both `PeekStageBuffers` and `RebindBuffers` in `descriptors.cpp` stream directly through `snapshot.srt_gpu_word_addrs` (zero `flattened_srt` L3 misses, zero per-word zero/bounds checks, zero `std::sort` on `Thread_GpuExecute`).
+- **Build & Profile:** Fresh **PGO-v9** (`yotei-zm-perf-v9.profdata`, `17,402` functions, `136.2B` total counts) built cleanly with **0** PGO hash-mismatch warnings (`kyty_emulator.exe` `38,149,632 B`); `GpuPipelineTests: all tests passed`.
+- **Clean Gameplay Result (`kyty-20261213-161515.log`, 2,880 app frames / 4,250 DLSS-FG presented):** Zero crashes/errors, `DCC_GPU_CHECK fallback=0/0/0/0/0/0`, `append_range copy_failed=0`, `>100 ms` frames dropped to **18** (vs 33 on `155016`).
+- **Camera-Independent Per-Shader A/B (`shader_bench_v13_6e50ed5a_pgo9.csv` vs `shader_bench_phase6_s12_fixed.csv`, 1,915 matched shaders, 99.0% coverage):**
+  - `RebindBuf`: `22,110.72 -> 19,175.10 ms` (**-13.3%**)
+  - `Commit`: `3,478.46 -> 2,490.02 ms` (**-28.4%**)
+  - `FindBuf`: `4,990.49 -> 4,632.23 ms` (**-7.2%**)
+  - `GPU comm/wait`: `13,733.53 -> 11,129.06 ms` (**-19.0%**)
+  - `CPU-only`: `95,340.56 -> 93,005.49 ms` (**-2.4%**), `Total (avg)`: **-2.2%**, `Total (p50)`: **-1.1%**.
+- **Traced `SLOW_FRAME` Matched 3,000-4,000 Draws (`kyty-20261213-161841.log` [N=557, avgDraws=3,635, with SHADER_BENCH] vs `v12` `kyty-20261211-210408.log` [N=323, avgDraws=3,207]):**
+  - Mean `66.58 ms` vs `66.97 ms` (**-0.39 ms** even with `SHADER_BENCH` + 428 more draws/frame); per-call wins across `commit` (`-34.2%`), `refresh_img` (`-36.5%`), `bindless` (`-19.3%`), `draw_ind` (`-13.0%`), `find_view` (`-12.9%`), `rebind_img` (`-10.1%`), `prep_today` (`-8.8%`), `draw_op` (`-7.3%`), `reads` (`-7.1%`), `find_buf` (`-5.2%`).
+
+### Step 0 Verified Clean Baseline & Same-Process A/B Harness (`2f381e91`) -- KEPT (2026-12-15)
+- **Commits:** `d88651ce` (`KYTY_LIVE_FILE` + always-on `VK_EXT_device_fault`), `c71b35c6` (launcher `Skip Sony intro`), `2f381e91` (`pad` override in `liveControl` + `scripts/bench_ab.py` + `scripts/launch_bench.ps1`).
+- **Methodology Correction (DO NOT REPEAT):** An earlier 1-shot `nvidia-smi` poll run 10 seconds *after* PresentMon exited reported `6%` GPU utilization, falsely suggesting the RTX 5070 was 94% idle. `scripts/bench_ab.py` now polls `nvidia-smi` continuously at 2 Hz *during* every measurement window.
+- **Verified Clean Baseline (`2f381e91`, 1080p, RTGI off, DLSS FG off, `--vblank-frequency 120`, zero trace flags):**
+  - **Standing (`3 x 8.0s`, `step0_standing.txt`):** `16.62 FPS` (`60.15 ms`, `p50=59.18`, `p95=68.34`, `p99=77.50`, `cpu=46.37 ms`), **live GPU `65.0%` (`95.0 W`, `9.68 GiB` VRAM)**, range `[16.12, 17.25]`.
+  - **Camera spin (`3 x 8.0s`, `step0_spin.txt`, scripted `pad` pan):** `16.04 FPS` (`62.34 ms`, `p50=61.63`, `p95=74.84`, `p99=85.00`, `cpu=47.26 ms`), **live GPU `62.5%` (`95.4 W`, `9.67 GiB` VRAM)**, range `[15.25, 16.62]`.
+- **Conclusion:** Real GPU busy time is `~39.1 ms/frame` (`65%` of `60.15 ms`, matching PresentMon `GPUBusy=40.68 ms`) while drawing only `95 W` of `250 W` TDP. Reordered Step 1 to audit and eliminate CPU-GPU serialization / submit-fence-download-barrier GPU bubbles first before pure CPU micro-opts.
+
+### Step 1A (`ba3889ee`): Batched `IssueEagerReadbacks` (`eager_batch`) -- REVERTED (2026-12-15)
+- **Files & Functions:** `src/graphics/host_gpu/renderer/cache/bufferCache.cpp` (`IssueEagerReadbacks`).
+- **Hypothesis:** `GPUTIME_TOP` showed `buf_dl` = `1.91 ms/frame` (`229` calls/frame) and `SLOW_FRAME` showed `download=3.90 ms`; collapsing per-hot-entry barriers/copies into 1 batched barrier + grouped `copyBuffer` + 1 publish op should cut barrier overhead.
+- **Same-Process A/B (`ab_step1a_eager_batch.txt`, standing `3 x 8.0s`, `LIVE_SET ok=1`):** `A(0)=17.79 FPS` (`A1=16.62` startup hitch, steady `A2=18.75, A3=18.00`, `cpu=41.98 ms`) vs `B(1)=18.46 FPS` (`B1=18.87, B2=18.37, B3=18.12`, `cpu=42.01 ms`), GPU `63.5% -> 66.5%`, **STRICT GATE (`every B > every A`): FAIL**.
+- **Root Cause:** `IssueEagerReadbacks` runs once per frame (`TickFrame`), and while `B` nudged GPU util +3% and `p99` -4.4 ms, steady-state CPU/FPS was flat within noise. Reverted to keep `bufferCache.cpp` lean.
+
+### Step 1B (`ba3889ee` -> promoted default=1): Live-Switchable `perf_async_caller_dl` (`KYTY_PERF_ASYNC_CALLER_DL=1`) -- KEPT (2026-12-15)
+- **Files & Functions:** `src/graphics/host_gpu/renderer/cache/bufferCache.cpp` (`ReadMemory` -> `DownloadBufferMemory<true>` + defer `copy_tick` off GPU thread).
+- **Evidence:** `KYTY_TRACE_SYNC_TIMELINE=1` showed `gpu_wait[copy]=220-390 ms` per 5 s (`2.5-4.4 ms/frame`, `fault_game=165-292 ms`) blocking `Thread_GpuExecute` on `open_flush`.
+- **Same-Process A/B (`ab_step1b_async_caller_dl.txt`, standing `3 x 8.0s`, `LIVE_SET ok=1`):** `A(0)=18.58 FPS (53.81 ms, p50=53.10 ms)` vs **`B(1)=19.25 FPS (51.95 ms, p50=51.13 ms)`** -> **`+0.67 FPS (+3.59%, -1.86 ms/frame, p50 -1.97 ms)`**, GPU `66.7% -> 67.4%` (`95.1 -> 97.1 W`), **STRICT GATE (`every B > every A`): PASS** (`B: 19.12, 19.50, 19.12` vs `A: 18.25, 18.87, 18.62`).
+- **Camera-Spin Verification (`ab_step1b_spin.txt`, `2 x 6.0s`):** `16.50 -> 17.50 FPS` (`+1.00 FPS / +6.06%`, `-3.46 ms/frame`, GPU `63.1% -> 67.7%`). Zero errors in `bench_live.log`, user confirmed visually clean. Promoted default to `1`.
+
+### Step 2A (`9ccb8b64`, reverted): `adopt_merge` (`ReadLog::Compact` + hot-page verify cache) -- REVERTED (2026-12-15)
+- **Files & Functions:** `ResourceMaterialization.{h,cpp}` (`ReadLog::Compact`), `pipelineCache.cpp` (`ResolveComputeProgram`/`ResolveGraphicsPrograms`), `kernel/memory.cpp` (`FastVerifyLoggedReads`).
+- **Hypothesis:** `KYTY_TRACE_SLOW_ADOPT=1` showed `adopt` = `5.46 ms/frame` (`19.8 entries/call`, `15.8 runs/call`, `sorted_runs/call=10.71`, `pages/call=2.92`). Compacting `ReadLog` on worker threads (sort + merge same-page adjacent/overlapping runs) + 1-register `hot_page` cache in `FastVerifyLoggedReads` should cut run count by ~32% and skip `t_fv_cache` lookups on ~73% of runs.
+- **Same-Process A/B (`ab_step2a_adopt_merge.txt`, standing `3 x 5.0s`, `LIVE_SET ok=1`):** `A(0)=19.87 FPS (50.34 ms, p50=49.49 ms, cpu=40.13 ms, GPU=67.0% 99.6W)` vs `B(1)=19.73 FPS (50.68 ms, p50=50.47 ms, cpu=41.55 ms, GPU=68.4% 99.7W)` -> **`-0.13 FPS (-0.67%, +0.34 ms/frame, p50 +0.98 ms, cpu +1.42 ms)`**, **STRICT GATE (`every B > every A`): FAIL**.
+- **Camera-Spin (`ab_step2a_adopt_merge_spin.txt`, `3 x 5.0s`, `--spin`):** `A(0)=16.93 FPS` (A1 had 252 ms streaming spike) vs `B(1)=17.60 FPS` (`A2=18.00 > B2=17.40`), **STRICT GATE: FAIL**.
+- **Root Cause:** Worker-thread `ReadLog::Compact()` added ~7,500 sort+byte-copy passes/frame competing for L3/memory bandwidth, while `FastVerifyLoggedReads` already hits `t_fv_cache` in L1 (~1 cycle) on small 16–32B chunks; net result was `+0.98 ms p50` slower on standing. Reverted cleanly.
+
+
+### Step 2B (`07f97583`): `perf_ow_fast_walk` + `WideWriteMemo` (Single-region `ForEachUploadRange`, `SetRangeChanged`, 3-64 region `WideWriteMemo`) — **PASS (KEPT, default=1)**
+- **Touched:** `src/common/bitArray.h` (`SetRangeChanged`), `src/graphics/host_gpu/regionManager.h` (`MarkGpuDirtyAfterCpuClean`), `src/graphics/host_gpu/memoryTracker.h` (`ForEachUploadRange`), `src/graphics/host_gpu/renderer/cache/bufferCache.cpp` (`WideWriteMemo`).
+- **Per-Shader A/B (Heavy+Light Walk, 1,058 matched shaders, 12s/12s, `ab_step2b_shader.txt`):**
+  - `sync_buf_avg_us`: `441.70 -> 343.44 ms` (`-98.26 ms`, **`-22.25%`**)
+  - `protect_avg_us`: `526.10 -> 398.99 ms` (`-127.11 ms`, **`-24.16%`**)
+  - `rebind_buf_avg_us`: `1501.16 -> 1397.67 ms` (`-103.49 ms`, **`-6.89%`**)
+  - Weighted `p50_us`: `5601.93 -> 5460.52 ms` (`-141.41 ms`, **`-2.52%`**); `cpu_only_avg_us`: `7337.74 -> 6610.64 ms` (**`-9.91%`**).
+- **Per-Shader A/B (Standing Still, 751 matched shaders, 6s/6s, `ab_step2b_shader_still.txt`):**
+  - Weighted `p50_us`: `3408.35 -> 3230.54 ms` (`-177.81 ms`, **`-5.22%`**); `avg_us`: `3919.57 -> 3820.14 ms` (`-99.43 ms`, **`-2.54%`**).
+- **Spin A/B (`ab_step2b_ow_fast_walk_spin.txt`, 3x5s):** `A(0)=20.53 FPS (48.70ms, cpu=39.32ms)` vs `B(1)=20.93 FPS (47.77ms, cpu=38.64ms)` -> **`+0.40 FPS (+1.95%, -0.93 ms/frame)`**. Visually clean, `0` log errors.
+
+### Step 3A — `perf_bda_dirty_filter` (BDA Region Pass Dirty-Page Subrange Filter) — **PASS (KEPT, default=1)**
+- **Commit:** `b6594b50` (promoted default=1 in next commit)
+- **Files:** `src/graphics/host_gpu/memoryTracker.h` (`ForEachCpuDirtySubrange`), `src/graphics/host_gpu/renderer/cache/bufferCache.cpp` (`SynchronizeBuffersInRange` dirty-run filter + `O(log N)` clean-gap jump), `src/common/shaderBench.cpp` & `scripts/bench_ab.py` (split `prep_avg_us` into `prep_today_avg_us`, `bindless_avg_us`, `bda_avg_us`)
+- **What it does:** Instead of walking every cached buffer in a dirty 4 MiB region and locking `RegionManager` once per buffer, queries exact CPU-dirty page runs once per region and jumps over clean buffers in `O(log N)`, calling `SynchronizeBuffer` at most once per overlapping buffer.
+- **Verified A/B Results (`perf_bda_dirty_filter=0` vs `1`):**
+  - Heavy+Light Walk Per-Shader A/B (1,136 matched shaders, 10s/10s): `bda` `328.80 -> 263.49 ms` (`-19.86%`), `sync_buf` `-7.29%`, `rebind_buf` `-5.88%`, `avg_us` `-7.61%`, `p50_us` `-3.94%`.
+  - Camera-Locked Standing Per-Shader A/B (825 matched shaders, 6s/6s): `bda` `-4.72%`, `sync_buf` `-7.38%`, `protect` `-5.36%`, `rebind_buf` `-4.93%`, `avg_us` `4154.74 -> 3936.09 ms` (`-5.26%`), `p50_us` `3598.14 -> 3464.80 ms` (`-3.71%`).
+  - Controlled 3×5s Spin FPS A/B: `A(0)=15.67 FPS (63.83ms, cpu=51.18ms, GPU=62.5%)` -> `B(1)=16.07 FPS (62.24ms, cpu=49.76ms, GPU=64.1%)` -> **`+0.40 FPS (+2.55%, -1.59 ms/frame)`**.
+  - Visually clean, `0` log errors (`ErrorDeviceLost|FATAL_FRAMES|FAULT_PAGE|BINDLESS_TABLE_REFUSED`), `gpu_pipeline_tests` passed.
+
+### Step 3B — `perf_bindless_clean_epoch` (MemoryTracker Clean-Epoch Skip in `PrepareBindlessTable`) — **FAIL (REVERTED)**
+- **Commit:** `136d5833` (reverted cleanly)
+- **Result:** Controlled 3×5s spin FPS A/B: `A(0)=20.00 FPS (cpu=41.38ms)` vs `B(1)=19.60 FPS (cpu=43.05ms)` (`-0.40 FPS`); per-shader `bindless` `240.31 -> 250.87 ms` (`+4.40%`).
+- **Root Cause / DO-NOT-RETRY:** Ghost of Yotei's bindless descriptor tables live in guest memory regions that are either untracked by `BufferCache::m_memory_tracker` or constantly CPU-dirty, so `TryCleanRegionEpochSums` rarely hits and adds check overhead without skipping `CompareBacking`.
+
+### Step 3C — `perf_bda_write_memo` (Shared WriteMemo on `ObtainBdaRangePath`) — **FAIL / FLAT (REVERTED)**
+- **Commit:** `136d5833` (reverted cleanly)
+- **Result:** Controlled 3×5s spin FPS A/B: `A(0)=19.60 FPS (cpu=42.83ms)` vs `B(1)=19.53 FPS (cpu=42.84ms)` (`-0.07 FPS`, flat).
+- **Root Cause / DO-NOT-RETRY:** Written BDA ranges are too infrequent relative to `ObtainBuffer(is_written=true)` to move frame time; reverted to keep hot path lean.
+
+### Step 4A — `perf_memo_revalidate` (In-Place CPU-Epoch Revalidation + 4x Larger Obtain/Write Memo Tables) — **FAIL / FLAT (REVERTED)**
+- **Commit:** `050c9998` (reverted cleanly)
+- **What it tried:** Expanded `g_obtain_memo` and `g_write_memo` from 4,096 sets (16K entries, ~2.2 MiB) to 16,384 sets (64K entries, ~8.7 MiB) and added in-place `IsRegionCpuModified` revalidation on 4 MiB `cpu_epoch` mismatches in `ObtainMemoFind`, `WriteMemoFind`, `WideWriteMemoFind`, and `ObtainBdaRangePath`.
+- **Same-Process A/B (`ab_step4a_spin.txt`, 3x5s `--spin`, `LIVE_SET ok=1`):** `A(0)=17.47 FPS (57.25ms, cpu=46.29ms, GPU=67.3% 98.7W)` vs `B(1)=17.33 FPS (57.69ms, cpu=46.26ms, GPU=67.3% 98.9W)` -> **`-0.13 FPS (-0.76%, +0.44 ms/frame)`**, STRICT GATE: **FAIL**.
+- **Per-Shader A/B (`ab_step4a_shader.txt`, 1,063 matched shaders, 6s/6s):** `rebind_buf` `822.50 -> 852.21 ms` (`+3.61%`), `avg_us` `+17.31%`.
+- **Root Cause / DO-NOT-RETRY:** 4x larger memo tables (~8.7 MiB) thrash L2/L3 cache while most `range` misses are genuinely transient ring-buffer addresses; `IsRegionCpuModified` takes `RegionManager::lock` (`shared_lock`) and double-checks ranges that are genuinely CPU-dirty.
+
+### PGO-v10 Refresh (`ea4bcfb8` + `yotei-zm-perf-v10.profdata`, 0 hash mismatches) — **PASS (KEPT)**
+- **Profile:** `yotei-zm-perf-v10.profdata` (`7,081,152` bytes, merged from clean 2-min in-game run `yotei_v10_7468.profraw`), `0` PGO hash-mismatch warnings (down from 53+ across `bufferCache.cpp` and `pipelineCache.cpp`), `gpu_pipeline_tests` passed, `0` log errors.
+- **Verified Clean Benchmark vs Step 0 (`2f381e91`):**
+  - **Standing (`3 x 8.0s`, `pgo_v10_standing.txt`):** `16.62 -> 21.42 FPS` (**`+4.80 FPS, +28.9%`**), `60.15 -> 46.69 ms` (`-13.46 ms`), `p50 59.18 -> 45.73 ms`, `cpu 46.37 -> 37.28 ms` (`-9.09 ms`), `GPU 65.0% -> 76.7%` (`95.0 -> 107.7 W`), range `[21.25, 21.50]`.
+  - **Camera Spin (`3 x 8.0s`, `pgo_v10_spin.txt`):** `16.04 -> 18.33 FPS` (**`+2.29 FPS, +14.3%`**), `62.34 -> 54.55 ms` (`-7.79 ms`), `p50 61.63 -> 53.12 ms`, `cpu 47.26 -> 43.41 ms` (`-3.85 ms`), `GPU 62.5% -> 71.2%` (`95.4 -> 103.1 W`), range `[17.87, 18.75]`.
+
+### Step 4B — `perf_slice_prefetch_coalesce` (Gate `PrefetchEagerReadbacks` Behind `ShouldFlushForSlice`) — **FAIL (REVERTED)**
+- **Commit:** `d3c7c7e7` (reverted cleanly)
+- **What it tried:** Stopped `CommandProcessor::BufferFlushForSlice` from running `PrefetchEagerReadbacks()` and forcing an uncoalesced `Flush(site)` on busy slices (`!ShouldFlushForSlice()`).
+- **Same-Process A/B (`LIVE_SET ok=1`):**
+  - Standing (`3x5s`, `ab_step4b_standing.txt`): `A(0)=16.73 FPS (59.76ms, p50=56.72ms, cpu=47.33ms)` vs `B(1)=16.40 FPS (60.98ms, p50=60.53ms, cpu=48.47ms)` -> **`-0.33 FPS (-1.99%, +1.21 ms/frame)`**, STRICT GATE: **FAIL**.
+  - Spin (`3x5s`, `ab_step4b_spin.txt`): `A(0)=18.13 FPS (55.15ms, cpu=43.56ms)` vs `B(1)=18.13 FPS (55.15ms, cpu=44.86ms)` -> **`+0.00 FPS (cpu +1.30 ms)`**, STRICT GATE: **FAIL**.
+- **Root Cause / DO-NOT-RETRY:** Eager readback prefetches at slice boundaries are what keep `fault_game` at `0.0 ms`; deferring them trades slice submits for later synchronous `buf_rb` waits (`cpu +1.14..1.30 ms`).
+
+### Step 5A — `perf_region_buf_proof` (Local 4 MiB Region Buffer-Registry Epoch Proof) — **PASS (KEPT, default=1, 2026-12-16)**
+- **Commits:** `c236a1c1` (initial default=0 implementation) -> promoted default=1.
+- **Files:** `src/graphics/host_gpu/renderer/cache/bufferCache.h` (`BufferPeek`, `PlanBuffer`, region-epoch helpers), `src/graphics/host_gpu/renderer/cache/bufferCache.cpp` (`RegionBufProofOn`, `CaptureBufferRegionEpochs`, `BufferRegionEpochsMatch`, `PeekBuffer`, `PeekProofFail`), `src/graphics/host_gpu/renderer/pipeline/descriptors.cpp` (`ResolveRecord::BufferSource`, `BuildBufferSources`, `BufferSourceHolds`, `PeekStageBuffers`, `FindBuffers`).
+- **What it does:** On global `g_buffer_registry_epoch` mismatch in `PeekProofFail` (for `BufferPeek::Ready` only; `Direct` stays on global epoch + `g_direct_generation`), `BufferSourceHolds`, and `FindBuffers`, falls back to checking Kyty's existing per-4 MiB-region `g_buffer_region_epochs` (already bumped by `ChangeRegister`) so unrelated buffer creates/deletes stop invalidating untouched buffer proofs.
+- **Stage 1 Verification (`step5a_stage1.log`, `KYTY_CHECK_PLAN_BUFFERS=2`, `KYTY_CHECK_PEEK_FAULT=500`):** `1,048,576` compared, `bad=0`, `race=0`, `fault[injected|detected]=2097|2097`; `plan_source_check compared=730,274 bad=0`; `gpu_pipeline_tests.exe` passed.
+- **Stage 2 Same-Process A/B (`perf_region_buf_proof=0` vs `1`, 3×8.0s, clean non-dirty build `c236a1c`):**
+  - **Spin (`step5a_ab_spin_user.txt`, dense village):** `A(0)=18.38 FPS (54.42 ms, p50=53.76, p95=63.67, p99=75.01, cpu=42.70 ms, GPU=68.6% 99.9W)` vs **`B(1)=19.71 FPS (50.74 ms, p50=50.14, p95=59.28, p99=70.27, cpu=39.55 ms, GPU=71.4% 102.6W)`** -> **`+1.33 FPS (+7.26%, -3.68 ms/frame, cpu -3.15 ms/frame)`**, **STRICT GATE (`every B > every A`): PASS** (`B: 19.37, 19.87, 19.87` vs `A: 18.50, 18.25, 18.37`).
+  - **Settled Standing (`step5a_ab_standing_settled.txt`):** `A(0)=19.62 FPS (50.96 ms, cpu=40.08 ms, GPU=68.9%)` vs **`B(1)=20.42 FPS (48.98 ms, cpu=38.99 ms, GPU=71.8%)`** -> **`+0.79 FPS (+4.03%, -1.98 ms/frame)`**.
+  - Visually clean, `0` errors.
+- **Critical Build Gotcha Discovered:** `pipelineCache.cpp:2195` disables the 3.28 GB Vulkan pipeline cache and 1.22 GB `.reuse` cache if `KYTY_GIT_HASH` ends with `-dirty` (causing `< 1 FPS` and black silhouettes from live shader recompilation). Always commit locally before Stage 2 benchmarking.
+
+### Step 5B — `perf_write_subrange_memo` (16-Entry L1 Written Sub-Slice Parent-Range Cache) — **FAIL / FLAT (REVERTED, 2026-12-16)**
+- **Commit:** `c1bf4b32` (reverted cleanly to `93fe1e5e`).
+- **What it tried:** Added a 16-entry (~1 KiB, L1-resident) strict-containment parent-range cache (`[vaddr, vaddr+size) ⊆ [start, end)`) on `WriteMemoFind` `range` misses (`reason == 0`) with unchanged `buf`/`cpu`/`gpu` region epochs, avoiding `SynchronizeBuffer` + `GpuDirtyAdd` while preserving `NoteObtainedWriteRepeat` tick safety.
+- **Same-Process A/B (`perf_write_subrange_memo=0` vs `1`, 3×8.0s, settled village):**
+  - **Spin (`step5b_ab_spin_live.txt`):** `A(0)=17.79 FPS (56.21 ms, p50=55.60, cpu=44.55 ms)` vs `B(1)=17.83 FPS (56.07 ms, p50=54.92, cpu=43.65 ms)` -> **`+0.04 FPS (+0.23%, -0.13 ms/frame)`**, **STRICT GATE: FAIL**.
+  - **Standing (`step5b_ab_standing_live.txt`):** Steady windows `A2=19.50, A3=20.00` vs `B1=19.87, B2=19.75, B3=19.87` (`A1` had a `451.7 ms` streaming spike) -> flat within noise (`p50 50.41 -> 49.86 ms`), **STRICT GATE: FAIL**.
+- **Root Cause / DO-NOT-RETRY:** The `68.4%` `WriteMemo` `range` misses in *Ghost of Yōtei* are sliding/disjoint ring-buffer offsets rather than strict sub-ranges of earlier larger writes, so a strict-containment sub-range cache rarely hits enough to move frame time. Reverted cleanly to keep `ObtainBufferPath` lean.
+
+### Step 5C — `perf_prep_today_fast` (SoA `TableSet` Hash/Version Scan, Batched `all_memo` `BindImage`, O(1) Append-Counter Cache) — **FAIL / FLAT (REVERTED, 2026-12-16)**
+- **Commit:** `2d7e1218` (reverted cleanly to `07f659a5`).
+- **What it tried:** Replaced `TableSetList` pointer chasing with contiguous SoA `hashes[]`/`versions[]` vectors, hoisted `BindImage` / deferred `table_exact.assign` for `all_memo` `TableSet` hits, and cached `ProgramHasAppendCounters` in a 256-entry direct-mapped cache in `RebindBuffers`.
+- **Same-Process A/B (`perf_prep_today_fast=0` vs `1`, 3×8.0s, settled village spin, `step5c_ab_spin.txt`):**
+  - `A(0)=18.58 FPS (53.81 ms, p50=52.98, cpu=42.47 ms, GPU=68.8% 99.2W)` vs `B(1)=18.58 FPS (53.81 ms, p50=53.02, cpu=42.54 ms, GPU=69.5% 99.3W)` -> **`+0.00 FPS (+0.00%, +0.00 ms/frame)`**, **STRICT GATE: FAIL**.
+- **Root Cause / DO-NOT-RETRY:** `TableSetFindHashed` already hits `list[0]` (MRU) on most lookups, and on misses the cost is `TableSetSnapshotHash` + word comparison rather than pointer chasing; `BindImage` and small `program.info.buffers` scans already sit hot in L1. Reverted cleanly to keep `descriptors.cpp` lean.
+
+### Step 5D — `perf_target_repeat_fast` (Shared-Lock Repeat Render-Target Acquisition Fast Path) — **PASS (KEPT, default=1, 2026-12-16)**
+- **Commits:** `1fde535e` (initial default=0 implementation with `alias_free_epoch` fix) -> promoted default=1.
+- **Files:** `src/graphics/host_gpu/renderer/image/imageInfo.h` (`ImageMetadataInfo::operator==`), `src/graphics/host_gpu/renderer/cache/textureCache.h/.cpp` (`m_meta_epoch`, `BumpMetaEpoch`, `FindRenderTarget` `alias_free_epoch` population, `VerifyRepeatRenderTargets`), `src/graphics/host_gpu/renderer/renderDraw.cpp` (`TargetAcquireMemo`, `AcquireRenderTargets`).
+- **All References Checked:** All 6 `m_surface_metas` mutation sites (`FreeImage`, `RegisterColorMeta`, `FindDepthTarget`, `ClearMetaSlices`, `ClearMeta`/`ClearMetaWrite`/`TouchMeta`, `UnmapMemory`) bump `m_meta_epoch`; `VerifyRepeatRenderTargets` holds a read-only `std::shared_lock` with zero `Image` mutations (verifying `registered`, `!depth_id`, `!needs_rebind`, `samples`, `usage`, `IsGpuModified`, `buffer_sync_serial != content_serial`, `!read_armed`, `!IsBufferModified`/`!IsCpuDirty`/`!IsMaybeCpuDirty`, tracking bounds, `lru_touch_tick == m_gc_tick`, alias/shared/owner isolation, `!binding.is_bound` for depth feedback skip, uniform `backing.state` layout/access match, and stencil association); `gpu_pipeline_tests.exe` passed.
+- **Same-Process A/B (`perf_target_repeat_fast=0` vs `1`, 3×8.0s + `--shader-bench`, `step5d_ab_standing_village.txt`, clean non-dirty `1fde535e`):**
+  - **CPU frame time (GPU-bound night scene, 45 FPS):** `A(0)=14.83 ms` (`14.98, 14.67, 14.85`) -> **`B(1)=14.19 ms` (`14.03, 14.11, 14.44`, `-0.64 ms/f`, `-4.3%`, every B < every A)**.
+  - **Camera-independent `--shader-bench` (293 matched shaders):** `Weighted avg_us` **`2246.73 -> 2189.70 ms (-57.02 ms / -2.54%)`**, `p50_us` **`-1.49%`**, `cpu_only` **`-2.46%`**, `bindless` **`-4.08%`**, `prep_today` **`-3.16%`**, `sync_buf` **`-2.08%`**.
+  - Visually clean, `0` errors, user-verified in gameplay; clean 3.28 GB Vulkan pipeline cache save on exit.
+- **Root Cause:** Eliminating per-target exclusive `m_lock` acquisitions, `m_surface_metas` `std::map` lookups, `AssociateStencil` spatial queries, `FindView` scans, and depth feedback stage scans on unchanged repeat draws both cut `AcquireRenderTargets` time and reduced `m_lock` contention on Resolve Helpers (`bindless`, `prep_today`).
+
+### Step 6A-1 — `perf_image_barrier_opt` (Batched `CommitBindings`/`AcquireRenderTargets` Image Transitions + Stage Narrowing) — **FAIL / FLAT (REVERTED, 2026-12-16)**
+- **Commits:** `030fbc98` (batching + stage narrowing), `e77ff175` (pure batching only); reverted cleanly to `fbdd8fe5`.
+- **Files:** `image.h/.cpp`, `render.h`, `descriptors.cpp` (`CommitBindings`), `renderDraw.cpp` (`AcquireRenderTargets`).
+- **Evidence Tested:** `m01_vulkan.sqlite` showed `1,322` of `1,890` `vkCmdPipelineBarrier2`/frame (`70.0%`) were consecutive back-to-back calls.
+- **Same-Process A/B (`perf_image_barrier_opt=0` vs `1`, 3×8.0s + `--shader-bench`, open-world village ~18–20 FPS CPU-bound at `40–44 ms`, `GPU 65–70% / 97–101W`):**
+  - **Batching + Stage Narrowing (`030fbc98`, `step6a1_ab.txt` run 1):** `A(0)=20.21 FPS (49.48 ms, cpu 39.98 ms)` vs `B(1)=19.00 FPS (52.63 ms, cpu 43.30 ms)` — **FAIL (`-1.21 FPS`, `-5.98%`)**. Root cause: splitting `eComputeShader` vs `eAllGraphics` / `eEarlyFragmentTests|eLateFragmentTests` caused `stage_covered` misses on cross-domain texture reads and read-only depth sampling, emitting extra `vkCmdPipelineBarrier2` + `EndRendering()` splits.
+  - **Pure Batching Only (`e77ff175`, `step6a1_ab.txt` run 2):** `A(0)=17.75 FPS (p50=53.76, cpu 44.25 ms, A2 had 334ms hitch; steady A1/A3=18.25/18.50)` vs `B(1)=18.21 FPS (p50=53.73, cpu 44.12 ms; B1/B2/B3=18.12/18.12/18.37)`, `--shader-bench` (907 shaders) `avg_us +0.50%`, `p50_us -0.20%` — **FLAT (`~0.0%`), STRICT GATE: FAIL**.
+- **Root Cause / DO-NOT-RETRY:** NVIDIA's Vulkan command-buffer recorder already merges consecutive `vkCmdPipelineBarrier2` calls internally with negligible CPU overhead, and open-world village FPS is strictly CPU-bound (`44 ms` CPU vs `65%` GPU). Splitting `Image::Transit` destination stages across compute/graphics/depth domains increases barrier + `EndRendering()` count instead of reducing it.
+
+### Step 6C — `perf_weave_batch` (Helper `TableSet` Pre-Lookup via Shared `std::shared_mutex` + Lowered `PlanMargin=16`) — **FAIL / FLAT (REVERTED, 2026-12-16)**
+- **Commit:** `36e19b88`; reverted cleanly to `2853d012`.
+- **Files:** `render.h`, `descriptors.cpp`, `renderDraw.cpp`, `renderCompute.cpp`, `graphicsRun.cpp`.
+- **Evidence Tested:** `M0.2` showed `BindSplit Part 2` (`TableSet` lookup + proof) = `34%` of `PrepareBindingsToday`, `m_plan_set_version` was always `0` on helpers because `TableSets()` was `thread_local`, and `PlanMargin=64` skipped `5.2%` of draws/dispatches.
+- **Same-Process A/B (`perf_weave_batch=0` vs `1`, 3×8.0s Standing + `--shader-bench` + 3×8.0s `--spin`, open-world village, clean `36e19b88`):**
+  - **Standing (`step6c_ab_standing.txt`):** `A(0)=22.04 FPS (45.37 ms, p50=44.79, cpu=37.24 ms)` vs `B(1)=21.71 FPS (46.07 ms, p50=45.38, cpu=37.09 ms)` — **FAIL (`-0.33 FPS`, `-1.51%`)**.
+  - **Camera-independent `--shader-bench` (765 matched shaders):** `Weighted prep_today` dropped **`886.75 -> 751.45 ms (-135.31 ms / -15.26%)`** and `Weighted avg_us` `-3.53%`, `bindless -20.87%`, `rebind_buf -3.38%`, `sync_buf -6.20%`, while `Weighted p50_us` rose `+0.67%` and `bda` rose `+60.85%`.
+  - **Spin (`step6c_ab_spin.txt`):** `A(0)=18.46 FPS (54.18 ms, p50=52.16, cpu=42.02 ms)` vs `B(1)=18.54 FPS (53.93 ms, p50=53.21, cpu=43.15 ms)` — **FAIL (`+0.08 FPS / +0.45%`, `p50 +1.05 ms`, `cpu +1.13 ms`)**.
+- **Root Cause / DO-NOT-RETRY:** `TableSetFindHashed` on `Thread_GpuExecute` already hits `list[0]` without hashing (`batch3=1`) >90% of the time in ~10 ns. Moving `TableSet` lookup to helpers introduced `std::shared_mutex` (`SRWLock`) cache-line bouncing across 2 helper threads + per-stage `PeekStageImagesResult` vector moves, and lowering `PlanMargin` from `64` to `16` increased helper contention on `BufferCache::TryLockLookupSpin()` right ahead of `Thread_GpuExecute`, offsetting the `-15.26%` `prep_today` reduction.
+
+### Step 6B — `[SPIRV]` `WavePairRule` Exchange Cap (`90:3600`) + Branchless `EmitPairExchange` Dead-Store Drop — **PASS (KEPT, default-ON, `778519fc`, 2026-12-17)**
+- **Commit:** `778519fc` (default-ON with `=0` kill-switches `KYTY_PERF_STEP6B_PAIR_MAX_EXCHANGES` and `KYTY_PERF_STEP6B_PAIR_BARRIER_FAST` registered in `src/common/shaderEnv.h`).
+- **Files & Functions:** `src/common/shaderEnv.h`, `src/graphics/shader/recompiler/ShaderRecompiler.cpp` (`TranslateProgram` cross-half exchange counter + `decoded.code.size() <= 3600 && exchanges > 90` cap), `src/graphics/shader/recompiler/backend/spirv/spirvEmitterHelpers.cpp` (`EmitPairExchange` branchless dead-store drop when `pair_barrier && guard_depth == 0u`).
+- **All References Checked:** `WavePairRule`, `IR::EliminateReadLane` (`!(pair_listed || pair_by_rule)`), `EmitPairExchange` parity-slot protocol (slot `[..., 1]` sequence word is never read by `pair_barrier`; `guard_depth > 0` spin-loop fallback uses the next sequence on the opposite parity slot), and `Common::ShaderEnv::Names[]` cache key gating.
+- **Offline RTX 5070 `PIPELINE_STATS` (Branchless `PAIR_BARRIER_FAST`):** Shrunk SASS binary size across every heavy paired compute shader with zero compile blowup: `70e4b6d3c4da3b63` (`-10.7 KB`, `857600 -> 846848`), `e9e71fa1331091b0` (`-4.2 KB`), `d0bbff78032edd55` (`-3.8 KB`), `e10e9cb1b1d29914` (`-2.3 KB`), `2b6417d1a9a30084` (`-2.2 KB`).
+- **Live Matched A/B (`778519fc` ON vs `=0` OFF, RTX 5070, `KYTY_TRACE_GPU_TIME=1` + 15s PresentMon):**
+  - `373f8dca356439bb` (`words=3260, exch=97, bar=206 -> 0`): **`1.13–1.20 -> 0.58–0.60 ms/f`** standing (`35.3–37.5 -> 18.9 µs/call`, **`-47% to -49%`**), saving **`~0.97 ms/f`** during heavy camera spin (`58 calls/f`).
+  - `d0bbff78032edd55` (`bar=169`): **`0.867–0.874 -> 0.822–0.831 ms/f`** standing (`-0.04 ms/f`, `-4.6%`).
+  - `0867a684b8afe55f` (`bar=55`): `2.32–2.41 -> 2.27–2.34 ms/f` standing (`-0.05 to -0.11 ms/f`).
+  - Total timed GPU `cmds/f` (standing): **`24.13–24.35 -> 23.57 ms/f`** (**`-0.56 to -0.78 ms/f`**).
+  - PresentMon 15s capture: ON `18.30 FPS` (`avg 54.65 ms`, `P99 83.47 ms`, `max 99.96 ms`, **`0` spikes >100 ms** even with camera spin) vs OFF `16.95 FPS` (`avg 59.00 ms`, `P99 266.87 ms`, `max 799.48 ms`, `5` spikes >100 ms); standing steady-state Run 3 ON reached `101–103 frames/5s` (`~20.4 FPS`). User confirmed `"visual is clean"`.
+- **Dead Ends / DO-NOT-RETRY Audited During Step 6B:**
+  - `FormattedInline` on `0867a684b8afe55f`: `>64s` NVIDIA driver compile stall (already in `IndirectLoadFast::Listed()`; format census showed `100%` of `1.02B` waves hit `f71.c4` `87.4%` + `f1.c1` `12.6%`, `table_loads=0`).
+  - `PAIR_D243` on `d243813a8f6fd98a`: bit-exact (`twins=164`, `5,781,196,800` words, `differ=0`) and `128 -> 72` regs, but **`+0.08 to +0.11 ms/f` slower live** (`2.36–2.49` vs `2.28–2.38 ms/f`) due to texture-fetch/L2 locality loss.
+  - Uncapped `PAIR_MAX_EXCHANGES=64`: unpairing giant shaders (`> 3600` words, `671–1,663 KB` paired SPIR-V like `70e4b6d3`) caused `8–18.5s` driver compiles -> fixed by `words <= 3600` cap.
+  - `EmitIfElected` + `OpStore`/`OpLoad` CFG diamonds in `EmitPairExchange`: slowed driver CFG optimization (`14s` on `c1989e05`) and bloated SASS (`+17.7 KB` on `d0bbff78`) -> replaced with branchless dead-store drop.

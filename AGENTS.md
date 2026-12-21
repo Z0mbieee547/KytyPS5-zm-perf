@@ -14,6 +14,7 @@
 | RDNA2 Shader Recompiler, IR Passes & SPIR-V | `src/graphics/shader/recompiler/CONTEXT.md` |
 | Guest Memory, Address Space & VirtualProtect | `src/kernel/CONTEXT.md` |
 | Qt Launcher UI, Presets, Updater & Install Sync | `src/launcher/CONTEXT.md` |
+| Live Control, Diagnostics (`VK_EXT_device_fault`) & A/B Harness | `src/common/CONTEXT.md` |
 
 ## Repeatable Workflows (`docs/workflows/`)
 1. `docs/workflows/01_reference_audit.md` — Pre-edit reference & invariant verification
@@ -35,7 +36,7 @@
 
 | Task / Investigation | Recommended Tool(s) |
 | :--- | :--- |
-| Clean FPS / CPU vs. GPU Busy A/B benchmarks | `presentmon-cli` |
+| Same-process alternating A/B benchmarks + 2 Hz live GPU telemetry | `scripts/bench_ab.py` + `scripts/launch_bench.ps1` + `presentmon-cli` |
 | CPU single-thread / Execution Thread / lock-contention profiling | `vtune` + `nsys` |
 | Windows `VirtualProtect` TLB shootdowns & page-fault latency | `wpr` + `wpa` / `wpaexporter` |
 | SPIR-V inspection & offline Vulkan frame replay | `spirv-cross`, `spirv-dis`, `spirv-opt`, `gfxrecon-replay` |

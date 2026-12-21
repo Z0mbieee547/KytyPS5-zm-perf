@@ -1,3 +1,4 @@
+#include "common/shaderBench.h" // KYTY_TRACE_SHADER_BENCH (diagnostic)
 #include "common/slowFrame.h" // KYTY_TRACE_SLOW_FRAMES (diagnostic)
 #include "common/stallWatchdog.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
@@ -15,6 +16,7 @@
 #include "common/envRead.h"
 #include "common/file.h"
 #include "common/liveAb.h"
+#include "common/liveControl.h"
 #include "graphics/guest_gpu/chunkCensus.h"
 #include "graphics/guest_gpu/chunkLead.h"
 #include "graphics/guest_gpu/command_processor/passCensus.h"
@@ -930,6 +932,43 @@ static void Note(const RenderState& state, uint64_t ns, uint64_t barriers) {
 }
 } // namespace TargetRepeat
 
+namespace {
+struct TargetAcquireMemo {
+	struct ColorEntry {
+		ImageId       image_id {};
+		uint32_t      target_slot = 0;
+		uint32_t      samples     = 0;
+		vk::Extent2D  extent {};
+		ImageViewInfo view_info {};
+	};
+	struct DepthEntry {
+		ImageId           image_id {};
+		uint32_t          samples     = 0;
+		GuestRange        data {};
+		vk::Extent3D      extent {};
+		uint32_t          layers      = 0;
+		GuestRange        stencil {};
+		ImageMetadataInfo metadata {};
+		ImageViewInfo     view_info {};
+		vk::ImageLayout   base_layout = vk::ImageLayout::eUndefined;
+		ImageId           stencil_id {};
+		bool              had_clear   = false;
+		bool              was_bound   = false;
+	};
+	bool                                                   valid          = false;
+	vk::CommandBuffer                                      buffer_handle {};
+	uint32_t                                               frame          = 0;
+	uint64_t                                               gc_tick        = 0;
+	uint64_t                                               registry_epoch = 0;
+	uint64_t                                               meta_epoch     = 0;
+	uint32_t                                               color_count    = 0;
+	std::array<ColorEntry, RENDER_COLOR_ATTACHMENTS_MAX>   colors {};
+	DepthEntry                                             depth {};
+	RenderState                                            state {};
+};
+TargetAcquireMemo g_target_acquire_memo;
+} // namespace
+
 RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderColorInfo* colors,
                                                  uint32_t color_count, RenderDepthInfo& depth,
                                                  vk::ImageAspectFlags& feedback_aspects,
@@ -938,7 +977,60 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 	KYTY_PROFILER_BLOCK("Draw::AcquireRenderTargets");
 	EXIT_IF(colors == nullptr || color_count > RENDER_COLOR_ATTACHMENTS_MAX);
 	feedback_aspects = {};
-	auto&       cache = m_context.GetTextureCache();
+	auto& cache      = m_context.GetTextureCache();
+	static auto& sw_repeat_fast = Common::LiveSwitch::Find("perf_target_repeat_fast", 1);
+	const bool   repeat_fast_on = sw_repeat_fast.load(std::memory_order_relaxed) != 0;
+	const auto   cur_buffer     = buffer.Handle();
+	const auto   cur_frame      = DebugPresentCount().load(std::memory_order_relaxed);
+	const auto   cur_gc_tick    = cache.GcTick();
+	const auto   cur_reg_epoch  = DrawRepeat::g_image_registry_epoch.load(std::memory_order_acquire);
+	const auto   cur_meta_epoch = cache.MetaEpoch();
+	if (repeat_fast_on && g_target_acquire_memo.valid && g_target_acquire_memo.buffer_handle == cur_buffer &&
+	    g_target_acquire_memo.frame == cur_frame && g_target_acquire_memo.gc_tick == cur_gc_tick &&
+	    g_target_acquire_memo.registry_epoch == cur_reg_epoch && g_target_acquire_memo.meta_epoch == cur_meta_epoch &&
+	    g_target_acquire_memo.color_count == color_count && g_target_acquire_memo.depth.image_id == depth.image_id) {
+		bool match = true;
+		std::array<TextureCache::RepeatColorCheck, RENDER_COLOR_ATTACHMENTS_MAX> color_checks {};
+		for (uint32_t i = 0; i < color_count; i++) {
+			const auto& t = colors[i];
+			const auto& m = g_target_acquire_memo.colors[i];
+			if (t.image_id != m.image_id || t.target_slot != m.target_slot ||
+			    t.desc.type != TextureCache::BindingType::RenderTarget || t.desc.info.samples != m.samples ||
+			    t.Extent() != m.extent || !(t.desc.view_info == m.view_info)) {
+				match = false;
+				break;
+			}
+			color_checks[i] = {t.image_id, m.samples, g_target_acquire_memo.state.color_attachments[t.target_slot].image_layout};
+		}
+		TextureCache::RepeatDepthCheck depth_check {};
+		const TextureCache::RepeatDepthCheck* depth_ptr = nullptr;
+		if (match && depth.image_id) {
+			const auto& m = g_target_acquire_memo.depth;
+			if (depth.depth_clear_enable || depth.stencil_clear_enable || m.had_clear || m.was_bound ||
+			    depth.desc.type != TextureCache::BindingType::DepthTarget || depth.desc.info.samples != m.samples ||
+			    !(depth.desc.info.data == m.data) || depth.desc.info.extent != m.extent ||
+			    depth.desc.info.resources.layers != m.layers || !(depth.desc.info.stencil == m.stencil) ||
+			    !(depth.desc.info.metadata == m.metadata) || !(depth.desc.view_info == m.view_info) ||
+			    depth_attachment_layout(depth) != m.base_layout) {
+				match = false;
+			} else {
+				depth_check = {depth.image_id, m.samples, g_target_acquire_memo.state.depth_stencil_attachment.image_layout,
+				               m.stencil, m.metadata, m.stencil_id};
+				depth_ptr   = &depth_check;
+			}
+		}
+		if (match &&
+		    cache.VerifyRepeatRenderTargets(std::span<const TextureCache::RepeatColorCheck> {color_checks.data(), color_count},
+		                                    depth_ptr)) {
+			RenderState fast_state = g_target_acquire_memo.state;
+			if (depth.image_id) {
+				depth.load_clear_aspects                          = {};
+				fast_state.depth_stencil_attachment.clear_value[0] = std::bit_cast<uint32_t>(depth.depth_clear_value);
+				fast_state.depth_stencil_attachment.clear_value[1] = depth.stencil_clear_value;
+			}
+			return fast_state;
+		}
+	}
 	RenderState state {};
 	state.width                 = std::numeric_limits<uint32_t>::max();
 	state.height                = std::numeric_limits<uint32_t>::max();
@@ -1100,6 +1192,52 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 	EXIT_IF(state.width == 0 || state.height == 0 || state.num_layers == 0 ||
 	        state.width == std::numeric_limits<uint32_t>::max() ||
 	        state.height == std::numeric_limits<uint32_t>::max());
+	if (repeat_fast_on) {
+		auto& m          = g_target_acquire_memo;
+		m.valid          = true;
+		m.buffer_handle  = buffer.Handle();
+		m.frame          = DebugPresentCount().load(std::memory_order_relaxed);
+		m.gc_tick        = cache.GcTick();
+		m.registry_epoch = DrawRepeat::g_image_registry_epoch.load(std::memory_order_acquire);
+		m.meta_epoch     = cache.MetaEpoch();
+		m.color_count    = color_count;
+		for (uint32_t i = 0; i < color_count; i++) {
+			m.colors[i] = {colors[i].image_id, colors[i].target_slot, colors[i].desc.info.samples, colors[i].Extent(),
+			               colors[i].desc.view_info};
+		}
+		m.depth = {};
+		if (depth.image_id) {
+			ImageId st_id {};
+			bool    was_bound = false;
+			if (const auto* img = cache.m_slot_images.try_get(depth.image_id); img != nullptr) {
+				was_bound = img->binding.is_bound;
+				if (depth.desc.info.HasStencil()) {
+					for (const auto cand: img->stencil_ids) {
+						if (const auto* st = cache.m_slot_images.try_get(cand);
+						    st != nullptr && st->info.data == depth.desc.info.stencil) {
+							st_id = cand;
+							break;
+						}
+					}
+				}
+			}
+			m.depth = {depth.image_id,
+			           depth.desc.info.samples,
+			           depth.desc.info.data,
+			           depth.desc.info.extent,
+			           depth.desc.info.resources.layers,
+			           depth.desc.info.stencil,
+			           depth.desc.info.metadata,
+			           depth.desc.view_info,
+			           depth_attachment_layout(depth),
+			           st_id,
+			           static_cast<bool>(depth.load_clear_aspects),
+			           was_bound};
+		}
+		m.state = state;
+	} else {
+		g_target_acquire_memo.valid = false;
+	}
 	return state;
 }
 
@@ -4630,6 +4768,7 @@ bool RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 		NoteUpstreamIndirectRecords();
 		return false;
 	}
+	Common::ShaderBench::Scope      shader_bench(Common::ShaderBench::Kind::DrawIndex); // KYTY_TRACE_SHADER_BENCH
 	const DrawCensusScope           draw_census; // KYTY_TRACE_DRAW_CENSUS
 	std::optional<DispatchSubTimer> census_pre(std::in_place, DispatchSub::DrawPre); // KYTY_TRACE_DRAW_CENSUS
 	DrawEntryStart(buffer);
@@ -4738,6 +4877,8 @@ bool RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 		ResetBindings();
 		return true;
 	}
+	shader_bench.SetHash(state.programs.VertexStageCount() > 0 ? state.vertex_info[0].stage.program->shader_hash : 0ull,
+	                     state.ps_active && state.ps_input_info.stage.program != nullptr ? state.ps_input_info.stage.program->shader_hash : 0ull);
 	census_pre.reset();
 
 	LogDrawStateIfNeeded(buffer, draw, state, args.index_type_and_size,
@@ -4774,6 +4915,7 @@ bool RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
 		NoteUpstreamIndirectRecords();
 		return false;
 	}
+	Common::ShaderBench::Scope  shader_bench(Common::ShaderBench::Kind::DrawAuto); // KYTY_TRACE_SHADER_BENCH
 	const DrawCensusScope       draw_census; // KYTY_TRACE_DRAW_CENSUS
 	DrawEntryStart(buffer);
 	KYTY_PROFILER_FUNCTION();
@@ -4846,6 +4988,8 @@ bool RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
 		ResetBindings();
 		return true;
 	}
+	shader_bench.SetHash(state.programs.VertexStageCount() > 0 ? state.vertex_info[0].stage.program->shader_hash : 0ull,
+	                     state.ps_active && state.ps_input_info.stage.program != nullptr ? state.ps_input_info.stage.program->shader_hash : 0ull);
 
 	const bool rect_list = Prospero::IsRectList(ucfg.GetPrimType());
 	if (rect_list && state.vertex_info[0].buffers_num == 0 &&
@@ -4894,6 +5038,7 @@ bool RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
 const char* RenderExecutor::DrawIndirectGpu(uint64_t submit_id, CommandBuffer& buffer,
                                             const DrawIndirectGpuArgs& args) {
 	const Common::SlowFrame::Scope slow_frame_scope(Common::SlowFrame::DrawIndirect); // KYTY_TRACE_SLOW_FRAMES
+	Common::ShaderBench::Scope     shader_bench(Common::ShaderBench::Kind::DrawIndirect); // KYTY_TRACE_SHADER_BENCH
 	// The checks that need only the registers and the packet (none of the draw's programs): IndirectEarlyChecks (N7.2: the
 	// same function builds a helper's plan).
 	IndirectEarly early;
@@ -4973,6 +5118,8 @@ const char* RenderExecutor::DrawIndirectGpu(uint64_t submit_id, CommandBuffer& b
 		ResetBindings();
 		return nullptr;
 	}
+	shader_bench.SetHash(state.programs.VertexStageCount() > 0 ? state.vertex_info[0].stage.program->shader_hash : 0ull,
+	                     state.ps_active && state.ps_input_info.stage.program != nullptr ? state.ps_input_info.stage.program->shader_hash : 0ull);
 	if (state.programs.VertexStageCount() != 1u ||
 	    state.vertex_info[0].stage.program->stage != ShaderType::Vertex) {
 		ResetBindings();

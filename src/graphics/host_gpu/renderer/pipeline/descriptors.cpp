@@ -1286,6 +1286,9 @@ struct ResolveRecord {
 		BufferId                id {};
 		uint64_t                buffer_epoch      = 0; // DrawRepeat::g_buffer_registry_epoch at the lookup
 		uint64_t                ranges_generation = 0; // Memory::RangesGeneration() at the clamp
+		uint64_t                buf_region        = 0;
+		uint32_t                buf_regions       = 0;
+		uint32_t                buf_epochs[2] {};
 	};
 	std::vector<BufferSource> buffers;
 	std::vector<BufferSource> ranges;
@@ -1410,6 +1413,8 @@ void BuildBufferSources(RenderContext& renderer, const ShaderRecompiler::IR::Res
 			return;
 		}
 		source.buffer_epoch = epoch;
+		static_cast<void>(BufferCache::CaptureBufferRegionEpochs(source.address, source.size, source.buf_region,
+		                                                         source.buf_regions, source.buf_epochs));
 		found++;
 	};
 	for (uint32_t i = 0; i < buffer_count; i++) {
@@ -1428,8 +1433,11 @@ void BuildBufferSources(RenderContext& renderer, const ShaderRecompiler::IR::Res
 // FindBuffers would compute: the buffer registry and the virtual ranges are unchanged since. Counted.
 bool BufferSourceHolds(const ResolveRecord::BufferSource& source) {
 	if (source.buffer_epoch != DrawRepeat::g_buffer_registry_epoch.load(std::memory_order_relaxed)) {
-		NoteBufferUse(BufferUse::Stale);
-		return false;
+		if (!BufferCache::RegionBufProofOn() || source.buf_regions == 0u ||
+		    !BufferCache::BufferRegionEpochsMatch(source.buf_region, source.buf_regions, source.buf_epochs)) {
+			NoteBufferUse(BufferUse::Stale);
+			return false;
+		}
 	}
 	if (source.ranges_generation != Libs::LibKernel::Memory::RangesGeneration()) {
 		NoteBufferUse(BufferUse::StaleRanges);
@@ -1822,14 +1830,24 @@ static vk::DescriptorBufferInfo NativeUpload(RenderContext&            context,
 			uint32_t   bytes      = 0;
 			uint32_t   words[64] {};
 		};
-		thread_local std::array<UploadDedupSlot, 64> t_upload_dedup {};
+		const auto words_equal = [](const uint32_t* a, const uint32_t* b, size_t count) noexcept -> bool {
+			size_t i = 0;
+			for (; i + 1u < count; i += 2u) {
+				uint64_t va = 0, vb = 0;
+				std::memcpy(&va, a + i, sizeof(va));
+				std::memcpy(&vb, b + i, sizeof(vb));
+				if (va != vb) return false;
+			}
+			return i == count || a[i] == b[i];
+		};
+		thread_local std::array<UploadDedupSlot, 256> t_upload_dedup {};
 		const uint64_t tick       = scheduler.CurrentTick();
 		const uint64_t wrap_epoch = buffer.WrapEpoch();
 		const uint64_t hash       = XXH3_64bits(data.data(), bytes);
-		auto&          slot       = t_upload_dedup[static_cast<size_t>(hash & 63u)];
+		auto&          slot       = t_upload_dedup[static_cast<size_t>(hash & 255u)];
 		if (slot.tick == tick && slot.wrap_epoch == wrap_epoch && slot.hash == hash &&
 		    slot.bytes == bytes && slot.handle == buffer.Handle() &&
-		    std::memcmp(slot.words, data.data(), bytes) == 0) {
+		    words_equal(slot.words, data.data(), data.size())) {
 			return {slot.handle, slot.offset, bytes};
 		}
 		const auto offset = buffer.Copy(data.data(), bytes, 256);
@@ -2614,7 +2632,8 @@ namespace {
 // its heap"); a key lands there only if a shader's field list missed a field.
 constexpr uint32_t TableOutsideEntry = 1u;
 // Tables over 1 MiB (the particle and mist tables) take the list path of RefreshTableSlots.
-constexpr uint64_t TableMaxBytes = uint64_t {1} << 20u;
+constexpr uint64_t TableMaxBytes     = uint64_t {1} << 20u;
+constexpr uint64_t TableDiffMinBytes = uint64_t {8} << 10u;
 
 // Everything of the shader's image resource that changes the view ResolveTexture makes of a descriptor.
 BindlessTable::TableView MakeTableView(const ShaderRecompiler::IR::ImageResource& resource) {
@@ -2798,7 +2817,7 @@ bool RenderExecutor::PrepareBindlessTable(uint64_t shader_hash, const ShaderReco
 	                                       retranslate || table.region == 0);
 	// Tables over 1 MiB: guest bytes equal in place to those of the last check (whose hash is the translation's) need no
 	// copy and hash: the hash would be the same.
-	const bool in_place_check = check_due && large;
+	const bool in_place_check = check_due && covered >= TableDiffMinBytes;
 	bool       in_place       = false;
 	if (in_place_check && table.region != 0 && covered == table.covered && !fields_changed &&
 	    !retranslate && table.hash != 0u && table.check_hash == table.hash && table.check_words.size() == covered / 4u) {
@@ -3014,7 +3033,7 @@ bool RenderExecutor::TranslateBindlessTable(BindlessTable::Table& table, uint32_
 	// A table over 1 MiB translates by difference from its last translation when it can (6.11, checked against
 	// the entry-by-entry translation: 2,559 translations of the town walk, 0 different values, slots and field tallies;
 	// walk +4.6% fps, two runs); every other translation entry by entry.
-	if (covered > TableMaxBytes) {
+	if (covered >= TableDiffMinBytes) {
 		const int result = TranslateTableDiff(table, covered, hash, frame);
 		if (result >= 0) return result == 1;
 	}
@@ -3062,26 +3081,29 @@ int RenderExecutor::TranslateTableDiff(BindlessTable::Table& table, uint32_t cov
 	const bool     integer           = BindlessTable::IntegerClass(table.view.numeric_class);
 	const bool     tallies           = classes && !integer && table.field_tallies.size() == table.fields.size();
 	const uint32_t binding           = table.view.binding;
-	// The slots that died since the last translation: their entries resolve again (the full translation's taken slot test
-	// fails for them: not live, or live again with another key).
+	// Phase 5 Step 3 (Discovery B): O(K) incremental diff translation (eliminates O(N + 3*S) slot/owner/image rebuilds).
 	const size_t capacity = bindless.TableSlotCount(binding);
-	m_diff_dead.assign(capacity, 0);
-	for (const auto slot: table.dead_list)
-		if (slot < capacity) m_diff_dead[slot] = 1;
-	const uint64_t generation = bindless.TableGeneration();
-	m_diff_new.clear();
+	const bool   has_dead = !table.dead_list.empty();
+	if (has_dead) {
+		m_diff_dead.assign(capacity, 0);
+		for (const auto slot: table.dead_list)
+			if (slot < capacity) m_diff_dead[slot] = 1;
+	}
+	const uint64_t generation  = bindless.TableGeneration();
+	const uint32_t dead_before = table.dead_slots;
+	const size_t   desc_bytes  = static_cast<size_t>(descriptor_dwords) * sizeof(uint32_t);
+	m_diff_changed.clear();
 	for (size_t i = 0; i < table.diff_entries.size(); i++) {
 		const uint32_t  entry         = table.diff_entries[i];
 		const uint32_t* now           = m_table_words.data() + entry;
 		uint32_t*       src           = table.src_words.data() + entry;
-		const bool      words_changed = !std::equal(now, now + descriptor_dwords, src);
+		const bool      words_changed = std::memcmp(now, src, desc_bytes) != 0;
 		const uint32_t  old_slot      = table.values[entry];
-		const bool      slot_dead     = old_slot < capacity && m_diff_dead[old_slot] != 0;
-		if (!words_changed && !slot_dead) continue; // the full translation takes the previous slot (same words, live)
+		const bool      slot_dead     = has_dead && old_slot < capacity && m_diff_dead[old_slot] != 0;
+		if (!words_changed && !slot_dead) continue;
 		std::array<uint32_t, 8> words {};
-		std::copy_n(now, descriptor_dwords, words.begin());
+		std::memcpy(words.data(), now, desc_bytes);
 		if (words_changed && tallies) {
-			// The field's tally without the old record and with the new one (the full translation counts every record).
 			auto&                                   tally = table.field_tallies[table.diff_fields[i]];
 			ShaderRecompiler::IR::BindlessFieldTally before {}, after {};
 			ShaderRecompiler::IR::TallyBindlessFieldDescriptor(src, descriptor_dwords == 4u, binding, before);
@@ -3095,38 +3117,79 @@ int RenderExecutor::TranslateTableDiff(BindlessTable::Table& table, uint32_t cov
 		const uint32_t slot     = ResolveTableDescriptor(table, words, frame);
 		table.values[entry]     = slot;
 		table.src_values[entry] = slot;
-		if (!bindless.IsPlaceholderSlot(slot)) m_diff_new.push_back(slot);
-		std::copy_n(now, descriptor_dwords, src);
+		std::memcpy(src, now, desc_bytes);
+		m_diff_changed.push_back({old_slot, slot, slot_dead});
 		stats.fields++;
 	}
-	// The distinct slots in naming order, as the full translation lists them.
-	if (++m_table_stamp == 0u) m_table_stamp = 1u;
-	m_diff_slots.clear();
-	// A slot already listed is skipped by its dense mark (the stamps of earlier translations are older) before its record
-	// is read (the record's stamp is set by this loop only, so the list is the same).
-	if (m_diff_seen.size() < capacity) m_diff_seen.resize(capacity, 0u);
-	for (const uint32_t entry: table.diff_entries) {
-		const uint32_t slot = table.values[entry];
-		if (bindless.IsPlaceholderSlot(slot)) continue;
-		if (slot < capacity) {
-			if (m_diff_seen[slot] == m_table_stamp) continue;
-			m_diff_seen[slot] = m_table_stamp;
-		}
-		auto& info = bindless.GetTableSlot(binding, slot);
-		if (info.stamp == m_table_stamp) continue;
-		info.stamp = m_table_stamp;
-		m_diff_slots.emplace_back(slot, info.generation);
+	if (m_diff_changed.empty() && !has_dead && table.region != 0) {
+		table.src_frame       = frame;
+		table.covered         = covered;
+		table.hash            = hash;
+		table.translated_tick = m_context.GetCommandScheduler().CurrentTick();
+		if (bindless.TableSlotsAliveFast(table)) table.generation = bindless.TableGeneration();
+		stats.unchanged++;
+		if (timed)
+			stats.translate_ns += static_cast<uint64_t>(
+			    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+		return 1;
 	}
-	// A lookup dropped an image meanwhile (the full translation's second round): entry by entry then.
 	if (bindless.TableGeneration() != generation) {
-		for (const auto& [slot, slot_generation]: m_diff_slots) {
-			const auto& info = bindless.GetTableSlot(binding, slot);
-			if (!info.live || info.generation != slot_generation) return fail(6);
+		if (table.dead_slots > dead_before) return fail(6);
+		for (const auto& c: m_diff_changed) {
+			if (bindless.IsPlaceholderSlot(c.new_slot)) continue;
+			if (!bindless.GetTableSlot(binding, c.new_slot).live) return fail(6);
 		}
 	}
-	m_table_old_slots.assign(table.slots.begin(), table.slots.end());
-	table.slots.swap(m_diff_slots);
-	bindless.UpdateTableOwners(table, m_table_old_slots, m_table_stamp, true);
+	const size_t new_capacity = bindless.TableSlotCount(binding);
+	if (table.diff_slot_refs.size() < new_capacity) table.diff_slot_refs.resize(new_capacity, 0u);
+	if (table.diff_slot_pos.size() < new_capacity) table.diff_slot_pos.resize(new_capacity, UINT32_MAX);
+	m_diff_new.clear();
+	bool any_left = false;
+	if (has_dead) {
+		for (const uint32_t dead_slot: table.dead_list) {
+			if (dead_slot >= table.diff_slot_pos.size()) continue;
+			const uint32_t pos = table.diff_slot_pos[dead_slot];
+			if (pos != UINT32_MAX && pos < table.slots.size()) {
+				const auto back  = table.slots.back();
+				table.slots[pos] = back;
+				table.slots.pop_back();
+				if (pos < table.slots.size()) table.diff_slot_pos[back.first] = pos;
+				table.diff_slot_pos[dead_slot] = UINT32_MAX;
+				any_left = true;
+			}
+			table.diff_slot_refs[dead_slot] = 0u;
+		}
+	}
+	for (const auto& c: m_diff_changed) {
+		if (c.old_slot == c.new_slot && !c.was_dead) continue;
+		if (!c.was_dead && !bindless.IsPlaceholderSlot(c.old_slot) && c.old_slot < table.diff_slot_refs.size() &&
+		    table.diff_slot_refs[c.old_slot] > 0u) {
+			if (--table.diff_slot_refs[c.old_slot] == 0u) {
+				const uint32_t pos = table.diff_slot_pos[c.old_slot];
+				if (pos != UINT32_MAX && pos < table.slots.size()) {
+					const auto [s, gen] = table.slots[pos];
+					const auto back     = table.slots.back();
+					table.slots[pos]    = back;
+					table.slots.pop_back();
+					if (pos < table.slots.size()) table.diff_slot_pos[back.first] = pos;
+					table.diff_slot_pos[c.old_slot] = UINT32_MAX;
+					bindless.DetachTableSlot(table, s, gen);
+					any_left = true;
+				}
+			}
+		}
+		if (!bindless.IsPlaceholderSlot(c.new_slot)) {
+			if (table.diff_slot_refs[c.new_slot]++ == 0u) {
+				const auto&    info = bindless.GetTableSlot(binding, c.new_slot);
+				const uint32_t pos  = static_cast<uint32_t>(table.slots.size());
+				table.slots.emplace_back(c.new_slot, info.generation);
+				table.diff_slot_pos[c.new_slot] = pos;
+				bindless.AttachTableSlot(table, c.new_slot, info.generation);
+				m_diff_new.push_back(c.new_slot);
+			}
+		}
+	}
+	table.dead_slots = 0u;
 	table.dead_list.clear();
 	table.src_frame       = frame;
 	table.covered         = covered;
@@ -3134,19 +3197,36 @@ int RenderExecutor::TranslateTableDiff(BindlessTable::Table& table, uint32_t cov
 	table.translated_tick = m_context.GetCommandScheduler().CurrentTick();
 	if (bindless.TableSlotsAliveFast(table)) table.generation = bindless.TableGeneration();
 	if (table.fast_list && table.refreshed_frame != 0) {
-		// A listed table (differential tables step 2; 7.11 town walk: 4,702 checked full refreshes, 209 million slots, none left due
-		// and none GPU-written off the list; +1.5% fps, two live A/B runs): the slots it took are refreshed at the next
-		// refresh (RefreshTableSlots, as the full pass after a translation refreshes them) and the slots that left go from
-		// the table's lists (the full pass rebuilds both lists from the table's slots, stamped by this translation).
-		for (const uint32_t slot: m_diff_new) table.diff_new_slots.emplace_back(slot, bindless.GetTableSlot(binding, slot).generation);
-		const auto left = [&](const std::pair<uint32_t, uint32_t>& e) {
-			const auto& info = bindless.GetTableSlot(binding, e.first);
-			return info.stamp != m_table_stamp || info.generation != e.second;
-		};
-		std::erase_if(table.fast_slots, left);
-		std::erase_if(table.gpu_slots, left);
+		for (const uint32_t slot: m_diff_new)
+			table.diff_new_slots.emplace_back(slot, bindless.GetTableSlot(binding, slot).generation);
+		if (any_left) {
+			const auto left = [&](const std::pair<uint32_t, uint32_t>& e) {
+				if (e.first >= table.diff_slot_pos.size()) return true;
+				const uint32_t pos = table.diff_slot_pos[e.first];
+				return pos == UINT32_MAX || pos >= table.slots.size() || table.slots[pos].second != e.second;
+			};
+			std::erase_if(table.fast_slots, left);
+			std::erase_if(table.gpu_slots, left);
+		}
 	} else {
-		table.refreshed_frame = 0; // its slots are looked up and its images listed before the draw
+		table.refreshed_frame = 0;
+	}
+	if (table.walked && !table.images_remapped) {
+		for (const uint32_t slot: m_diff_new) {
+			const auto& info = bindless.GetTableSlot(binding, slot);
+			if (!info.live) continue;
+			const uint64_t k = (uint64_t {info.image.generation} << 32u) | info.image.index;
+			if (!table.image_set.Contains(k)) {
+				table.image_set.Insert(k);
+				table.images.push_back(info.image);
+				table.unwatched.push_back(info.image);
+			}
+		}
+		if (!m_diff_new.empty()) table.images_version++;
+		const size_t drift_cap = table.slots.size() + (table.slots.size() >> 2u) + 1024u;
+		table.images_dirty     = table.image_set.Size() > drift_cap;
+	} else {
+		table.images_dirty = true;
 	}
 	stats.translated++;
 	const bool stored = bindless.StoreTableRegion(table);
@@ -3163,7 +3243,7 @@ int RenderExecutor::TranslateTableDiff(BindlessTable::Table& table, uint32_t cov
 bool RenderExecutor::TranslateBindlessTableFull(BindlessTable::Table& table, uint32_t covered, uint64_t hash,
                                                 uint64_t frame, uint64_t shader_hash) {
 	auto&          bindless = m_context.GetBindlessTable();
-	const bool     large    = covered > TableMaxBytes; // its entries are listed for the difference translation
+	const bool     diff_eligible = covered >= TableDiffMinBytes; // its entries are listed for the difference translation
 	auto&          stats    = bindless.GetTableStats();
 	const bool     timed    = PerfEnabled();
 	const auto     start    = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
@@ -3245,7 +3325,7 @@ bool RenderExecutor::TranslateBindlessTableFull(BindlessTable::Table& table, uin
 					slot = ResolveTableDescriptor(table, words, frame);
 				}
 				table.values[entry] = slot;
-				if (large) {
+				if (diff_eligible) {
 					table.diff_entries.push_back(entry);
 					table.diff_fields.push_back(static_cast<uint16_t>(index));
 				}
@@ -3278,12 +3358,28 @@ bool RenderExecutor::TranslateBindlessTableFull(BindlessTable::Table& table, uin
 		src_taken         = true;
 	}
 	// The next translation may go by difference from this one.
-	table.diff_ready     = large && src_taken && table.fields.size() < 65536u;
+	table.diff_ready     = diff_eligible && src_taken && table.fields.size() < 65536u;
 	table.diff_signature = TableFieldsSignature(table);
 	table.dead_list.clear();
-	if (!large) {
-		table.diff_entries.clear();
-		table.diff_fields.clear();
+	if (table.diff_ready) {
+		const size_t cap = bindless.TableSlotCount(table.view.binding);
+		table.diff_slot_refs.assign(cap, 0u);
+		table.diff_slot_pos.assign(cap, UINT32_MAX);
+		for (const uint32_t entry: table.diff_entries) {
+			const uint32_t slot = table.values[entry];
+			if (!bindless.IsPlaceholderSlot(slot) && slot < cap) table.diff_slot_refs[slot]++;
+		}
+		for (uint32_t idx = 0; idx < static_cast<uint32_t>(table.slots.size()); idx++) {
+			const uint32_t slot = table.slots[idx].first;
+			if (slot < cap) table.diff_slot_pos[slot] = idx;
+		}
+	} else {
+		table.diff_slot_refs.clear();
+		table.diff_slot_pos.clear();
+		if (!diff_eligible) {
+			table.diff_entries.clear();
+			table.diff_fields.clear();
+		}
 	}
 	const uint64_t translations = g_ttd_translations.fetch_add(1, std::memory_order_relaxed) + 1u;
 	g_ttd_entries.fetch_add(entries, std::memory_order_relaxed);
@@ -3484,7 +3580,10 @@ void RenderExecutor::ListTableImagesByEvents(BindlessTable::Table& table, std::v
 		size_t kept          = 0;
 		for (const auto id: table.unwatched) {
 			const auto* image = texture_cache.m_slot_images.try_get(id);
-			if (image == nullptr || image->bindless_watched) continue;
+			if (image == nullptr) continue;
+			const auto want = image->info.IsDepth() ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
+			                                        : vk::ImageLayout::eShaderReadOnlyOptimal;
+			if (image->bindless_watched && image->backing.state.layout == want) continue;
 			list.push_back(id);
 			table.unwatched[kept++] = id;
 		}
@@ -3508,13 +3607,14 @@ void RenderExecutor::RefreshTableSlots(BindlessTable::Table& table, uint64_t fra
 	// 1 MiB lists the slots that may need more than the trusted skip (journal-named, refreshed without a replay) and visits
 	// only those and its gpu_slots - the rest would only be skipped and LRU-touched, now answered by the owners' last full
 	// refresh (table.used_frame). After a translation (refreshed_frame 0) every slot once, then the list is built.
-	const bool large = table.covered > TableMaxBytes;
+	const bool large         = table.covered > TableMaxBytes;
+	const bool use_fast_list = table.covered >= TableDiffMinBytes;
 	if (full) table.used_frame = frame; // the use of every slot it owns (ReleaseUnusedTableSlots)
-	if (!large && table.fast_list) {    // no longer large: no list kept (a large one starts again with a full refresh)
+	if (!use_fast_list && table.fast_list) { // below threshold: no list kept (starts again with a full refresh)
 		table.fast_list = false;
 		table.fast_slots.clear();
 	}
-	const bool on_list = large && table.fast_list && table.refreshed_frame != 0u;
+	const bool on_list = use_fast_list && table.fast_list && table.refreshed_frame != 0u;
 	// The run's lock, released when this scope ends.
 	TableRefreshBatch batch {m_context.GetTextureCache()};
 	// A slot refresh of any table: one it leaves without a replay goes on its owners' lists (NoteFastSlot).
@@ -3688,7 +3788,7 @@ void RenderExecutor::RefreshTableSlots(BindlessTable::Table& table, uint64_t fra
 		}
 		table.gpu_epoch = bindless.TableGpuEpoch();
 		// A table over 1 MiB: its list, built once every slot has been refreshed (a translation, a table new to the size).
-		if (large && full) {
+		if (use_fast_list && full) {
 			table.fast_slots.clear();
 			for (const auto& [slot, generation]: table.slots) {
 				const auto& info = bindless.GetTableSlot(table.view.binding, slot);
@@ -3723,8 +3823,9 @@ void RenderExecutor::RefreshTableSlots(BindlessTable::Table& table, uint64_t fra
 		table.images_epoch = bindless.TableSlotEpoch();
 		table.images_version++; // KYTY_PERF_BINDLESS_CLASSES: a draw that appended the list before appends it again
 		// Refresh events: a list rebuilt with the same images needs no full listing again.
-		table.images_hash  = XXH3_64bits(table.images.data(), table.images.size() * sizeof(ImageId));
-		table.images_dirty = false;
+		table.images_hash     = XXH3_64bits(table.images.data(), table.images.size() * sizeof(ImageId));
+		table.images_dirty    = false;
+		table.images_remapped = false;
 		if (large_timed) {
 			stats.large_list_ns += large_since(list_start);
 			stats.large_lists++;
@@ -4385,17 +4486,14 @@ void RenderExecutor::PeekStageBuffers(const ShaderRecompiler::IR::CompiledShader
 			entry.distance = distance;
 			entry.peek     = cache.PeekBuffer(range.address, ahead->size, false, false, ahead->id, true);
 		}
-		if (const auto& words = program.info.srt_gpu_words; !words.empty()) {
-			const auto& flat = snapshot.flattened_srt;
+		if (const auto& word_addrs = snapshot.srt_gpu_word_addrs; !word_addrs.empty()) {
 			thread_local std::vector<uint64_t> t_word_addrs;
 			t_word_addrs.clear();
-			for (const auto& word: words) {
-				if (word.slot >= flat.size() || word.hi >= flat.size()) continue;
-				const uint64_t address = (uint64_t {flat[word.hi]} << 32u) | flat[word.slot];
-				if (address == 0u || cache.InDirectRange(address, sizeof(uint32_t))) continue;
+			for (const auto& [address, wi]: word_addrs) {
+				(void)wi;
+				if (cache.InDirectRange(address, sizeof(uint32_t))) continue;
 				t_word_addrs.push_back(address);
 			}
-			if (!std::ranges::is_sorted(t_word_addrs)) std::ranges::sort(t_word_addrs);
 			for (size_t first = 0; first < t_word_addrs.size();) {
 				const uint64_t start = t_word_addrs[first];
 				size_t         last  = first;
@@ -4433,9 +4531,13 @@ void RenderExecutor::PeekStageBuffers(const ShaderRecompiler::IR::CompiledShader
 		// path meets it - and the record stride)
 		entry.program           = &program;
 		entry.resource          = resource;
-		entry.source_id         = ahead->id; // (P1.2)
-		entry.source_epoch      = ahead->buffer_epoch;
-		entry.ranges_generation = ahead->ranges_generation;
+		entry.source_id            = ahead->id; // (P1.2)
+		entry.source_epoch         = ahead->buffer_epoch;
+		entry.ranges_generation    = ahead->ranges_generation;
+		entry.source_region        = ahead->buf_region;
+		entry.source_regions       = ahead->buf_regions;
+		entry.source_buf_epochs[0] = ahead->buf_epochs[0];
+		entry.source_buf_epochs[1] = ahead->buf_epochs[1];
 		if ((entry.peek.klass == BufferCache::BufferPeek::Ready || entry.peek.klass == BufferCache::BufferPeek::Direct) && entry.peek.handle) {
 			const auto& graphics       = m_context.GetGraphics();
 			const auto  alignment      = graphics.StorageMinAlignment();
@@ -5067,10 +5169,15 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 			prepared.plan_entries.clear();
 			continue;
 		}
-		prepared.plan_entries.assign(buf_bindings, nullptr);
-		const uint64_t buf_epoch  = DrawRepeat::g_buffer_registry_epoch.load(std::memory_order_relaxed);
-		const uint64_t ranges_gen = Libs::LibKernel::Memory::RangesGeneration();
-		const bool     plan_check = BufferCache::PlanBufferCheck();
+		const bool has_plan = BufferCache::HasPlanBuffers();
+		if (has_plan) {
+			prepared.plan_entries.assign(buf_bindings, nullptr);
+		} else {
+			prepared.plan_entries.clear();
+		}
+		const uint64_t buf_epoch  = has_plan ? DrawRepeat::g_buffer_registry_epoch.load(std::memory_order_relaxed) : 0u;
+		const uint64_t ranges_gen = has_plan ? Libs::LibKernel::Memory::RangesGeneration() : 0u;
+		const bool     plan_check = has_plan && BufferCache::PlanBufferCheck();
 		// P1.2: a read-only binding with a plan entry whose record source still holds (the
 		// registry and the virtual ranges unchanged - BufferSourceHolds' checks; the helper checked the words on the same
 		// record) takes its source from the entry; KYTY_CHECK_PLAN_BUFFERS=2 compares it with today's source.
@@ -5079,11 +5186,16 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 			if (metadata.descriptor_index == UINT32_MAX) continue;
 			auto& source = prepared.buffer_sources[metadata.descriptor_index];
 			PlanBuffer* plan_entry = nullptr;
-			if (!metadata.written) {
+			if (has_plan && !metadata.written) {
 				plan_entry = BufferCache::PlanStageEntry(&program, resource);
-				if (plan_entry != nullptr &&
-				    (plan_entry->source_epoch != buf_epoch || plan_entry->ranges_generation != ranges_gen)) {
-					plan_entry = nullptr;
+				if (plan_entry != nullptr) {
+					const bool epoch_ok = plan_entry->source_epoch == buf_epoch ||
+					                      (BufferCache::RegionBufProofOn() && plan_entry->source_regions != 0u &&
+					                       BufferCache::BufferRegionEpochsMatch(plan_entry->source_region, plan_entry->source_regions,
+					                                                            plan_entry->source_buf_epochs));
+					if (!epoch_ok || plan_entry->ranges_generation != ranges_gen) {
+						plan_entry = nullptr;
+					}
 				}
 				if (plan_entry != nullptr && !plan_check) {
 					source = {plan_entry->vaddr, plan_entry->size, plan_entry->source_id};
@@ -5207,9 +5319,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	if (std::ranges::any_of(program.info.buffers, [](const auto& b) {
 		    return b.append_counter != ShaderRecompiler::IR::BufferResource::NoAppendCounter;
 	    })) {
-		std::vector<uint64_t> counters;
-		CollectAppendBindings(prepared, &counters, nullptr, nullptr);
-		m_context.GetBufferCache().AppendSetDispatchCounters(std::move(counters));
+		CollectAppendBindings(prepared, &m_context.GetBufferCache().AppendDispatchCountersBuffer(), nullptr, nullptr);
 		append_scope.on = true;
 	}
 	// The upload batch: the read-only synchronizations below (ObtainBdaRange, ObtainBuffer) only claim their pages;
@@ -5252,17 +5362,13 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	const auto gw_mix = [&](uint64_t a, uint64_t b) {
 		prepared.gpu_words_key = (prepared.gpu_words_key ^ (a * 0x9E3779B97F4A7C15ull) ^ (b + 0x632BE59BD9B4E019ull)) * 0x100000001B3ull;
 	};
-	if (const auto& words = program.info.srt_gpu_words; !words.empty()) {
-		const auto& flat = snapshot.flattened_srt;
+	if (const auto& word_addrs = snapshot.srt_gpu_word_addrs; !word_addrs.empty()) {
+		const auto& words = program.info.srt_gpu_words;
 		auto&       cache = m_context.GetBufferCache();
 		m_gpu_word_addresses.clear();
 		m_gpu_word_values.clear();
 		const bool  quiet_words = !BufferCache::PlanBufferCheck(); // (batch 1: the fast path; the check run takes today's path)
-		for (const auto& word: words) {
-			EXIT_IF(word.slot >= flat.size() || word.hi >= flat.size());
-			const uint64_t address = (uint64_t {flat[word.hi]} << 32u) | flat[word.slot];
-			if (address == 0u) continue;
-			const auto index = static_cast<uint32_t>(&word - words.data());
+		for (const auto& [address, index]: word_addrs) {
 			if (cache.InDirectRange(address, sizeof(uint32_t))) {
 				// A word in a direct range (host memory; written by the CPU and the command processor, never waited for):
 				// read here as the walker did - GPU writes waited for, pending command-processor writes put over it - and
@@ -5300,7 +5406,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 			}
 			stream.Commit();
 		}
-		if (!std::ranges::is_sorted(m_gpu_word_addresses)) std::ranges::sort(m_gpu_word_addresses); // usually in order
+		// snapshot.srt_gpu_word_addrs is already sorted by (address, index), so m_gpu_word_addresses is sorted.
 		for (size_t first = 0; first < m_gpu_word_addresses.size();) {
 			// One range per run of words no more than 256 bytes apart inside one 64 KiB block.
 			const uint64_t start = m_gpu_word_addresses[first].first;
@@ -5404,10 +5510,18 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	const auto upload_uniform = [&](std::span<const uint32_t> words, vk::DescriptorBufferInfo* storage_view,
 	                                vk::DescriptorBufferInfo* uniform_view) {
 		std::span<const uint32_t> upload_span = words;
+		std::array<uint32_t, 64>  stack_padded;
 		if ((words.size() & 3u) != 0u) {
-			m_uniform_words.assign(words.begin(), words.end());
-			m_uniform_words.resize((words.size() + 3u) & ~size_t {3}, 0u);
-			upload_span = m_uniform_words;
+			const size_t padded_count = (words.size() + 3u) & ~size_t {3};
+			if (padded_count <= stack_padded.size()) {
+				std::memcpy(stack_padded.data(), words.data(), words.size_bytes());
+				for (size_t i = words.size(); i < padded_count; ++i) stack_padded[i] = 0u;
+				upload_span = std::span<const uint32_t>(stack_padded.data(), padded_count);
+			} else {
+				m_uniform_words.assign(words.begin(), words.end());
+				m_uniform_words.resize(padded_count, 0u);
+				upload_span = m_uniform_words;
+			}
 		}
 		const auto view = NativeUpload(m_context, upload_span);
 		if (storage_view != nullptr) *storage_view = {view.buffer, view.offset, words.size_bytes()};
@@ -5437,7 +5551,17 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 				}
 			}
 			for (const auto& [index, value]: m_gpu_word_patches) srt[index] = value; // KYTY_PERF_SRT_GPU_WORDS
-			upload_srt(srt);
+			if (srt_uniform && (srt.size() & 3u) != 0u) {
+				const size_t orig_bytes = srt.size() * sizeof(uint32_t);
+				srt.resize((srt.size() + 3u) & ~size_t {3}, 0u);
+				const auto view                = NativeUpload(m_context, srt);
+				prepared.flattened_srt         = {view.buffer, view.offset, orig_bytes};
+				prepared.flattened_srt_uniform = {
+				    view.buffer, view.offset,
+				    std::min<vk::DeviceSize>(view.range, ShaderRecompiler::IR::UniformBufferMaxBytes)};
+			} else {
+				upload_srt(srt);
+			}
 		}
 	}
 	sub_timer.emplace(DispatchSub::DataUpload);
@@ -6114,10 +6238,13 @@ uint32_t FillCommitPacket(RenderContext& context, uint8_t* out, std::span<Prepar
 			switch (kind) {
 				case BindingKind::Buffers: {
 					EXIT_IF(descriptors.buffers.size() != count);
-					uint32_t at = start;
 					for (const auto& view: descriptors.buffers) {
 						EXIT_IF(view.buffer == nullptr);
-						put_buffer(at++, view);
+					}
+					if (count != 0u) {
+						std::memcpy(out + static_cast<size_t>(start) * CommitPacketStride,
+						            descriptors.buffers.data(),
+						            static_cast<size_t>(count) * CommitPacketStride);
 					}
 					break;
 				}
@@ -6204,18 +6331,21 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	vk::ShaderStageFlags push_stages = pipeline_bind_point == vk::PipelineBindPoint::eGraphics
 	                                       ? vk::ShaderStageFlagBits::eFragment
 	                                       : vk::ShaderStageFlags {};
+	const bool packet = RecordPacketsCommit();
 	bool has_scalar_reads = false;
 	for (const auto* prepared: prepared_bindings) {
 		EXIT_IF(prepared == nullptr || prepared->runtime == nullptr || !*prepared->runtime);
 		const auto& program = *prepared->runtime->program;
 		has_scalar_reads |= !prepared->runtime->resources->specialization_reads.empty();
 		write_count += std::popcount(program.bindings.descriptor_mask);
-		for (auto mask = program.bindings.descriptor_mask; mask != 0; mask &= mask - 1) {
-			const auto index = std::countr_zero(mask);
-			const auto count = program.bindings.descriptor_counts[index];
-			if (index >= ShaderRecompiler::IR::FirstImageBinding &&
-			    index <= static_cast<size_t>(BindingKind::Samplers)) {
-				image_descriptor_count += count;
+		if (!packet) {
+			for (auto mask = program.bindings.descriptor_mask; mask != 0; mask &= mask - 1) {
+				const auto index = std::countr_zero(mask);
+				const auto count = program.bindings.descriptor_counts[index];
+				if (index >= ShaderRecompiler::IR::FirstImageBinding &&
+				    index <= static_cast<size_t>(BindingKind::Samplers)) {
+					image_descriptor_count += count;
+				}
 			}
 		}
 		const auto shader_stage = NativeShaderStage(program.stage);
@@ -6402,7 +6532,6 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		EXIT("scalar resource reads overlap a shader buffer write\n");
 	};
 	// The record packets, with the recording thread's heap sets.
-	const bool packet = RecordPacketsCommit();
 	census_part.emplace(DispatchSub::BScan);
 	std::optional<ChunkLead::FloorTimer> floor_scan(std::in_place, ChunkLead::FpScanTransit); // KYTY_TRACE_PEEK_CENSUS (W0 A13)
 	// v40: Commit::OverlapScan is a diagnostic EXIT check (0 hits across all sessions since D6 K5);
@@ -6418,11 +6547,13 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	}
 		census_part.emplace(DispatchSub::BDesc);
 	floor_scan.reset();
-	if (m_descriptor_images.size() < image_descriptor_count) {
-		m_descriptor_images.resize(image_descriptor_count);
+	if (!packet) {
+		if (m_descriptor_images.size() < image_descriptor_count) {
+			m_descriptor_images.resize(image_descriptor_count);
+		}
+		m_descriptor_writes.clear();
+		m_descriptor_writes.reserve(write_count);
 	}
-	m_descriptor_writes.clear();
-	m_descriptor_writes.reserve(write_count);
 	size_t image_cursor = 0;
 	std::array<vk::DescriptorBufferInfo, 2> address_buffers;
 
@@ -6454,12 +6585,10 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				list_hash = (list_hash ^ (static_cast<uint64_t>(id.index) * 0xBF58476D1CE4E5B9ull)) * 0x100000001B3ull;
 			}
 			const uint64_t layouts = g_bindless_layout_epoch.load(std::memory_order_relaxed);
-			for (const auto& memo: m_bindless_layout_memos) {
-				if (memo.layouts == layouts && memo.hash == list_hash &&
-				    memo.ids.size() == descriptors.bindless_images.size() && memo.ids == descriptors.bindless_images) {
-					layout_known = true;
-					break;
-				}
+			const auto&    memo    = m_bindless_layout_memos[list_hash & (m_bindless_layout_memos.size() - 1u)];
+			if (memo.layouts == layouts && memo.hash == list_hash &&
+			    memo.ids.size() == descriptors.bindless_images.size() && memo.ids == descriptors.bindless_images) {
+				layout_known = true;
 			}
 		}
 		if (!layout_known) {
@@ -6476,7 +6605,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				}
 			}
 			if (!descriptors.bindless_images.empty()) {
-				auto& memo    = m_bindless_layout_memos[m_bindless_layout_memo_next++ % m_bindless_layout_memos.size()];
+				auto& memo   = m_bindless_layout_memos[list_hash & (m_bindless_layout_memos.size() - 1u)];
 				memo.hash    = list_hash;
 				memo.layouts = g_bindless_layout_epoch.load(std::memory_order_relaxed);
 				memo.ids.assign(descriptors.bindless_images.begin(), descriptors.bindless_images.end());
@@ -6732,10 +6861,9 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	}
 	census_part.reset();
 	// The bindless heaps prepared for this draw are read by the commands recorded at this tick.
-	{
+	if (auto& bindless_table = m_context.GetBindlessTable(); bindless_table.HasPendingCommitWork()) {
 		// The worker may be preparing the next draw's bindless heaps meanwhile.
-		auto&            bindless_table = m_context.GetBindlessTable();
-		const auto       tick           = m_context.GetCommandScheduler().CurrentTick();
+		const auto       tick = m_context.GetCommandScheduler().CurrentTick();
 		const BinderLock binder_lock(bindless_table.BinderMutex());
 		bindless_table.MarkDrawHeapsCommitted(tick, m_commit_bindless_heaps, m_commit_bindless_tables, m_commit_bindless_plan,
 		                                      true);
