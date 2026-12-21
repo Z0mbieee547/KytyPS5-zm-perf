@@ -18,6 +18,7 @@
 #include "common/liveAb.h"
 #include "common/threads.h"
 #include "common/debugCounters.h"
+#include "common/liveControl.h"
 #include "common/logging/log.h"
 #include "common/onceValue.h"
 #include "common/profiler.h"
@@ -315,8 +316,6 @@ void BufferCache::MapTimeRequestGranule(size_t granule, uint64_t vaddr) {
 // The worker: one import per piece, then a 2 MiB view buffer per granule of it (the fallback's granule).
 void BufferCache::MapTimeWorker() {
 	KYTY_PROFILER_THREAD("BdaMapTime");
-	const uint64_t base  = LibKernel::Memory::GuestBackingBase();
-	const uint64_t total = LibKernel::Memory::GuestBackingSize();
 	for (;;) {
 		size_t piece = 0;
 		{
@@ -326,6 +325,10 @@ void BufferCache::MapTimeWorker() {
 			piece = m_maptime.queue.front();
 			m_maptime.queue.pop_front();
 		}
+		// Read backing base/size after wake: PreInitWindow() (DLSS/Streamline) constructs BufferCache before Memory::Lifecycle initializes.
+		const uint64_t base  = LibKernel::Memory::GuestBackingBase();
+		const uint64_t total = LibKernel::Memory::GuestBackingSize();
+		if (base == 0 || total == 0) continue;
 		if ((piece & MapTimeGranuleItem) != 0) { // one granule (MapTimeRequestGranule)
 			const size_t   granule = piece & ~MapTimeGranuleItem;
 			// The aligned group of 16 granules around it in one host-memory import (32 MiB; hitch study 10.11): each import holds
@@ -337,7 +340,7 @@ void BufferCache::MapTimeWorker() {
 				const size_t   first = granule / span * span;
 				size_t         count = 0;
 				const uint64_t sstart = static_cast<uint64_t>(first) * FallbackChunkBytes;
-				const uint64_t sbytes = std::min<uint64_t>(span * FallbackChunkBytes, total - sstart) & ~uint64_t {0xfff};
+				const uint64_t sbytes = sstart < total ? (std::min<uint64_t>(span * FallbackChunkBytes, total - sstart) & ~uint64_t {0xfff}) : 0u;
 				const bool     perf_on = Common::EnvRead::PerfLines();
 				const auto     t0     = perf_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 				const auto     memory = sbytes == 0 || !Buffer::CanImportGuestMemory(m_graphics, base + sstart, sbytes)
@@ -380,7 +383,7 @@ void BufferCache::MapTimeWorker() {
 				// the span could not be imported: the granule alone, as without the switch
 			}
 			const uint64_t start   = static_cast<uint64_t>(granule) * FallbackChunkBytes;
-			const uint64_t bytes   = std::min(FallbackChunkBytes, total - start) & ~uint64_t {0xfff};
+			const uint64_t bytes   = start < total ? (std::min(FallbackChunkBytes, total - start) & ~uint64_t {0xfff}) : 0u;
 			const bool     perf_on = Common::EnvRead::PerfLines();
 			const auto     t0      = perf_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 			bool           failed  = bytes == 0 || !Buffer::CanImportGuestMemory(m_graphics, base + start, bytes);
@@ -400,7 +403,7 @@ void BufferCache::MapTimeWorker() {
 			continue;
 		}
 		const uint64_t start  = static_cast<uint64_t>(piece) * MapTimeImportBytes;
-		const uint64_t bytes  = std::min(MapTimeImportBytes, total - start) & ~uint64_t {0xfff};
+		const uint64_t bytes  = start < total ? (std::min(MapTimeImportBytes, total - start) & ~uint64_t {0xfff}) : 0u;
 		const bool     perf_on = Common::EnvRead::PerfLines();
 		const auto     t0     = perf_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 		const auto     memory = bytes == 0 ? vk::DeviceMemory {} : Buffer::ImportGuestMemory(m_graphics, base + start, bytes);
@@ -591,6 +594,20 @@ void BufferCache::ClearFallback(uint64_t vaddr, uint64_t size) {
 	if (perf_on) m_fallback_stats.clear_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
 }
 
+namespace {
+std::atomic<std::atomic<uint32_t>*> g_buffer_region_epochs {nullptr};
+
+template <typename Entry>
+bool EagerEntryOverlaps(const Entry& entry, uint64_t lo, uint64_t hi) {
+	if (!(lo < entry.end && entry.start < hi)) return false;
+	if (entry.bytes.empty()) return true;
+	for (const auto& [start, end]: entry.bytes) {
+		if (lo < end && start < hi) return true;
+	}
+	return false;
+}
+} // namespace
+
 template <bool insert>
 void BufferCache::ChangeRegister(BufferId id) {
 	auto& buffer = m_slot_buffers[id];
@@ -608,6 +625,15 @@ void BufferCache::ChangeRegister(BufferId id) {
 		}
 		// The resolve thread's lookups (under the guard: the resolve thread reads it there)
 		DrawRepeat::NoteBufferRegistryChange();
+		if (auto* reg_epochs = g_buffer_region_epochs.load(std::memory_order_acquire);
+		    reg_epochs != nullptr && buffer.Size() != 0u) {
+			const uint64_t first_reg = buffer.CpuAddress() / TRACKER_REGION_SIZE;
+			const uint64_t last_reg  = std::min<uint64_t>(
+			    (buffer.CpuAddress() + buffer.Size() - 1u) / TRACKER_REGION_SIZE, CPU_DIRTY_REGION_COUNT - 1u);
+			for (uint64_t r = first_reg; r <= last_reg; ++r) {
+				reg_epochs[r].fetch_add(1, std::memory_order_release);
+			}
+		}
 	}
 	const auto size_pages = pages.last_exclusive - pages.first;
 	const auto table_offset = PageIndex(buffer.CpuAddress()) * sizeof(vk::DeviceAddress);
@@ -1108,6 +1134,9 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 		g_cpu_dirty_region_epochs.store(new std::atomic<uint32_t>[CPU_DIRTY_REGION_COUNT] {}, std::memory_order_release);
 	}
 	g_gpu_clean_region_epochs.store(new std::atomic<uint32_t>[CPU_DIRTY_REGION_COUNT] {}, std::memory_order_release);
+	if (g_buffer_region_epochs.load(std::memory_order_acquire) == nullptr) {
+		g_buffer_region_epochs.store(new std::atomic<uint32_t>[CPU_DIRTY_REGION_COUNT] {}, std::memory_order_release);
+	}
 	std::memset(m_gds_buffer.Mapped().data(), 0, static_cast<size_t>(m_gds_buffer.Size()));
 	m_gds_buffer.Flush(0, m_gds_buffer.Size());
 	SetVulkanObjectNameF(m_graphics.device, m_bda_pagetable_buffer.Handle(),
@@ -1413,11 +1442,13 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 			if (is_write && RingCensus::Enabled()) RingCensusBegin(census, vaddr, size); // KYTY_TRACE_RING_CENSUS
 			// A pending asynchronous copy of this window must publish before the CPU reads or
 			// writes it; it may also already make the access fault-free.
-			const bool in_eager = !m_eager_readbacks.empty() && vaddr < m_eager_max_end && m_eager_min_start < vaddr + size;
+			const uint64_t eager_lo = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+			const uint64_t eager_hi = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
+			const bool in_eager = !m_eager_readbacks.empty() && eager_lo < m_eager_max_end && m_eager_min_start < eager_hi;
 			const bool pending = in_eager && std::ranges::any_of(m_eager_readbacks, [&](const EagerReadback& entry) {
-				return vaddr < entry.end && entry.start < vaddr + size;
+				return EagerEntryOverlaps(entry, eager_lo, eager_hi);
 			});
-			if (pending) ApplyEagerReadbacks(vaddr, size, true);
+			if (pending) ApplyEagerReadbacks(eager_lo, eager_hi - eager_lo, true);
 			if (!is_write && size <= 64u * 1024u) RecordHotRead(vaddr);
 			if (!m_memory_tracker.IsRegionGpuModified(vaddr, size)) {
 				PerfCount(pending ? PerfKind::EagerWait : PerfKind::EagerHit);
@@ -1469,10 +1500,8 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 				return v == nullptr || v[0] != '0';
 			}();
 			if (eager_invalidate && is_write && size <= 64u * 1024u) RecordHotRead(vaddr);
-			static const bool async_caller_dl = [] {
-				const char* v = std::getenv("KYTY_PERF_ASYNC_CALLER_DL");
-				return v != nullptr && v[0] == '1';
-			}();
+			static auto& async_caller_dl_sw = Common::LiveSwitch::Find("perf_async_caller_dl", 1);
+			const bool async_caller_dl = async_caller_dl_sw.load(std::memory_order_relaxed) != 0;
 			if (async_caller_dl && allow_defer && !census.active && buffer.Mapped().empty()) {
 				std::vector<std::pair<uint64_t, uint64_t>> bytes;
 				m_gpu_modified_ranges.ForEachInRange(dl_lo, dl_hi - dl_lo,
@@ -1584,9 +1613,11 @@ BufferCache::CallerPlan BufferCache::PlanCallerWait(uint64_t vaddr, uint64_t siz
 	if (!m_scheduler.Active() || m_scheduler.Current().IsInvalid()) return plan;
 	// 1. Pending eager copies of the bytes, which ReadMemory waits for first (ApplyEagerReadbacks). The download is
 	// planned by the next request, once they published.
-	if (!m_eager_readbacks.empty() && vaddr < m_eager_max_end && m_eager_min_start < vaddr + size) {
+	const uint64_t eager_lo = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+	const uint64_t eager_hi = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
+	if (!m_eager_readbacks.empty() && eager_lo < m_eager_max_end && m_eager_min_start < eager_hi) {
 		for (const auto& entry: m_eager_readbacks) {
-			if (vaddr < entry.end && entry.start < vaddr + size && !entry.done->load(std::memory_order_acquire)) {
+			if (!entry.done->load(std::memory_order_acquire) && EagerEntryOverlaps(entry, eager_lo, eager_hi)) {
 				plan.tick = std::max(plan.tick, entry.tick);
 			}
 		}
@@ -3250,23 +3281,24 @@ static void NoteCleanRange() {
 
 namespace {
 struct ObtainMemoEntry {
-	uint64_t vaddr        = 0;
-	uint64_t size         = 0;
-	uint64_t buffer_epoch = 0;
+	uint64_t vaddr              = 0;
+	uint64_t size               = 0;
+	uint32_t buf_epochs[2] {};
 	uint64_t image_sum          = 0;
 	uint64_t image_global_epoch = 0;
-	uint64_t region       = 0; // the first 4 MiB tracker region of the range
+	uint64_t region             = 0; // the first 4 MiB tracker region of the range
 	uint32_t epochs[2] {};
-	uint32_t regions = 0;      // 1 or 2; 0: empty
+	uint32_t regions = 0; // 1 or 2; 0: empty
 	BufferId id {};
 };
 constexpr size_t kObtainMemoWays = 4;
-constexpr size_t kObtainMemoSets = 2048;
+constexpr size_t kObtainMemoSets = 4096;
 struct ObtainMemoSet {
 	ObtainMemoEntry ways[kObtainMemoWays];
 	uint32_t        next_victim = 0;
+	uint32_t        last_hit    = 0;
 };
-ObtainMemoSet g_obtain_memo[kObtainMemoSets]; // GPU thread (8192 entries, 4-way set-associative)
+ObtainMemoSet g_obtain_memo[kObtainMemoSets]; // GPU thread (16384 entries, 4-way set-associative)
 struct ObtainMemoStats {
 	uint64_t hits = 0, misses = 0, stores = 0;
 	uint64_t miss[5] {}; // empty slot, other range, buffer epoch, CPU-dirty region epoch, image page sum
@@ -3298,11 +3330,18 @@ bool ObtainMemoRegions(uint64_t vaddr, uint64_t size, uint64_t& first, uint32_t&
 	return true;
 }
 
+bool ReadBufferRegionEpochs(uint64_t first, uint32_t count, uint32_t (&epochs)[2]) {
+	auto* table = g_buffer_region_epochs.load(std::memory_order_acquire);
+	if (table == nullptr) return false;
+	for (uint32_t i = 0; i < count; i++) epochs[i] = table[first + i].load(std::memory_order_acquire);
+	return true;
+}
+
 // The entry of the range when it still holds; null when it does not.
 const ObtainMemoEntry* ObtainMemoFind(uint64_t vaddr, uint64_t size) {
-	const auto& set  = g_obtain_memo[ObtainMemoSetIndex(vaddr, size)];
-	auto&       miss = ObtainMemoStatsRef().miss;
-	bool        any_empty = false;
+	auto& set       = g_obtain_memo[ObtainMemoSetIndex(vaddr, size)];
+	auto& miss      = ObtainMemoStatsRef().miss;
+	bool  any_empty = false;
 	for (size_t w = 0; w < kObtainMemoWays; w++) {
 		const auto& e = set.ways[w];
 		if (e.regions == 0) {
@@ -3312,9 +3351,16 @@ const ObtainMemoEntry* ObtainMemoFind(uint64_t vaddr, uint64_t size) {
 		if (e.vaddr != vaddr || e.size != size) {
 			continue;
 		}
-		if (e.buffer_epoch != DrawRepeat::g_buffer_registry_epoch.load(std::memory_order_acquire)) {
+		auto* buf_table = g_buffer_region_epochs.load(std::memory_order_acquire);
+		if (buf_table == nullptr) {
 			miss[2]++;
 			return nullptr;
+		}
+		for (uint32_t i = 0; i < e.regions; i++) {
+			if (buf_table[e.region + i].load(std::memory_order_acquire) != e.buf_epochs[i]) {
+				miss[2]++;
+				return nullptr;
+			}
 		}
 		auto* table = g_cpu_dirty_region_epochs.load(std::memory_order_acquire);
 		for (uint32_t i = 0; i < e.regions; i++) {
@@ -3328,6 +3374,7 @@ const ObtainMemoEntry* ObtainMemoFind(uint64_t vaddr, uint64_t size) {
 			miss[4]++;
 			return nullptr;
 		}
+		set.last_hit = static_cast<uint32_t>(w);
 		return &e;
 	}
 	miss[any_empty ? 0 : 1]++;
@@ -3335,12 +3382,13 @@ const ObtainMemoEntry* ObtainMemoFind(uint64_t vaddr, uint64_t size) {
 }
 
 void ObtainMemoStore(uint64_t vaddr, uint64_t size, const ObtainMemoEntry& fresh) {
-	auto& set = g_obtain_memo[ObtainMemoSetIndex(vaddr, size)];
+	auto&  set       = g_obtain_memo[ObtainMemoSetIndex(vaddr, size)];
 	size_t empty_way = kObtainMemoWays;
 	for (size_t w = 0; w < kObtainMemoWays; w++) {
 		auto& e = set.ways[w];
 		if (e.regions != 0 && e.vaddr == vaddr && e.size == size) {
-			e = fresh;
+			e            = fresh;
+			set.last_hit = static_cast<uint32_t>(w);
 			return;
 		}
 		if (e.regions == 0 && empty_way == kObtainMemoWays) {
@@ -3349,9 +3397,12 @@ void ObtainMemoStore(uint64_t vaddr, uint64_t size, const ObtainMemoEntry& fresh
 	}
 	if (empty_way < kObtainMemoWays) {
 		set.ways[empty_way] = fresh;
+		set.last_hit        = static_cast<uint32_t>(empty_way);
 		return;
 	}
-	set.ways[set.next_victim++ & (kObtainMemoWays - 1u)] = fresh;
+	uint32_t v = set.next_victim++ & (kObtainMemoWays - 1u);
+	if (v == set.last_hit) v = set.next_victim++ & (kObtainMemoWays - 1u);
+	set.ways[v] = fresh;
 }
 
 void ObtainMemoReport() {
@@ -3378,23 +3429,24 @@ void ObtainMemoReport() {
 
 namespace {
 struct WriteMemoEntry {
-	uint64_t vaddr        = 0;
-	uint64_t size         = 0;
-	uint64_t tick         = 0;
-	uint64_t buffer_epoch = 0;
-	uint64_t region       = 0; // the first 4 MiB tracker region of the range
+	uint64_t vaddr  = 0;
+	uint64_t size   = 0;
+	uint64_t tick   = 0;
+	uint32_t buf_epochs[2] {};
+	uint64_t region = 0; // the first 4 MiB tracker region of the range
 	uint32_t cpu_epochs[2] {};
 	uint32_t gpu_epochs[2] {};
 	uint32_t regions = 0; // 1 or 2; 0: empty
 	BufferId id {};
 };
 constexpr size_t kWriteMemoWays = 4;
-constexpr size_t kWriteMemoSets = 2048;
+constexpr size_t kWriteMemoSets = 4096;
 struct WriteMemoSet {
 	WriteMemoEntry ways[kWriteMemoWays];
 	uint32_t       next_victim = 0;
+	uint32_t       last_hit    = 0;
 };
-WriteMemoSet g_write_memo[kWriteMemoSets]; // GPU thread (8192 entries, 4-way set-associative)
+WriteMemoSet g_write_memo[kWriteMemoSets]; // GPU thread (16384 entries, 4-way set-associative)
 struct {
 	uint64_t hits = 0, retick_hits = 0, misses = 0, stores = 0;
 	// Misses by the first reason: 0 empty or another range, 1 another tick, 2 buffer registry, 3 CPU-dirty epoch,
@@ -3408,17 +3460,19 @@ WriteMemoSet& WriteMemoBucket(uint64_t vaddr, uint64_t size) {
 	return g_write_memo[h & (kWriteMemoSets - 1u)];
 }
 
-// The tracker regions of the range (at most 2) and both epochs of each now; false when the range spans more.
+// The tracker regions of the range (at most 2) and all epochs of each now; false when the range spans more.
 bool WriteMemoEpochs(uint64_t vaddr, uint64_t size, WriteMemoEntry& e) {
 	auto* cpu = g_cpu_dirty_region_epochs.load(std::memory_order_acquire);
 	auto* gpu = g_gpu_clean_region_epochs.load(std::memory_order_acquire);
-	if (size == 0) return false;
+	auto* buf = g_buffer_region_epochs.load(std::memory_order_acquire);
+	if (size == 0 || buf == nullptr) return false;
 	const uint64_t first = vaddr / TRACKER_REGION_SIZE;
 	const uint64_t last  = (vaddr + size - 1u) / TRACKER_REGION_SIZE;
 	if (last - first > 1u || last >= CPU_DIRTY_REGION_COUNT) return false;
 	e.region  = first;
 	e.regions = static_cast<uint32_t>(last - first + 1u);
 	for (uint32_t i = 0; i < e.regions; i++) {
+		e.buf_epochs[i] = buf[first + i].load(std::memory_order_acquire);
 		e.cpu_epochs[i] = cpu[first + i].load(std::memory_order_acquire);
 		e.gpu_epochs[i] = gpu[first + i].load(std::memory_order_acquire);
 	}
@@ -3431,8 +3485,12 @@ WriteMemoEntry* WriteMemoFind(uint64_t vaddr, uint64_t size, uint32_t& reason) {
 	for (size_t w = 0; w < kWriteMemoWays; w++) {
 		auto& e = set.ways[w];
 		if (e.regions == 0 || e.vaddr != vaddr || e.size != size) continue;
-		reason = 2;
-		if (e.buffer_epoch != DrawRepeat::g_buffer_registry_epoch.load(std::memory_order_acquire)) return nullptr;
+		auto* buf = g_buffer_region_epochs.load(std::memory_order_acquire);
+		reason    = 2;
+		if (buf == nullptr) return nullptr;
+		for (uint32_t i = 0; i < e.regions; i++) {
+			if (buf[e.region + i].load(std::memory_order_acquire) != e.buf_epochs[i]) return nullptr;
+		}
 		auto* cpu = g_cpu_dirty_region_epochs.load(std::memory_order_acquire);
 		auto* gpu = g_gpu_clean_region_epochs.load(std::memory_order_acquire);
 		for (uint32_t i = 0; i < e.regions; i++) {
@@ -3441,19 +3499,21 @@ WriteMemoEntry* WriteMemoFind(uint64_t vaddr, uint64_t size, uint32_t& reason) {
 			reason = 4;
 			if (gpu[e.region + i].load(std::memory_order_acquire) != e.gpu_epochs[i]) return nullptr;
 		}
-		reason = 5;
+		reason       = 5;
+		set.last_hit = static_cast<uint32_t>(w);
 		return &e;
 	}
 	return nullptr;
 }
 
 void WriteMemoStore(uint64_t vaddr, uint64_t size, const WriteMemoEntry& fresh) {
-	auto& set = WriteMemoBucket(vaddr, size);
+	auto&  set       = WriteMemoBucket(vaddr, size);
 	size_t empty_way = kWriteMemoWays;
 	for (size_t w = 0; w < kWriteMemoWays; w++) {
 		auto& e = set.ways[w];
 		if (e.regions != 0 && e.vaddr == vaddr && e.size == size) {
-			e = fresh;
+			e            = fresh;
+			set.last_hit = static_cast<uint32_t>(w);
 			return;
 		}
 		if (e.regions == 0 && empty_way == kWriteMemoWays) {
@@ -3462,9 +3522,76 @@ void WriteMemoStore(uint64_t vaddr, uint64_t size, const WriteMemoEntry& fresh) 
 	}
 	if (empty_way < kWriteMemoWays) {
 		set.ways[empty_way] = fresh;
+		set.last_hit        = static_cast<uint32_t>(empty_way);
 		return;
 	}
-	set.ways[set.next_victim++ & (kWriteMemoWays - 1u)] = fresh;
+	uint32_t v = set.next_victim++ & (kWriteMemoWays - 1u);
+	if (v == set.last_hit) v = set.next_victim++ & (kWriteMemoWays - 1u);
+	set.ways[v] = fresh;
+}
+
+struct WideWriteMemoEntry {
+	uint64_t vaddr   = 0;
+	uint64_t size    = 0;
+	uint64_t tick    = 0;
+	uint64_t region  = 0;
+	uint64_t buf_sum = 0;
+	uint64_t cpu_sum = 0;
+	uint64_t gpu_sum = 0;
+	uint32_t regions = 0;
+	BufferId id {};
+};
+constexpr size_t kWideWriteMemoSize = 16;
+WideWriteMemoEntry g_wide_write_memo[kWideWriteMemoSize];
+uint32_t           g_wide_write_memo_victim = 0;
+
+bool WideWriteMemoSums(uint64_t first, uint32_t regions, uint64_t& buf_sum, uint64_t& cpu_sum, uint64_t& gpu_sum) {
+	auto* buf = g_buffer_region_epochs.load(std::memory_order_acquire);
+	auto* cpu = g_cpu_dirty_region_epochs.load(std::memory_order_acquire);
+	auto* gpu = g_gpu_clean_region_epochs.load(std::memory_order_acquire);
+	if (buf == nullptr || cpu == nullptr || gpu == nullptr) return false;
+	uint64_t bs = 0, cs = 0, gs = 0;
+	for (uint32_t i = 0; i < regions; ++i) {
+		bs += buf[first + i].load(std::memory_order_acquire);
+		cs += cpu[first + i].load(std::memory_order_acquire);
+		gs += gpu[first + i].load(std::memory_order_acquire);
+	}
+	buf_sum = bs; cpu_sum = cs; gpu_sum = gs;
+	return true;
+}
+
+bool WideWriteMemoEpochs(uint64_t vaddr, uint64_t size, WideWriteMemoEntry& e) {
+	if (size == 0) return false;
+	const uint64_t first = vaddr / TRACKER_REGION_SIZE;
+	const uint64_t last  = (vaddr + size - 1u) / TRACKER_REGION_SIZE;
+	if (last - first < 2u || last - first >= 64u || last >= CPU_DIRTY_REGION_COUNT) return false;
+	e.region  = first;
+	e.regions = static_cast<uint32_t>(last - first + 1u);
+	return WideWriteMemoSums(e.region, e.regions, e.buf_sum, e.cpu_sum, e.gpu_sum);
+}
+
+WideWriteMemoEntry* WideWriteMemoFind(uint64_t vaddr, uint64_t size) {
+	if (size <= TRACKER_REGION_SIZE) return nullptr;
+	for (size_t i = 0; i < kWideWriteMemoSize; ++i) {
+		auto& e = g_wide_write_memo[i];
+		if (e.regions == 0 || e.vaddr != vaddr || e.size != size) continue;
+		uint64_t bs = 0, cs = 0, gs = 0;
+		if (!WideWriteMemoSums(e.region, e.regions, bs, cs, gs)) return nullptr;
+		if (bs == e.buf_sum && cs == e.cpu_sum && gs == e.gpu_sum) return &e;
+		return nullptr;
+	}
+	return nullptr;
+}
+
+void WideWriteMemoStore(const WideWriteMemoEntry& fresh) {
+	for (size_t i = 0; i < kWideWriteMemoSize; ++i) {
+		auto& e = g_wide_write_memo[i];
+		if (e.regions == 0 || (e.vaddr == fresh.vaddr && e.size == fresh.size)) {
+			e = fresh;
+			return;
+		}
+	}
+	g_wide_write_memo[g_wide_write_memo_victim++ & (kWideWriteMemoSize - 1u)] = fresh;
 }
 
 void WriteMemoReport() {
@@ -3585,9 +3712,45 @@ void PeekReport() {
 }
 } // namespace
 
+bool BufferCache::RegionBufProofOn() noexcept {
+	static auto& sw = Common::LiveSwitch::Find("perf_region_buf_proof", 1);
+	return sw.load(std::memory_order_relaxed) != 0;
+}
+
+bool BufferCache::CaptureBufferRegionEpochs(uint64_t vaddr, uint64_t size, uint64_t& region, uint32_t& regions,
+                                            uint32_t (&epochs)[2]) noexcept {
+	region  = 0;
+	regions = 0;
+	if (size == 0u || vaddr > UINT64_MAX - size) return false;
+	const uint64_t first = vaddr / TRACKER_REGION_SIZE;
+	const uint64_t last  = (vaddr + size - 1u) / TRACKER_REGION_SIZE;
+	if (last - first > 1u || last >= CPU_DIRTY_REGION_COUNT) return false;
+	const uint32_t count = static_cast<uint32_t>(last - first + 1u);
+	if (!ReadBufferRegionEpochs(first, count, epochs)) return false;
+	region  = first;
+	regions = count;
+	return true;
+}
+
+bool BufferCache::BufferRegionEpochsMatch(uint64_t region, uint32_t regions, const uint32_t (&epochs)[2]) noexcept {
+	if (regions == 0u || regions > 2u || region + regions > CPU_DIRTY_REGION_COUNT) return false;
+	auto* table = g_buffer_region_epochs.load(std::memory_order_acquire);
+	if (table == nullptr) return false;
+	for (uint32_t i = 0; i < regions; i++) {
+		if (table[region + i].load(std::memory_order_acquire) != epochs[i]) return false;
+	}
+	return true;
+}
+
 uint32_t BufferCache::PeekProofFail(const BufferPeek& peek, uint64_t vaddr, uint64_t size) {
 	if (peek.klass != BufferPeek::Ready && peek.klass != BufferPeek::Direct) return 4;
-	if (peek.buffer_epoch != DrawRepeat::g_buffer_registry_epoch.load(std::memory_order_acquire)) return 1;
+	if (peek.buffer_epoch != DrawRepeat::g_buffer_registry_epoch.load(std::memory_order_acquire)) {
+		// Step 5A: Direct ranges keep global registry + g_direct_generation check; Ready falls back to local 4 MiB region epochs.
+		if (peek.klass != BufferPeek::Ready || !RegionBufProofOn() || !peek.has_buf_epochs ||
+		    !BufferRegionEpochsMatch(peek.region, peek.regions, peek.buf_epochs)) {
+			return 1;
+		}
+	}
 	if (peek.klass == BufferPeek::Direct) {
 		// W2.2: and the direct ranges as the peek saw them (the mode is checked where the answer is taken)
 		return peek.direct_gen == g_direct_generation.load(std::memory_order_acquire) ? 0 : 1;
@@ -3675,6 +3838,7 @@ BufferCache::BufferPeek BufferCache::PeekBuffer(uint64_t vaddr, uint64_t size, b
 		}
 		static_cast<void>(is_texel_buffer); // a formatted read with no image at the address does nothing more today
 		const bool proof = ObtainMemoRegions(vaddr, size, p.region, p.regions, p.epochs);
+		p.has_buf_epochs = proof && ReadBufferRegionEpochs(p.region, p.regions, p.buf_epochs);
 		p.image_global_epoch = DrawRepeat::g_image_page_global_epoch.load(std::memory_order_acquire);
 		p.image_sum          = DrawRepeat::ImagePageEpochSum(vaddr, size);
 		const bool clean = m_memory_tracker.PeekCpuClean(vaddr, size);
@@ -3769,8 +3933,16 @@ void PlanBufferReport() {
 }
 } // namespace
 
+namespace {
+thread_local const void* g_plan_no_entry_program = nullptr;
+} // namespace
+
+bool BufferCache::HasPlanBuffers() noexcept {
+	return g_plan_buffers != nullptr && !g_plan_buffers->empty();
+}
+
 PlanBuffer* BufferCache::PlanStageEntry(const void* program, uint32_t resource) {
-	if (g_plan_buffers == nullptr) return nullptr;
+	if (g_plan_buffers == nullptr || program == g_plan_no_entry_program) return nullptr;
 	auto&        entries = *g_plan_buffers;
 	const size_t n       = entries.size();
 	if (n == 0u) return nullptr;
@@ -3782,14 +3954,19 @@ PlanBuffer* BufferCache::PlanStageEntry(const void* program, uint32_t resource) 
 		}
 		if (cur.resource > resource) return nullptr;
 	}
+	bool saw_program = false;
 	for (size_t k = 0; k < n; k++) {
 		auto& entry = entries[i];
-		if (!entry.used && entry.kind == 0 && entry.program == program && entry.resource == resource) {
-			g_plan_cursor = i + 1u;
-			return &entry;
+		if (!entry.used && entry.kind == 0 && entry.program == program) {
+			saw_program = true;
+			if (entry.resource == resource) {
+				g_plan_cursor = i + 1u;
+				return &entry;
+			}
 		}
 		if (++i == n) i = 0u;
 	}
+	if (!saw_program) g_plan_no_entry_program = program;
 	return nullptr;
 }
 
@@ -3806,8 +3983,9 @@ bool BufferCache::PlanAnswerBinding(PlanBuffer& entry, uint64_t vaddr, uint64_t 
 }
 
 void BufferCache::SetPlanBuffers(std::vector<PlanBuffer>* entries) {
-	g_plan_buffers = entries;
-	g_plan_cursor  = 0;
+	g_plan_buffers          = entries;
+	g_plan_cursor           = 0;
+	g_plan_no_entry_program = nullptr;
 }
 
 
@@ -4028,8 +4206,10 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferPath(uint64_t vaddr, uint6
 	}
 	// The write memo: the diagnostic and approximation paths below never use it.
 	const bool write_memo = is_written && !image_source && GuestGpu::IsGpuThread() && !InDirectRange(vaddr, size);
-	WriteMemoEntry write_memo_fresh; // the epochs before the full path (a change during it makes the entry stale)
-	bool           write_memo_keep = false;
+	WriteMemoEntry     write_memo_fresh; // the epochs before the full path (a change during it makes the entry stale)
+	bool               write_memo_keep = false;
+	WideWriteMemoEntry wide_memo_fresh;
+	bool               wide_memo_keep = false;
 	if (write_memo) {
 		const uint64_t tick = m_scheduler.CurrentTick();
 		uint32_t       reason = 0;
@@ -4047,14 +4227,32 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferPath(uint64_t vaddr, uint6
 			hit->tick = tick; // the write ticks hold this tick now
 			return {&buffer, buffer.Offset(vaddr)};
 		}
+		if (MemoryTracker::OwFastWalkEnabled()) {
+			if (auto* whit = WideWriteMemoFind(vaddr, size);
+			    whit != nullptr && (IsBufferInvalid(id) || id == whit->id) && m_slot_buffers[whit->id].IsInBounds(vaddr, size)) {
+				const bool same_tick = whit->tick == tick;
+				s.hits++;
+				if (!same_tick) s.retick_hits++;
+				auto& buffer = m_slot_buffers[whit->id];
+				TouchBuffer(buffer);
+				NoteObtainedWriteRepeat(vaddr, size, same_tick);
+				whit->tick = tick;
+				return {&buffer, buffer.Offset(vaddr)};
+			}
+		}
 		s.misses++;
 		s.miss_reason[reason]++;
 		WriteMemoReport();
-		write_memo_fresh.vaddr        = vaddr;
-		write_memo_fresh.size         = size;
-		write_memo_fresh.tick         = tick;
-		write_memo_fresh.buffer_epoch = DrawRepeat::g_buffer_registry_epoch.load(std::memory_order_acquire);
-		write_memo_keep               = WriteMemoEpochs(vaddr, size, write_memo_fresh);
+		write_memo_fresh.vaddr = vaddr;
+		write_memo_fresh.size  = size;
+		write_memo_fresh.tick  = tick;
+		write_memo_keep        = WriteMemoEpochs(vaddr, size, write_memo_fresh);
+		if (!write_memo_keep && MemoryTracker::OwFastWalkEnabled()) {
+			wide_memo_fresh.vaddr = vaddr;
+			wide_memo_fresh.size  = size;
+			wide_memo_fresh.tick  = tick;
+			wide_memo_keep        = WideWriteMemoEpochs(vaddr, size, wide_memo_fresh);
+		}
 	}
 	// The obtain memo: a read of a kept range (the diagnostic and approximation paths below never use it).
 	const bool memo_on = !is_written && !is_texel_buffer && !image_source && PeekCheckMode() == 0 && // =2: full path
@@ -4064,7 +4262,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferPath(uint64_t vaddr, uint6
 		auto& s = ObtainMemoStatsRef();
 		(memo_hit != nullptr ? s.hits : s.misses)++;
 		ObtainMemoReport();
-		if (memo_hit != nullptr) {
+		if (memo_hit != nullptr && m_slot_buffers[memo_hit->id].IsInBounds(vaddr, size)) {
 			auto& buffer = m_slot_buffers[memo_hit->id];
 			TouchBuffer(buffer);
 			return {&buffer, buffer.Offset(vaddr)};
@@ -4097,7 +4295,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferPath(uint64_t vaddr, uint6
 	}
 	auto& buffer = m_slot_buffers[id];
 	TouchBuffer(buffer);
-	uint64_t   memo_uploaded  = 0; // the obtain memo
+	uint64_t memo_uploaded = 0; // keep ObtainBuffer misses on protect-first UploadCopies (avoids protect_after_copy torn snapshots)
 	if (found_clean) {
 		// Nothing to upload; SynchronizeBuffer's remaining work for a read.
 		if (is_texel_buffer) {
@@ -4127,19 +4325,23 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferPath(uint64_t vaddr, uint6
 		write_memo_fresh.id = id;
 		WriteMemoStore(vaddr, size, write_memo_fresh);
 		g_write_memo_stats.stores++;
+	} else if (wide_memo_keep && m_scheduler.CurrentTick() == wide_memo_fresh.tick) {
+		wide_memo_fresh.id = id;
+		WideWriteMemoStore(wide_memo_fresh);
+		g_write_memo_stats.stores++;
 	}
 	if (memo_on) {
 		// Kept: a range the cached path left CPU-clean, with no image over it. The epochs are read after the work above, so
 		// a CPU-dirty mark during it makes the entry stale at once.
 		ObtainMemoEntry fresh;
 		if (!image_over && !image_sync && ObtainMemoRegions(vaddr, size, fresh.region, fresh.regions, fresh.epochs) &&
+		    ReadBufferRegionEpochs(fresh.region, fresh.regions, fresh.buf_epochs) &&
 		    !m_memory_tracker.IsRegionCpuModified(vaddr, size)) {
-			fresh.vaddr        = vaddr;
-			fresh.size         = size;
-			fresh.buffer_epoch = DrawRepeat::g_buffer_registry_epoch.load(std::memory_order_acquire);
+			fresh.vaddr              = vaddr;
+			fresh.size               = size;
 			fresh.image_global_epoch = DrawRepeat::g_image_page_global_epoch.load(std::memory_order_acquire);
 			fresh.image_sum          = DrawRepeat::ImagePageEpochSum(vaddr, size);
-			fresh.id           = id;
+			fresh.id                 = id;
 			ObtainMemoStore(vaddr, size, fresh);
 			ObtainMemoStatsRef().stores++;
 		}
@@ -4237,12 +4439,13 @@ bool BdaMemoOn() {
 	return true; // the only path (walk ABBA 11.11 with the table-set first try: 20.01/20.05 -> 20.25/20.41 fps)
 }
 constexpr size_t kBdaMemoWays = 4;
-constexpr size_t kBdaMemoSets = 1024;
+constexpr size_t kBdaMemoSets = 2048;
 struct BdaMemoSet {
 	ObtainMemoEntry ways[kBdaMemoWays];
 	uint32_t        next_victim = 0;
+	uint32_t        last_hit    = 0;
 };
-BdaMemoSet g_bda_memo[kBdaMemoSets]; // GPU thread (16384 entries, 4-way set-associative)
+BdaMemoSet g_bda_memo[kBdaMemoSets]; // GPU thread (8192 entries, 4-way set-associative)
 void BdaMemoNote(bool bad) {
 	static uint64_t compared = 0, wrong = 0;
 	compared++;
@@ -4263,8 +4466,8 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBdaRangePath(uint64_t vaddr, uin
 	ObtainMemoEntry*       memo_slot = nullptr;
 	const ObtainMemoEntry* memo_hit  = nullptr;
 	if (bda_memo) {
-		memo_set = &g_bda_memo[ObtainMemoSetIndex(vaddr, size) & (kBdaMemoSets - 1u)];
-		const uint64_t reg_epoch = DrawRepeat::g_buffer_registry_epoch.load(std::memory_order_acquire);
+		memo_set         = &g_bda_memo[ObtainMemoSetIndex(vaddr, size) & (kBdaMemoSets - 1u)];
+		auto*  buf_table = g_buffer_region_epochs.load(std::memory_order_acquire);
 		size_t empty_way = kBdaMemoWays;
 		for (size_t w = 0; w < kBdaMemoWays; w++) {
 			auto& e = memo_set->ways[w];
@@ -4274,13 +4477,15 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBdaRangePath(uint64_t vaddr, uin
 			}
 			if (e.vaddr != vaddr || e.size != size) continue;
 			memo_slot = &e;
-			bool ok   = e.buffer_epoch == reg_epoch;
+			bool ok   = buf_table != nullptr;
+			for (uint32_t i = 0; i < e.regions && ok; i++) ok = buf_table[e.region + i].load(std::memory_order_acquire) == e.buf_epochs[i];
 			if (ok) {
 				auto* table = g_cpu_dirty_region_epochs.load(std::memory_order_acquire);
 				for (uint32_t i = 0; i < e.regions && ok; i++) ok = table[e.region + i].load(std::memory_order_acquire) == e.epochs[i];
 			}
 			if (ok && m_slot_buffers[e.id].IsInBounds(vaddr, size)) {
-				memo_hit = memo_slot;
+				memo_set->last_hit = static_cast<uint32_t>(w);
+				memo_hit           = memo_slot;
 				if (!BdaMemoCheck()) {
 					auto& buffer = m_slot_buffers[e.id];
 					TouchBuffer(buffer);
@@ -4290,9 +4495,13 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBdaRangePath(uint64_t vaddr, uin
 			break;
 		}
 		if (memo_slot == nullptr) {
-			memo_slot = empty_way < kBdaMemoWays
-			                ? &memo_set->ways[empty_way]
-			                : &memo_set->ways[memo_set->next_victim++ & (kBdaMemoWays - 1u)];
+			if (empty_way < kBdaMemoWays) {
+				memo_slot = &memo_set->ways[empty_way];
+			} else {
+				uint32_t v = memo_set->next_victim++ & (kBdaMemoWays - 1u);
+				if (v == memo_set->last_hit) v = memo_set->next_victim++ & (kBdaMemoWays - 1u);
+				memo_slot = &memo_set->ways[v];
+			}
 		}
 	}
 	if (IsBufferInvalid(id) || !m_slot_buffers[id].IsInBounds(vaddr, size)) {
@@ -4310,12 +4519,12 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBdaRangePath(uint64_t vaddr, uin
 		// Kept: the range left CPU-clean (epochs read after the sync, so a mark during it makes the entry stale at once).
 		ObtainMemoEntry fresh;
 		if (ObtainMemoRegions(vaddr, size, fresh.region, fresh.regions, fresh.epochs) &&
+		    ReadBufferRegionEpochs(fresh.region, fresh.regions, fresh.buf_epochs) &&
 		    !m_memory_tracker.IsRegionCpuModified(vaddr, size)) {
-			fresh.vaddr        = vaddr;
-			fresh.size         = size;
-			fresh.buffer_epoch = DrawRepeat::g_buffer_registry_epoch.load(std::memory_order_acquire);
-			fresh.id           = id;
-			*memo_slot         = fresh;
+			fresh.vaddr = vaddr;
+			fresh.size  = size;
+			fresh.id    = id;
+			*memo_slot  = fresh;
 		} else {
 			memo_slot->regions = 0;
 		}
@@ -4483,7 +4692,7 @@ void BufferCache::GpuDirtySubtract(uint64_t vaddr, uint64_t size) {
 
 bool BufferCache::HasPendingReadbackSlow(uint64_t vaddr, uint64_t size) const {
 	return std::ranges::any_of(m_eager_readbacks, [&](const EagerReadback& entry) {
-		return vaddr < entry.end && entry.start < vaddr + size;
+		return !entry.done->load(std::memory_order_acquire) && EagerEntryOverlaps(entry, vaddr, vaddr + size);
 	});
 }
 
@@ -4494,10 +4703,29 @@ bool BufferCache::WaitPendingReadbacks(uint64_t vaddr, uint64_t size) {
 	if (m_eager_readbacks.empty() || vaddr >= m_eager_max_end || vaddr + size <= m_eager_min_start) {
 		return direct();
 	}
-	const bool pending = std::ranges::any_of(m_eager_readbacks, [&](const EagerReadback& entry) {
-		return vaddr < entry.end && entry.start < vaddr + size;
-	});
-	if (!pending) {
+	bool window_hit = false;
+	bool bytes_hit  = false;
+	for (const auto& entry: m_eager_readbacks) {
+		if (!(vaddr < entry.end && entry.start < vaddr + size)) continue;
+		window_hit = true;
+		if (EagerEntryOverlaps(entry, vaddr, vaddr + size)) {
+			bytes_hit = true;
+			break;
+		}
+	}
+	if (Common::EnvRead::PerfLines() && window_hit) {
+		static std::atomic<uint64_t> s_waits {0}, s_skips {0};
+		(bytes_hit ? s_waits : s_skips).fetch_add(1, std::memory_order_relaxed);
+		static std::chrono::steady_clock::time_point s_last = std::chrono::steady_clock::now();
+		const auto now = std::chrono::steady_clock::now();
+		if (now - s_last >= std::chrono::seconds(5)) {
+			s_last = now;
+			std::fprintf(stderr, "PERF eager_pending_read waits=%llu false_share_skips=%llu\n",
+			             static_cast<unsigned long long>(s_waits.exchange(0, std::memory_order_relaxed)),
+			             static_cast<unsigned long long>(s_skips.exchange(0, std::memory_order_relaxed)));
+		}
+	}
+	if (!bytes_hit) {
 		return direct();
 	}
 	static std::atomic_uint logged {0};
@@ -4628,7 +4856,7 @@ void BufferCache::ApplyEagerReadbacks(uint64_t vaddr, uint64_t size, bool wait) 
 	if (size != 0 && (vaddr >= m_eager_max_end || vaddr + size <= m_eager_min_start)) return;
 	for (size_t i = 0; i < m_eager_readbacks.size();) {
 		auto& entry = m_eager_readbacks[i];
-		if (size != 0 && !(vaddr < entry.end && entry.start < vaddr + size)) {
+		if (size != 0 && !EagerEntryOverlaps(entry, vaddr, vaddr + size)) {
 			++i;
 			continue;
 		}
@@ -5744,11 +5972,6 @@ void BufferCache::ClearDeviceTablesOnce() {
 
 void BufferCache::SynchronizeBuffersInRange(uint64_t vaddr, uint64_t size, BufferSyncStats* stats) {
 	const auto end = vaddr + size;
-	// The buffer before the first one starting after vaddr can still overlap the range.
-	auto it = m_buffers.upper_bound(vaddr);
-	if (it != m_buffers.begin()) {
-		--it;
-	}
 	const auto sync_piece = [&](Buffer& buffer, uint64_t start, uint64_t finish) {
 		uint64_t uploaded = 0;
 		(void)SynchronizeBuffer(buffer, start, finish - start, false, false,
@@ -5761,6 +5984,65 @@ void BufferCache::SynchronizeBuffersInRange(uint64_t vaddr, uint64_t size, Buffe
 			}
 		}
 	};
+	static auto& dirty_filter_sw = Common::LiveSwitch::Find("perf_bda_dirty_filter", 1);
+	if (dirty_filter_sw.load(std::memory_order_relaxed) != 0) {
+		thread_local std::vector<std::pair<uint64_t, uint64_t>> dirty_runs;
+		dirty_runs.clear();
+		m_memory_tracker.ForEachCpuDirtySubrange(vaddr, size, [&](uint64_t d_addr, uint64_t d_bytes) {
+			const uint64_t ds = std::max(d_addr, vaddr);
+			const uint64_t de = std::min(d_addr + d_bytes, end);
+			if (ds >= de) return;
+			if (!dirty_runs.empty() && dirty_runs.back().second >= ds) {
+				dirty_runs.back().second = std::max(dirty_runs.back().second, de);
+			} else {
+				dirty_runs.emplace_back(ds, de);
+			}
+		});
+		if (dirty_runs.empty()) return;
+		auto it = m_buffers.upper_bound(dirty_runs.front().first);
+		if (it != m_buffers.begin()) {
+			--it;
+		}
+		size_t         r       = 0;
+		const uint64_t max_end = dirty_runs.back().second;
+		while (it != m_buffers.end() && it->first < max_end) {
+			auto&          buffer  = m_slot_buffers[it->second];
+			const uint64_t b_start = buffer.CpuAddress();
+			const uint64_t b_end   = b_start + buffer.Size();
+			while (r < dirty_runs.size() && dirty_runs[r].second <= b_start) {
+				++r;
+			}
+			if (r >= dirty_runs.size()) break;
+			if (b_end <= dirty_runs[r].first) {
+				auto next_it = m_buffers.upper_bound(dirty_runs[r].first);
+				if (next_it != m_buffers.begin()) {
+					auto prev_it = std::prev(next_it);
+					if (prev_it->first > it->first) {
+						it = prev_it;
+						continue;
+					}
+				}
+				it = next_it;
+				continue;
+			}
+			const uint64_t s_start = std::max(b_start, dirty_runs[r].first);
+			size_t         r_end   = r;
+			while (r_end + 1 < dirty_runs.size() && dirty_runs[r_end + 1].first < b_end) {
+				++r_end;
+			}
+			const uint64_t s_end = std::min(b_end, dirty_runs[r_end].second);
+			if (s_start < s_end) {
+				sync_piece(buffer, s_start, s_end);
+			}
+			++it;
+		}
+		return;
+	}
+	// The buffer before the first one starting after vaddr can still overlap the range.
+	auto it = m_buffers.upper_bound(vaddr);
+	if (it != m_buffers.begin()) {
+		--it;
+	}
 	for (; it != m_buffers.end() && it->first < end; ++it) {
 		auto&      buffer = m_slot_buffers[it->second];
 		const auto start  = std::max(buffer.CpuAddress(), vaddr);

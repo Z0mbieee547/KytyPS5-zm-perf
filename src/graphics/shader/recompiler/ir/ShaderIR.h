@@ -1162,19 +1162,31 @@ struct ResourcePlan {
 		// the null formatted share on the resolve thread: per buffer, 1 = a null formatted V#
 		// that takes the binding's last live specialization, 2 = a live one that sets it. The worker neither reads
 		// nor writes the shared state (it is order-dependent); ApplyNullFormattedShare does it in order.
-		std::vector<uint8_t>                 null_share_kinds;
+		struct NullShareEntry {
+			uint32_t index  = 0;
+			uint32_t kind   = 0;
+			uint64_t packed = 0;
+			bool     operator==(const NullShareEntry&) const = default;
+		};
+		std::vector<NullShareEntry>          null_share_kinds;
 	};
 	mutable std::array<Scratch, ResourceScratchSlots> scratch;
 	[[nodiscard]] Scratch& ThreadScratch() const { return scratch[t_resource_scratch_slot]; }
 	// The null formatted share: last live {format, swizzle} of each formatted buffer binding, shared by every
 	// thread that materializes this plan (execution and resolve threads); {0, 0} = no live V# seen yet.
 	struct NullFormattedLive {
-		std::mutex                           mutex;
-		std::vector<std::array<uint32_t, 2>> live;
+		std::mutex                               mutex;
+		std::vector<std::array<uint32_t, 2>>     live;
+		// Lock-free mirror of `live`: each entry packs `(uint64_t(swizzle) << 32) | format`.
+		// Allocated once under `mutex` to `program.info.buffers.size()` and published with release semantics.
+		std::unique_ptr<std::atomic<uint64_t>[]> live_atomic_storage;
+		std::atomic<std::atomic<uint64_t>*>      live_atomic {nullptr};
+		size_t                                   live_atomic_size {0};
+		std::atomic<uint32_t>                    unchecked_journal {0};
 		// The null share journal: the journal's last live values ({0, 0}: none; empty: no record of the program),
 		// and per binding whether this session has had a live V# of it (its first is checked against the journal).
-		std::vector<std::array<uint32_t, 2>> journal;
-		std::vector<uint8_t>                 journal_checked;
+		std::vector<std::array<uint32_t, 2>>     journal;
+		std::vector<uint8_t>                     journal_checked;
 	};
 	std::shared_ptr<NullFormattedLive> null_formatted_live = std::make_shared<NullFormattedLive>();
 };

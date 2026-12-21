@@ -734,6 +734,7 @@ void BindlessTable::MarkInDraw(Heap& heap) {
 		heap.in_draw++;
 		heap.in_draw_plan = m_plan_serial;
 		m_draw_heaps.push_back(&heap);
+		m_has_pending_commit_work.store(true, std::memory_order_release);
 		m_plan_heap_pushes++;
 	}
 }
@@ -795,6 +796,10 @@ void BindlessTable::MarkDrawHeapsCommitted(uint64_t tick, size_t heaps_end, size
 			free_slots(slots);
 		}
 	}
+	const bool still_pending = !m_draw_heaps.empty() || !m_draw_tables.empty() ||
+	                           m_table_retiring_committed < m_table_retiring.size() ||
+	                           !m_table_slots_dropped.empty();
+	m_has_pending_commit_work.store(still_pending, std::memory_order_release);
 }
 
 uint32_t BindlessTable::LargestFreeRange() const {
@@ -1234,7 +1239,10 @@ void BindlessTable::RemapTableSlot(uint32_t binding, uint32_t slot, ImageId imag
 	m_table_image_slots[ImageKey(image)].emplace_back(binding, slot);
 	m_table_stats.remapped++;
 	m_table_slot_epoch++; // every table that holds the slot lists its images again
-	for (auto* owner: info.owners) owner->images_dirty = true; // the slot journal: only those
+	for (auto* owner: info.owners) {
+		owner->images_dirty    = true;
+		owner->images_remapped = true;
+	} // the slot journal: only those
 }
 
 void BindlessTable::DropTableSlot(uint32_t binding, uint32_t slot) {
@@ -1276,6 +1284,7 @@ void BindlessTable::DropTableSlot(uint32_t binding, uint32_t slot) {
 		WriteSlot(binding, slot, placeholder, vk::ImageLayout::eShaderReadOnlyOptimal);
 	}
 	m_table_slots_dropped.push_back({binding, slot, m_scheduler != nullptr ? m_scheduler->CurrentTick() : 0u});
+	m_has_pending_commit_work.store(true, std::memory_order_release);
 	m_table_generation++;
 	m_table_slot_epoch++;
 }
@@ -1336,6 +1345,7 @@ void BindlessTable::MarkTableInDraw(Table& table) {
 		table.in_draw++;
 		table.in_draw_plan = m_plan_serial;
 		m_draw_tables.push_back(&table);
+		m_has_pending_commit_work.store(true, std::memory_order_release);
 		m_plan_table_pushes++;
 	}
 }
@@ -1376,6 +1386,7 @@ void BindlessTable::RetireTableRange(uint32_t start, uint32_t length, uint64_t t
 	if (start == 0 || length == 0) return;
 	// Its final tick is set by the next MarkDrawHeapsCommitted (a draw being prepared may read it).
 	m_table_retiring.push_back({start, length, tick, m_plan_serial});
+	m_has_pending_commit_work.store(true, std::memory_order_release);
 }
 
 void BindlessTable::ReclaimTableRanges() {
@@ -1535,6 +1546,31 @@ void BindlessTable::UpdateTableOwners(Table& table, std::span<const std::pair<ui
 		}
 	}
 	table.images_dirty = true;
+}
+
+void BindlessTable::AttachTableSlot(Table& table, uint32_t slot, uint32_t generation) {
+	if (!m_slot_owners_on) return;
+	auto& infos = m_table_slot_info[table.view.binding];
+	if (slot >= infos.size()) return;
+	auto& info = infos[slot];
+	if (!info.live || info.generation != generation) return;
+	if (std::find(info.owners.begin(), info.owners.end(), &table) == info.owners.end()) {
+		info.owners.push_back(&table);
+		if (info.fast_listed && table.fast_list) {
+			table.fast_slots.emplace_back(slot, info.generation);
+			m_table_stats.fast_listed++;
+		}
+	}
+}
+
+void BindlessTable::DetachTableSlot(Table& table, uint32_t slot, uint32_t generation) {
+	if (!m_slot_owners_on) return;
+	auto& infos = m_table_slot_info[table.view.binding];
+	if (slot >= infos.size()) return;
+	auto& info = infos[slot];
+	if (!info.live || info.generation != generation) return;
+	std::erase(info.owners, &table);
+	LeaveFastSlot(table, info);
 }
 
 void BindlessTable::DetachTable(Table& table) {

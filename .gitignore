@@ -15,3 +15,7 @@ tools/ghidra-yotei.ps1
 *.profraw
 *.dmp
 *.log
+
+# AMD FidelityFX SDK signed runtime DLLs (downloaded via Get-AMD-FSR.cmd)
+fsr/
+

@@ -180,6 +180,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 		address_info.buffer = m_buffer;
 		m_device_address    = graphics.device.getBufferAddress(address_info);
 		EXIT_IF(m_device_address == 0);
+		GpuCheckpoints::NoteBufferAddress(m_device_address, m_size, m_cpu_address);
 	}
 
 	VkMemoryPropertyFlags properties = 0;
@@ -273,6 +274,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, GuestDirec
 		view_address.buffer = m_buffer;
 		m_device_address    = graphics.device.getBufferAddress(view_address);
 		EXIT_IF(m_device_address == 0);
+		GpuCheckpoints::NoteBufferAddress(m_device_address, m_size, m_cpu_address);
 		m_coherent = true;
 		return;
 	}
@@ -303,10 +305,12 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, GuestDirec
 	address_info.buffer = m_buffer;
 	m_device_address    = graphics.device.getBufferAddress(address_info);
 	EXIT_IF(m_device_address == 0);
+	GpuCheckpoints::NoteBufferAddress(m_device_address, m_size, m_cpu_address);
 	m_coherent = true;
 }
 
 Buffer::~Buffer() {
+	if (m_device_address != 0) GpuCheckpoints::NoteBufferDestroyed(m_device_address);
 	if (m_direct_memory != nullptr) {
 		CommandRecorder::DrainBeforeDestroy(); // (as below)
 		m_graphics->device.destroyBuffer(m_buffer, nullptr);

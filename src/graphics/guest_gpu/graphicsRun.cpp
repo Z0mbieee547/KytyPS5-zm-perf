@@ -17,6 +17,7 @@
 #include "common/logging/log.h"
 #include "common/onceValue.h"
 #include "common/profiler.h"
+#include "common/liveControl.h"
 #include "common/startupTrace.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
@@ -916,6 +917,7 @@ void GuestGpu::BecomeRendererOwner() {
 	Common::SlowFrame::t_exec = true; // KYTY_TRACE_SLOW_FRAMES
 	PerfSamplerStartForCurrentThread();
 	Common::StartupTrace::NoteGpuThread(); // KYTY_TRACE_STARTUP: its CPU time per second
+	Common::LiveControl::RegisterRenderThread();
 }
 
 void GuestGpu::RunCommands() {

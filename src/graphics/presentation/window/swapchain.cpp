@@ -1,3 +1,5 @@
+#include "common/liveControl.h"
+#include "common/shaderBench.h" // KYTY_TRACE_SHADER_BENCH (diagnostic)
 #include "common/slowFrame.h" // KYTY_TRACE_SLOW_FRAMES (diagnostic)
 #include "common/assert.h"
 #include "common/common.h"
@@ -25,6 +27,7 @@
 #include "graphics/presentation/renderDoc.h"
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/streamlineDlss.h"
+#include "graphics/presentation/fsrFrameGen.h"
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window/windowInternal.h"
 
@@ -340,6 +343,23 @@ private:
 	vk::Sampler                    m_overlay_sampler     = nullptr;
 	uint32_t                       m_image_index         = static_cast<uint32_t>(-1);
 	uint32_t                       m_frame_index         = 0;
+#ifdef VK_NV_LOW_LATENCY_2_EXTENSION_NAME
+	bool                           m_reflex_active       = false;
+	uint64_t                       m_reflex_present_id   = 0;
+	vk::Semaphore                  m_reflex_semaphore    = nullptr;
+	PFN_vkSetLatencySleepModeNV    m_pfn_set_sleep_mode  = nullptr;
+	PFN_vkLatencySleepNV           m_pfn_latency_sleep   = nullptr;
+	PFN_vkSetLatencyMarkerNV       m_pfn_set_marker      = nullptr;
+
+	void SetReflexMarker(VkLatencyMarkerNV marker) const {
+		if (!m_reflex_active || m_pfn_set_marker == nullptr || m_reflex_present_id == 0) return;
+		VkSetLatencyMarkerInfoNV info {};
+		info.sType     = VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV;
+		info.presentID = m_reflex_present_id;
+		info.marker    = marker;
+		m_pfn_set_marker(static_cast<VkDevice>(m_window.graphic_ctx.device), static_cast<VkSwapchainKHR>(m_handle), &info);
+	}
+#endif
 };
 
 struct Presenter::Impl {
@@ -511,14 +531,67 @@ void Swapchain::Create() {
 		create_info.presentMode = vk::PresentModeKHR::eFifo;
 	}
 	create_info.clipped = VK_TRUE;
-	RequireVulkanSuccess(graphics.device.createSwapchainKHR(&create_info, nullptr, &m_handle),
-	                     "vkCreateSwapchainKHR");
+#ifdef VK_NV_LOW_LATENCY_2_EXTENSION_NAME
+	int reflex_mode = 0; // 0=off, 1=on, 2=boost
+	if (!StreamlineDlss::FgRequested()) {
+		const char* rfx = std::getenv("KYTY_NVIDIA_REFLEX");
+		if (rfx != nullptr) {
+			if (std::strcmp(rfx, "boost") == 0 || std::strcmp(rfx, "2") == 0) reflex_mode = 2;
+			else if (std::strcmp(rfx, "on") == 0 || std::strcmp(rfx, "1") == 0) reflex_mode = 1;
+		}
+	}
+	VkSwapchainLatencyCreateInfoNV latency_ci {};
+	if (reflex_mode > 0) {
+		m_pfn_set_sleep_mode = reinterpret_cast<PFN_vkSetLatencySleepModeNV>(
+		    graphics.device.getProcAddr("vkSetLatencySleepModeNV"));
+		m_pfn_latency_sleep = reinterpret_cast<PFN_vkLatencySleepNV>(
+		    graphics.device.getProcAddr("vkLatencySleepNV"));
+		m_pfn_set_marker = reinterpret_cast<PFN_vkSetLatencyMarkerNV>(
+		    graphics.device.getProcAddr("vkSetLatencyMarkerNV"));
+		if (m_pfn_set_sleep_mode != nullptr && m_pfn_latency_sleep != nullptr && m_pfn_set_marker != nullptr) {
+			latency_ci.sType             = VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV;
+			latency_ci.pNext             = create_info.pNext;
+			latency_ci.latencyModeEnable = VK_TRUE;
+			create_info.pNext            = &latency_ci;
+		} else {
+			reflex_mode = 0;
+		}
+	}
+#endif
+	if (!FsrFrameGen::CreateSwapchain(graphics, create_info, &m_handle)) {
+		RequireVulkanSuccess(graphics.device.createSwapchainKHR(&create_info, nullptr, &m_handle),
+		                     "vkCreateSwapchainKHR");
+	}
 	EXIT_IF(m_handle == nullptr);
 	LOGF("Vulkan presentation: %s\n", m_hdr_active ? "HDR10 (PQ)" : "SDR");
+#ifdef VK_NV_LOW_LATENCY_2_EXTENSION_NAME
+	if (reflex_mode > 0) {
+		vk::SemaphoreTypeCreateInfo tl {};
+		tl.semaphoreType = vk::SemaphoreType::eTimeline;
+		tl.initialValue  = 0;
+		vk::SemaphoreCreateInfo sci {};
+		sci.pNext = &tl;
+		if (graphics.device.createSemaphore(&sci, nullptr, &m_reflex_semaphore) == vk::Result::eSuccess) {
+			VkLatencySleepModeInfoNV mode_info {};
+			mode_info.sType           = VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV;
+			mode_info.lowLatencyMode  = VK_TRUE;
+			mode_info.lowLatencyBoost = (reflex_mode == 2) ? VK_TRUE : VK_FALSE;
+			if (m_pfn_set_sleep_mode(static_cast<VkDevice>(graphics.device),
+			                         static_cast<VkSwapchainKHR>(m_handle), &mode_info) == VK_SUCCESS) {
+				m_reflex_active     = true;
+				m_reflex_present_id = 0;
+				LOGF("NVIDIA Reflex (VK_NV_low_latency2): active (mode=%s)\n", reflex_mode == 2 ? "On+Boost" : "On");
+			} else {
+				graphics.device.destroySemaphore(m_reflex_semaphore, nullptr);
+				m_reflex_semaphore = nullptr;
+			}
+		}
+	}
+#endif
 
 	m_images = EnumerateVulkan<vk::Image>(
 	    "vkGetSwapchainImagesKHR", [&](uint32_t* count, vk::Image* images) {
-		    return graphics.device.getSwapchainImagesKHR(m_handle, count, images);
+		    return FsrFrameGen::Active() ? FsrFrameGen::GetSwapchainImages(graphics.device, m_handle, count, images) : graphics.device.getSwapchainImagesKHR(m_handle, count, images);
 	    });
 	EXIT_NOT_IMPLEMENTED(m_images.empty());
 
@@ -600,8 +673,20 @@ void Swapchain::Destroy() {
 			graphics.device.destroyImageView(view, nullptr);
 		}
 	}
+#ifdef VK_NV_LOW_LATENCY_2_EXTENSION_NAME
+	if (m_reflex_semaphore != nullptr) {
+		graphics.device.destroySemaphore(m_reflex_semaphore, nullptr);
+		m_reflex_semaphore = nullptr;
+	}
+	m_reflex_active     = false;
+	m_reflex_present_id = 0;
+#endif
 	if (m_handle != nullptr) {
-		graphics.device.destroySwapchainKHR(m_handle, nullptr);
+		if (FsrFrameGen::Active()) {
+			FsrFrameGen::DestroySwapchain(graphics, m_handle);
+		} else {
+			graphics.device.destroySwapchainKHR(m_handle, nullptr);
+		}
 	}
 
 	m_handle        = nullptr;
@@ -643,11 +728,33 @@ Swapchain::Status Swapchain::AcquireNextImage(CommandScheduler& scheduler) {
 	EXIT_IF(m_handle == nullptr || m_frame_index >= m_image_acquired.size());
 	// Repeated frames can wrap the semaphore ring without acquiring a new source frame.
 	// Wait for the submission that consumed this slot before signaling it again.
+#ifdef VK_NV_LOW_LATENCY_2_EXTENSION_NAME
+	if (m_reflex_active && m_pfn_latency_sleep != nullptr && m_reflex_semaphore != nullptr) {
+		const uint64_t next_id = ++m_reflex_present_id;
+		VkLatencySleepInfoNV sleep_info {};
+		sleep_info.sType           = VK_STRUCTURE_TYPE_LATENCY_SLEEP_INFO_NV;
+		sleep_info.signalSemaphore = static_cast<VkSemaphore>(m_reflex_semaphore);
+		sleep_info.value           = next_id;
+		if (m_pfn_latency_sleep(static_cast<VkDevice>(m_window.graphic_ctx.device),
+		                        static_cast<VkSwapchainKHR>(m_handle), &sleep_info) == VK_SUCCESS) {
+			vk::SemaphoreWaitInfo wi {};
+			wi.semaphoreCount = 1;
+			wi.pSemaphores    = &m_reflex_semaphore;
+			wi.pValues        = &next_id;
+			(void)m_window.graphic_ctx.device.waitSemaphores(&wi, 2000000000ULL);
+		}
+		SetReflexMarker(VK_LATENCY_MARKER_SIMULATION_START_NV);
+	}
+#endif
 	scheduler.Wait(m_image_acquired_ticks[m_frame_index]);
 	m_image_index     = static_cast<uint32_t>(-1);
-	const auto result = m_window.graphic_ctx.device.acquireNextImageKHR(
-	    m_handle, std::numeric_limits<uint64_t>::max(), m_image_acquired[m_frame_index], nullptr,
-	    &m_image_index);
+	const auto result = FsrFrameGen::Active()
+	                        ? FsrFrameGen::AcquireNextImage(m_window.graphic_ctx.device, m_handle,
+	                                                        std::numeric_limits<uint64_t>::max(),
+	                                                        m_image_acquired[m_frame_index], nullptr, &m_image_index)
+	                        : m_window.graphic_ctx.device.acquireNextImageKHR(
+	                              m_handle, std::numeric_limits<uint64_t>::max(), m_image_acquired[m_frame_index], nullptr,
+	                              &m_image_index);
 	switch (result) {
 		case vk::Result::eSuccess: break;
 		case vk::Result::eSuboptimalKHR:
@@ -981,6 +1088,9 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 		hudless.height = m_extent.height;
 		StreamlineDlss::TagFrameForPresent(vk_command, hudless, m_extent);
 	}
+	if (FsrFrameGen::Active()) {
+		FsrFrameGen::OnBeforePresent(vk_command, m_images[m_image_index], m_format, m_extent, m_hdr_active);
+	}
 }
 
 uint64_t Swapchain::Submit(CommandScheduler& scheduler) {
@@ -988,7 +1098,14 @@ uint64_t Swapchain::Submit(CommandScheduler& scheduler) {
 	SubmitInfo submit;
 	submit.AddWait(m_image_acquired[m_frame_index], 1, vk::PipelineStageFlagBits::eTransfer);
 	submit.AddSignal(m_render_complete[m_image_index]);
+#ifdef VK_NV_LOW_LATENCY_2_EXTENSION_NAME
+	SetReflexMarker(VK_LATENCY_MARKER_SIMULATION_END_NV);
+	SetReflexMarker(VK_LATENCY_MARKER_RENDERSUBMIT_START_NV);
+#endif
 	const auto tick                       = scheduler.Submit(submit);
+#ifdef VK_NV_LOW_LATENCY_2_EXTENSION_NAME
+	SetReflexMarker(VK_LATENCY_MARKER_RENDERSUBMIT_END_NV);
+#endif
 	m_image_acquired_ticks[m_frame_index] = tick;
 	return tick;
 }
@@ -1004,12 +1121,21 @@ Swapchain::Status Swapchain::Present() {
 	present.pWaitSemaphores    = &ready;
 	present.waitSemaphoreCount = 1;
 
+#ifdef VK_NV_LOW_LATENCY_2_EXTENSION_NAME
+	SetReflexMarker(VK_LATENCY_MARKER_PRESENT_START_NV);
+#endif
 	vk::Result result;
-	{
+	if (FsrFrameGen::Active()) {
+		CommandRecorder::SyncQueue();
+		result = FsrFrameGen::QueuePresent(m_window.graphic_ctx.queue, &present);
+	} else {
 		CommandRecorder::SyncQueue(); // before the queue lock
 		QueueLockGuard lock(m_window.graphic_ctx.queue_mutex, "swapchain.cpp:1019");
 		result = m_window.graphic_ctx.queue.presentKHR(&present);
 	}
+#ifdef VK_NV_LOW_LATENCY_2_EXTENSION_NAME
+	SetReflexMarker(VK_LATENCY_MARKER_PRESENT_END_NV);
+#endif
 	if ((result == vk::Result::eSuccess || result == vk::Result::eSuboptimalKHR) && StreamlineDlss::FgActive()) {
 		StreamlineDlss::OnAfterPresent();
 	}
@@ -1213,6 +1339,8 @@ static void TraceFrameTime(uint32_t frame) {
 		std::fprintf(stderr, "PGO_PROFILE_WRITTEN frame=%u result=%d\n", frame, result);
 	}
 #endif
+	Common::ShaderBench::OnFrame(frame); // KYTY_TRACE_SHADER_BENCH
+	Common::LiveControl::NotePresent();
 	static const bool on = [] {
 		const char* value = std::getenv("KYTY_TRACE_FRAMETIME");
 		return value != nullptr && value[0] == '1';

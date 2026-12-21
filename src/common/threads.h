@@ -46,6 +46,7 @@ public:
 	static void RaiseCurrentPriority();
 	static void PinCurrent(int logical_cpu);
 	static bool PinCurrentThreadToEfficiencyCpus();
+	static bool PinCurrentThreadToPreferredGuestCpus();
 	// Keeps the threads of the process that pick no processors themselves off the physical cores
 	// of `logical_cpus` (and their SMT siblings), for threads pinned there, when at least
 	// `min_other_cores` other physical cores remain. Returns what was done.

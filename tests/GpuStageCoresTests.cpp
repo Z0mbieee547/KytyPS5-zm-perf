@@ -73,6 +73,49 @@ void TestSmallProcessors() {
   Check(Common::ChooseGpuStageCpus({}) == std::array<int, 4>{-1, -1, -1, -1}, "no information: pinned");
 }
 
+void TestCrossCpuSchedulingPlans() {
+  // 1. Intel Core Ultra 7 270K Plus (8P + 16E, no HT; P-cores at 0,1,10,11,12,13,22,23)
+  std::vector<LogicalCpu> arrow;
+  const int p_ids[] = {0, 1, 10, 11, 12, 13, 22, 23};
+  for (int i = 0; i < 24; ++i) {
+    bool is_p = std::find(std::begin(p_ids), std::end(p_ids), i) != std::end(p_ids);
+    arrow.push_back({i, static_cast<uint32_t>(i), static_cast<uint8_t>(is_p ? 1 : 0), 0, 36u << 20u});
+  }
+  const auto p_plan = Common::BuildCpuSchedulingPlan(arrow, Common::CpuSchedulingMode::Auto);
+  Check(p_plan.resolved == Common::CpuSchedulingMode::IntelPCore, "270K Plus Auto resolves to IntelPCore");
+  Check(p_plan.gpu_stage_cpus == std::array<int, 4>{1, 11, 12, 10}, "270K Plus GPU stages on P-cores");
+  Check(p_plan.extra_helper_cpus == std::array<int, 3>{2, 3, 4}, "270K Plus helpers on E-cores (not P-core 0)");
+  Check(p_plan.guest_main_cpus == std::vector<int>{0, 13, 22, 23}, "270K Plus Guest Main on 4 remaining P-cores");
+  Check(p_plan.background_cpus.size() == 16u, "270K Plus background shader compiles on 16 E-cores");
+
+  // 2. AMD Ryzen 9 9950X3D (CCD0 = 8c/16t 96MB V-Cache, CCD1 = 8c/16t 32MB)
+  std::vector<LogicalCpu> x3d;
+  AddCores(x3d, 0, 0, 8, 2, 0, 0, 96u << 20u);
+  AddCores(x3d, 16, 8, 8, 2, 0, 1, 32u << 20u);
+  const auto x_plan = Common::BuildCpuSchedulingPlan(x3d, Common::CpuSchedulingMode::Auto);
+  Check(x_plan.resolved == Common::CpuSchedulingMode::AmdX3dVCache, "9950X3D Auto resolves to AmdX3dVCache");
+  Check(x_plan.gpu_stage_cpus == std::array<int, 4>{2, 6, 8, 4}, "9950X3D GPU stages on V-Cache CCD0");
+  Check(x_plan.extra_helper_cpus == std::array<int, 3>{16, 18, 20}, "9950X3D helpers on non-V-Cache CCD1");
+  Check(x_plan.guest_main_cpus.size() == 8u && x_plan.guest_main_cpus.front() == 0 && x_plan.guest_main_cpus.back() == 15,
+        "9950X3D Guest Main stays on remaining V-Cache CCD0 threads");
+  Check(x_plan.background_cpus.size() == 16u && x_plan.background_cpus.front() == 16,
+        "9950X3D background shader compiles on CCD1");
+
+  // 3. AMD 9800X3D (single CCD) resolves to Auto (symmetric stock)
+  std::vector<LogicalCpu> single_x3d;
+  AddCores(single_x3d, 0, 0, 8, 2, 0, 0, 96u << 20u);
+  const auto s_plan = Common::BuildCpuSchedulingPlan(single_x3d, Common::CpuSchedulingMode::Auto);
+  Check(s_plan.resolved == Common::CpuSchedulingMode::Auto, "9800X3D Auto stays symmetric stock");
+  Check(s_plan.guest_main_cpus.empty(), "9800X3D does not restrict Guest Main");
+
+  // 4. Off mode disables all pinning
+  const auto off_plan = Common::BuildCpuSchedulingPlan(arrow, Common::CpuSchedulingMode::Off);
+  Check(off_plan.resolved == Common::CpuSchedulingMode::Off, "Off mode resolves to Off");
+  Check(off_plan.gpu_stage_cpus == std::array<int, 4>{-1, -1, -1, -1}, "Off disables GPU stage pinning");
+  Check(off_plan.extra_helper_cpus == std::array<int, 3>{-1, -1, -1}, "Off disables helper pinning");
+  Check(off_plan.guest_main_cpus.empty() && off_plan.background_cpus.empty(), "Off leaves all sets empty");
+}
+
 } // namespace
 
 int main() {
@@ -80,6 +123,7 @@ int main() {
   TestTwoCcdsPicksTheLargerCache();
   TestIntelHybridUsesPerformanceCores();
   TestSmallProcessors();
+  TestCrossCpuSchedulingPlans();
   std::printf("GpuStageCoresTests: ok\n");
   return 0;
 }

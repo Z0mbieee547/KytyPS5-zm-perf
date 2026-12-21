@@ -496,6 +496,7 @@ void TextureCache::DeleteImage(ImageId id) {
 		    metadata->second.type == MetaDataInfo::Type::HTile) {
 			// A later binding may have reused this address for another metadata type.
 			m_surface_metas.erase(metadata);
+			BumpMetaEpoch();
 		}
 	}
 	UnregisterImage(id);
@@ -2440,7 +2441,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		auto& image         = m_slot_images[id];
 		image.info.metadata = desc.info.metadata;
 		// Native color metadata must not retain a reused HTile/CMask/FMask clear flag.
-		m_surface_metas.erase(range.address);
+		if (m_surface_metas.erase(range.address) != 0) BumpMetaEpoch();
 		if (range.size == 0 || desc.info.resources.levels != 1) {
 			if (range.size != 0) Common::WorkaroundHits::Note(Common::WorkaroundHits::Hit::DccLevels); // KYTY_TRACE_PERF
 			return;
@@ -3492,7 +3493,10 @@ vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc) 
 		if (SharedImageMemoryMode() >= 3u) ProbeSharedImageRead(id, 2u);
 		SyncSharedImageMemory(id, 2u);
 	} else {
-		SyncExtentAliases(id);
+		image.alias_free_epoch = 0;
+		if (!SyncExtentAliases(id)) {
+			image.alias_free_epoch = 1u + ImagePageEpochAt(image.info.data.address);
+		}
 	}
 	image.MarkGpuModified();
 	image.usage.render_target = true;
@@ -3501,6 +3505,86 @@ vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc) 
 	CommitGpuWrite(image);
 	ArmWrittenImage(image);
 	return image.FindView(desc.view_info);
+}
+
+bool TextureCache::VerifyRepeatRenderTargets(std::span<const RepeatColorCheck> colors,
+                                             const RepeatDepthCheck* depth) {
+	std::shared_lock lock {m_lock};
+	const uint32_t   shared_mode = SharedImageMemoryMode();
+	const uint32_t   owner_mode  = ImageMemoryOwnerMode();
+	const bool       alias_on    = shared_mode == 0u && AliasSyncEnabled();
+	constexpr auto   color_access = vk::AccessFlagBits2::eColorAttachmentRead |
+	                                vk::AccessFlagBits2::eColorAttachmentWrite;
+	for (const auto& c: colors) {
+		const auto* image = m_slot_images.try_get(c.id);
+		if (image == nullptr || !image->registered || image->depth_id || image->binding.needs_rebind) return false;
+		if (image->backing.samples != c.samples || !image->usage.render_target) return false;
+		if (!image->IsGpuModified() || image->buffer_sync_serial == image->content_serial || image->read_armed) {
+			return false;
+		}
+		if (image->IsBufferModified() || image->IsCpuDirty() || image->IsMaybeCpuDirty()) return false;
+		if (image->track_addr != image->info.data.address || image->track_addr_end != image->info.data.End()) {
+			return false;
+		}
+		if (image->lru_touch_tick != m_gc_tick) return false;
+		const auto& info   = image->info;
+		const auto  texels = static_cast<uint64_t>(info.extent.width) * info.extent.height *
+		                     info.extent.depth * info.resources.layers;
+		if (!info.data.Empty() && (info.IsTiled() ? m_readback_tiled_images && texels <= SmallTiledReadbackTexels
+		                                          : m_readback_linear_images)) {
+			return false;
+		}
+		if (shared_mode != 0u) {
+			if (SharedImagePlain(*image) && !SharedImageAlone(*image)) return false;
+		} else if (alias_on && !AliasSyncSkipsImage(*image) &&
+		           image->alias_free_epoch != 1u + ImagePageEpochAt(info.data.address)) {
+			return false;
+		}
+		if (owner_mode != 0u &&
+		    (image->owner_stale || (ImageMemoryOwners::Followed(*image) && !ImageMemoryOwners::KnownAlone(*image)))) {
+			return false;
+		}
+		const auto layout = image->binding.is_bound ? vk::ImageLayout::eGeneral
+		                                            : vk::ImageLayout::eColorAttachmentOptimal;
+		if (layout != c.expected_layout) return false;
+		if (!image->backing.subresource_states.empty() || image->backing.state.layout != layout ||
+		    image->backing.state.access_mask != color_access) {
+			return false;
+		}
+	}
+	if (depth != nullptr) {
+		constexpr auto depth_access = vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+		                              vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+		const auto* image = m_slot_images.try_get(depth->id);
+		if (image == nullptr || !image->registered || image->depth_id || image->binding.needs_rebind) return false;
+		if (image->backing.samples != depth->samples || !image->usage.depth_target) return false;
+		if (image->binding.is_bound) return false;
+		if (!image->IsGpuModified() || image->buffer_sync_serial == image->content_serial || image->read_armed) {
+			return false;
+		}
+		if (image->IsBufferModified() || image->IsCpuDirty() || image->IsMaybeCpuDirty()) return false;
+		if (image->track_addr != image->info.data.address || image->track_addr_end != image->info.data.End()) {
+			return false;
+		}
+		if (image->lru_touch_tick != m_gc_tick) return false;
+		if (!(image->info.stencil == depth->stencil) || !(image->info.metadata == depth->metadata)) return false;
+		if (!image->backing.subresource_states.empty() || image->backing.state.layout != depth->expected_layout ||
+		    image->backing.state.access_mask != depth_access) {
+			return false;
+		}
+		if (depth->stencil.Valid()) {
+			if (!depth->stencil_id || image->stencil_restored) return false;
+			const auto* st = m_slot_images.try_get(depth->stencil_id);
+			if (st == nullptr || st->depth_id != depth->id || !(st->info.data == depth->stencil) ||
+			    st->info.extent != image->info.extent) {
+				return false;
+			}
+			if (st->lru_touch_tick != m_gc_tick) return false;
+			if (st->track_addr != st->info.data.address || st->track_addr_end != st->info.data.End()) return false;
+			if (st->IsBufferModified() || st->IsCpuDirty() || st->IsMaybeCpuDirty()) return false;
+		}
+	}
+	return true;
 }
 
 const std::vector<ImageId>& TextureCache::SharedImageOverlaps(Image& image, ImageId id) {
@@ -3734,7 +3818,11 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 		                            MetaDataInfo {.type       = MetaDataInfo::Type::HTile,
 		                                          .clear_mask = image.info.htile_clear_mask,
 		                                          .size       = desc.info.metadata.range.size});
-		if (!inserted) entry->second.size = desc.info.metadata.range.size;
+		if (inserted) {
+			BumpMetaEpoch();
+		} else {
+			entry->second.size = desc.info.metadata.range.size;
+		}
 		if (HtileSliceClearMode() != 0u) {
 			// KYTY_FIX_HTILE_SLICE_CLEAR: one layer's HTILE bytes, and the layers of the whole cached image (a draw
 			// into layer N describes layers 0..N only) when it is this target's image of the same extent.
@@ -4763,6 +4851,7 @@ bool TextureCache::ClearMetaSlices(uint64_t address, uint64_t size, bool write, 
 				             static_cast<unsigned long long>(meta.size));
 			}
 			m_surface_metas.erase(found);
+			BumpMetaEpoch();
 			return false;
 		}
 		meta.clear_mask = UINT64_MAX;
@@ -4789,6 +4878,7 @@ bool TextureCache::ClearMetaSlices(uint64_t address, uint64_t size, bool write, 
 			meta.SetAllSlices(true);
 			meta.diverged = 0;
 		}
+		BumpMetaEpoch();
 		return true;
 	}
 	const auto inside = FindMetaInside(address);
@@ -4828,6 +4918,7 @@ bool TextureCache::ClearMetaSlices(uint64_t address, uint64_t size, bool write, 
 		             static_cast<unsigned long long>(size), static_cast<unsigned long long>(ss), meta.layers, first,
 		             first + n - 1u);
 	}
+	BumpMetaEpoch();
 	return true;
 }
 
@@ -4889,6 +4980,7 @@ bool TextureCache::ClearMeta(uint64_t address) {
 		found->second.SetAllSlices(true);
 		found->second.diverged = 0;
 	}
+	BumpMetaEpoch();
 	return true;
 }
 
@@ -4911,9 +5003,11 @@ bool TextureCache::ClearMetaWrite(uint64_t address, uint64_t size) {
 			             static_cast<unsigned long long>(found->second.size));
 		}
 		m_surface_metas.erase(found);
+		BumpMetaEpoch();
 		return false;
 	}
 	found->second.clear_mask = UINT64_MAX;
+	BumpMetaEpoch();
 	return true;
 }
 
@@ -4932,6 +5026,7 @@ bool TextureCache::TouchMeta(uint64_t address, uint32_t slice, bool is_clear) {
 			meta.clear_mask = is_clear ? meta.clear_mask | bit : meta.clear_mask & ~bit;
 			meta.diverged &= ~bit;
 		}
+		BumpMetaEpoch();
 		return true;
 	}
 	if (found == m_surface_metas.end() || slice >= 64) {
@@ -4942,6 +5037,7 @@ bool TextureCache::TouchMeta(uint64_t address, uint32_t slice, bool is_clear) {
 	} else {
 		found->second.clear_mask &= ~(uint64_t {1} << slice);
 	}
+	BumpMetaEpoch();
 	return true;
 }
 
@@ -4971,6 +5067,7 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 		const auto base = metadata->first;
 		if (base >= address && base < address + size) {
 			metadata = m_surface_metas.erase(metadata);
+			BumpMetaEpoch();
 		} else {
 			++metadata;
 		}

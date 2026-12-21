@@ -147,7 +147,9 @@ public:
 		uint64_t offset       = 0;
 		uint64_t buffer_epoch = 0, image_sum = 0, image_global_epoch = 0, region = 0;
 		uint32_t epochs[2] {};
+		uint32_t buf_epochs[2] {}; // Step 5A: per-region buffer registry epochs (g_buffer_region_epochs)
 		uint32_t regions = 0;
+		bool     has_buf_epochs = false;
 		bool     bda     = false; // ObtainBdaRange's peek: no image in the proof
 		bool     helper_direct = false; // way B W0: a helper's peek of a range overlapping a direct range (Upload, in order)
 		uint64_t direct_gen    = 0;     // W2.2: a Direct answer's generation of the direct ranges (g_direct_generation)
@@ -167,6 +169,11 @@ public:
 	[[nodiscard]] static bool     PeekProofHolds(const BufferPeek& peek, uint64_t vaddr, uint64_t size) {
         return PeekProofFail(peek, vaddr, size) == 0;
 	}
+	// Step 5A (perf_region_buf_proof): local 4 MiB buffer-registry region epoch proof helpers.
+	[[nodiscard]] static bool RegionBufProofOn() noexcept;
+	[[nodiscard]] static bool CaptureBufferRegionEpochs(uint64_t vaddr, uint64_t size, uint64_t& region, uint32_t& regions,
+	                                                    uint32_t (&epochs)[2]) noexcept;
+	[[nodiscard]] static bool BufferRegionEpochsMatch(uint64_t region, uint32_t regions, const uint32_t (&epochs)[2]) noexcept;
 	// The translator guard (KYTY_CHECK_PEEK=2, translatorGuard.h): writes noted inside a peek (expected 0).
 	static void TranslatorNote(int site) { TranslatorNoteSite(site); }
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBuffer(uint64_t vaddr, uint64_t size,
@@ -178,6 +185,7 @@ public:
 	// N4.2b (KYTY_CHECK_PLAN_BUFFERS=2, diagnostic): the running draw's plan entries; every acquisition with an entry of
 	// its key is checked against it (the entry's proof, today's path quiet and with the same buffer and offset).
 	static void SetPlanBuffers(std::vector<PlanBuffer>* entries);
+	[[nodiscard]] static bool HasPlanBuffers() noexcept;
 	[[nodiscard]] static bool PlanBufferCheck();
 	// Project 15 way B P1: the running draw's plan entry of a stage's read-only buffer resource (the first unused one of that
 	// program and resource from the shared cursor; null without a plan). The only path since batch 1 (10.11).
@@ -281,6 +289,10 @@ public:
 	static constexpr uint64_t AppendMinPoolBytes = 1024u * 1024u;
 	// RebindBuffers of a dispatch with tagged pools: their counters (own marks, not foreign writes), cleared after.
 	void AppendSetDispatchCounters(std::vector<uint64_t> counters) { m_append_self_counters = std::move(counters); }
+	std::vector<uint64_t>& AppendDispatchCountersBuffer() noexcept {
+		m_append_self_counters.clear();
+		return m_append_self_counters;
+	}
 	// NativeStorageBuffer, before ObtainBuffer marks a tagged pool: opens the pool's cycle (bytes GPU-dirty now are kept).
 	void AppendBeforePoolMark(uint64_t vaddr, uint64_t size);
 	void AppendSetTaggedObtain(bool on) { m_append_tagged_obtain = on; }
@@ -1186,6 +1198,9 @@ struct PlanBuffer {
 	// P1.2: the resolve record's source (its buffer id and the epochs BufferSourceHolds checks)
 	BufferId    source_id {};
 	uint64_t    source_epoch = 0, ranges_generation = 0;
+	uint64_t    source_region = 0;
+	uint32_t    source_regions = 0;
+	uint32_t    source_buf_epochs[2] {};
 };
 
 } // namespace Libs::Graphics

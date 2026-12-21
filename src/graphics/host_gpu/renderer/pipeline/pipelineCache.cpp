@@ -19,6 +19,7 @@
 #include "common/startupTrace.h"
 #include "common/tempSsdCache.h"
 #include "common/threads.h"
+#include <zstd.h>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -102,7 +103,7 @@ struct ResolvedStage {
 	bool                                         taken      = false;
 	ShaderRecompiler::IR::ResourceSnapshot       resources;
 	ShaderRecompiler::IR::ResourceSpecialization specialization;
-	std::vector<uint8_t>                         null_share_kinds;
+	std::vector<ShaderRecompiler::IR::ResourcePlan::Scratch::NullShareEntry> null_share_kinds;
 	StageF::ResolveRecordPtr                     record; // FindBuffers' sources, found ahead
 	std::vector<uint8_t>                         active_sources; // KYTY_CHECK_RESOLVE=2 only: the plan's, for the comparison
 };
@@ -557,6 +558,137 @@ static uint64_t WriteFileChunked(Common::File& file, const uint8_t* data, uint64
 		if (written != piece) break;
 	}
 	return done;
+}
+
+static constexpr char   kDriverCacheZstdMagic[4]    = {'K', 'Z', 'S', 'T'};
+static constexpr size_t kDriverCacheZstdHeaderBytes = sizeof(kDriverCacheZstdMagic) + sizeof(uint64_t);
+
+// Transparent zstd compression for _PipelineCache/<title>.bin (enabled by default; KYTY_PIPELINE_CACHE_ZSTD=0 disables).
+static bool DriverCacheZstdEnabled() {
+	static const bool enabled = []() -> bool {
+		if (const char* v = std::getenv("KYTY_PIPELINE_CACHE_ZSTD"); v != nullptr && v[0] != '\0') {
+			return v[0] != '0' && v[0] != 'f' && v[0] != 'F' && v[0] != 'n' && v[0] != 'N';
+		}
+		return true;
+	}();
+	return enabled;
+}
+
+static bool DecompressDriverCacheZstd(const uint8_t* stored, size_t stored_size, std::vector<uint8_t>& out) {
+	if (stored_size < kDriverCacheZstdHeaderBytes ||
+	    std::memcmp(stored, kDriverCacheZstdMagic, sizeof(kDriverCacheZstdMagic)) != 0) {
+		return false;
+	}
+	uint64_t raw_size = 0;
+	std::memcpy(&raw_size, stored + sizeof(kDriverCacheZstdMagic), sizeof(raw_size));
+	if (raw_size == 0 || raw_size > (uint64_t {16} << 30u)) return false;
+	out.resize(static_cast<size_t>(raw_size));
+	ZSTD_DStream* dstream = ZSTD_createDStream();
+	if (dstream == nullptr) {
+		out.clear();
+		return false;
+	}
+	ZSTD_inBuffer  input  = {stored + kDriverCacheZstdHeaderBytes, stored_size - kDriverCacheZstdHeaderBytes, 0};
+	ZSTD_outBuffer output = {out.data(), out.size(), 0};
+	size_t         ret    = 0;
+	while (input.pos < input.size) {
+		ret = ZSTD_decompressStream(dstream, &output, &input);
+		if (ZSTD_isError(ret)) break;
+		if (ret == 0) break;
+		if (output.pos == output.size && input.pos < input.size) {
+			ret = 1; // unexpected extra input beyond declared raw_size
+			break;
+		}
+	}
+	ZSTD_freeDStream(dstream);
+	if (ZSTD_isError(ret) || ret != 0 || output.pos != out.size()) {
+		out.clear();
+		return false;
+	}
+	return true;
+}
+
+static bool WriteDriverCacheFile(const std::filesystem::path& path, const std::string& signature,
+                                 const uint8_t* payload_ptr, size_t payload_size, uint64_t payload_hash,
+                                 bool background, uint64_t& out_disk_bytes) {
+	out_disk_bytes = 0;
+	if (!Common::File::CreateDirectories(path.parent_path())) {
+		PipelineCacheLog("Vulkan pipeline cache: failed to create cache directory");
+		return false;
+	}
+	auto temp_path = path;
+	temp_path += ".tmp";
+	Common::File file;
+	if (!file.Create(temp_path)) return false;
+
+	uint32_t sig_written  = 0;
+	uint32_t hash_written = 0;
+	file.Write(signature.data(), static_cast<uint32_t>(signature.size()), &sig_written);
+	file.Write(&payload_hash, sizeof(payload_hash), &hash_written);
+	bool ok = (sig_written == signature.size() && hash_written == sizeof(payload_hash));
+	uint64_t total_written = static_cast<uint64_t>(sig_written) + static_cast<uint64_t>(hash_written);
+
+	if (ok && DriverCacheZstdEnabled()) {
+		const uint64_t raw_size    = static_cast<uint64_t>(payload_size);
+		uint32_t       hdr_written = 0;
+		uint8_t        hdr[kDriverCacheZstdHeaderBytes];
+		std::memcpy(hdr, kDriverCacheZstdMagic, sizeof(kDriverCacheZstdMagic));
+		std::memcpy(hdr + sizeof(kDriverCacheZstdMagic), &raw_size, sizeof(raw_size));
+		file.Write(hdr, static_cast<uint32_t>(sizeof(hdr)), &hdr_written);
+		ok = (hdr_written == sizeof(hdr));
+		total_written += hdr_written;
+
+		ZSTD_CCtx* cctx = ok ? ZSTD_createCCtx() : nullptr;
+		if (cctx == nullptr) {
+			ok = false;
+		} else {
+			(void)ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, 3);
+			(void)ZSTD_CCtx_setParameter(cctx, ZSTD_c_nbWorkers, 4);
+			std::vector<uint8_t> out_buf(size_t {4} << 20u); // 4 MiB streaming output buffer
+			size_t               offset = 0;
+			while (ok) {
+				const size_t       chunk     = std::min(payload_size - offset, size_t {16} << 20u);
+				const bool         last_part = (offset + chunk == payload_size);
+				const ZSTD_EndDirective mode = last_part ? ZSTD_e_end : ZSTD_e_continue;
+				ZSTD_inBuffer      input     = {payload_ptr + offset, chunk, 0};
+				bool               finished  = false;
+				do {
+					ZSTD_outBuffer output = {out_buf.data(), out_buf.size(), 0};
+					const size_t   rem    = ZSTD_compressStream2(cctx, &output, &input, mode);
+					if (ZSTD_isError(rem)) {
+						ok = false;
+						break;
+					}
+					if (output.pos > 0) {
+						const uint64_t w = WriteFileChunked(file, out_buf.data(), output.pos);
+						if (w != output.pos) {
+							ok = false;
+							break;
+						}
+						total_written += w;
+					}
+					finished = last_part ? (rem == 0) : (input.pos == input.size);
+				} while (!finished);
+				offset += chunk;
+				if (last_part) break;
+			}
+			ZSTD_freeCCtx(cctx);
+		}
+	} else if (ok) {
+		const uint64_t w = WriteFileChunked(file, payload_ptr, payload_size);
+		ok               = (w == payload_size);
+		total_written += w;
+	}
+
+	const bool flushed = ok && !file.IsInvalid() && (background || file.Flush());
+	file.Close();
+	if (!ok || !flushed || !Common::File::RenameFile(temp_path, path)) {
+		std::error_code ec;
+		std::filesystem::remove(temp_path, ec);
+		return false;
+	}
+	out_disk_bytes = total_written;
+	return true;
 }
 
 // The shader reuse: the one stage-input field the recompiler reads beyond the static key (the SPIR-V emitter
@@ -1535,9 +1667,8 @@ struct PipelineCache::ProgramCache {
 		for (uint32_t i = 0; i < results.count; i++) {
 			auto& r     = results.stages[i];
 			auto& entry = *static_cast<SourceEntry*>(r.entry);
-			ShaderRecompiler::IR::ApplyNullFormattedShare(*r.plan, r.null_share_kinds, r.specialization);
+			const bool shared      = ShaderRecompiler::IR::ApplyNullFormattedShare(*r.plan, r.null_share_kinds, r.specialization);
 			auto*      permutation = static_cast<Permutation*>(r.permutation);
-			const bool shared      = std::ranges::find(r.null_share_kinds, uint8_t {1}) != r.null_share_kinds.end();
 			if (permutation == nullptr || shared || !permutation->program.bindings.PushStartMatches(cursor)) {
 				t_adopt_refinds++; // KYTY_CHECK_PEEK=2 (S2d)
 				permutation = entry.FindPermutation<false>(cursor, r.specialization);
@@ -1574,7 +1705,7 @@ struct PipelineCache::ProgramCache {
 			const auto& r           = results.stages[i];
 			const auto& entry       = *static_cast<const SourceEntry*>(r.entry);
 			const auto* permutation = static_cast<const Permutation*>(r.permutation);
-			const bool  shared      = std::ranges::find(r.null_share_kinds, uint8_t {1}) != r.null_share_kinds.end();
+			const bool  shared      = std::ranges::any_of(r.null_share_kinds, [](const auto& e) { return e.kind == 1u; });
 			const bool  push_same   = permutation != nullptr && permutation->program.bindings.PushStartMatches(cursor);
 			out.flags |= ((permutation == nullptr ? 1u : 0u) | (shared ? 2u : 0u) | (permutation != nullptr && !push_same ? 4u : 0u))
 			             << (3u * std::min(i, 3u));
@@ -1911,6 +2042,165 @@ void PipelineCache::FastFirstComputeWorkers::WorkerLoop() {
 	}
 }
 
+
+// 2-tier GPL monolithic promoter: compiles full monolithic optimized graphics pipelines on 2 E-core
+// background threads using the existing VkPipelineLayout, then swaps Pipeline::pipeline in place on
+// the GPU thread inside PipelineHousekeeping() and retires the old fast-linked handle after 60 s.
+class PipelineCache::GplUpgradeWorkers {
+public:
+	struct Job {
+		GraphicsPipelineKey                    key;
+		std::array<ShaderVertexInputInfo, 3>   vertex_info {};
+		uint32_t                               vertex_count = 1;
+		ShaderPixelInputInfo                   ps_input_info {};
+		bool                                   ps_active = false;
+		GraphicsPrograms                       programs;
+		ShaderRecompiler::IR::ResourceSnapshot no_resources;
+		vk::PipelineLayout                     pipeline_layout = nullptr;
+		vk::Pipeline                           expected_fast   = nullptr;
+	};
+	struct ReadyItem {
+		GraphicsPipelineKey key;
+		vk::Pipeline        expected_fast = nullptr;
+		vk::Pipeline        optimized     = nullptr;
+	};
+
+	GplUpgradeWorkers(GraphicContext& graphics, vk::PipelineCache driver_cache)
+	    : m_graphics(graphics), m_driver_cache(driver_cache) {
+		m_threads.reserve(kThreads);
+		for (uint32_t i = 0; i < kThreads; ++i) m_threads.emplace_back([this] { WorkerLoop(); });
+		std::fprintf(stderr, "GPL_UPGRADE enabled=1 threads=%u max_pending=%u retire_s=%u\n",
+		             kThreads, kMaxPending, kRetireSeconds);
+		std::fflush(stderr);
+	}
+	~GplUpgradeWorkers() { Stop(); }
+
+	[[nodiscard]] bool CanAccept() const noexcept {
+		return !m_stopping.load(std::memory_order_acquire) &&
+		       m_pending_count.load(std::memory_order_relaxed) < kMaxPending;
+	}
+	bool Enqueue(std::unique_ptr<Job> job) {
+		std::unique_lock lock(m_mutex);
+		if (m_stop || m_draining) return false;
+		if (!m_in_flight.insert(job->key).second) return false;
+		m_jobs.push_back(std::move(job));
+		m_pending_count.fetch_add(1, std::memory_order_relaxed);
+		m_enqueued.fetch_add(1, std::memory_order_relaxed);
+		lock.unlock();
+		m_cv.notify_one();
+		return true;
+	}
+	[[nodiscard]] bool IsPending(const GraphicsPipelineKey& key) {
+		std::scoped_lock lock(m_mutex);
+		return m_in_flight.find(key) != m_in_flight.end();
+	}
+	void TakeReady(std::vector<ReadyItem>& out) {
+		std::scoped_lock lock(m_mutex);
+		if (!m_ready.empty()) out.swap(m_ready);
+	}
+	void RetireFastHandle(vk::Pipeline handle) {
+		if (handle == nullptr) return;
+		m_retired.Push(handle, std::chrono::steady_clock::now());
+	}
+	void DrainExpiredRetired() {
+		(void)m_retired.DrainExpired(std::chrono::steady_clock::now(), std::chrono::seconds(kRetireSeconds),
+		                             [d = m_graphics.device](vk::Pipeline h) {
+			                             if (h != nullptr) d.destroyPipeline(h, nullptr);
+		                             });
+	}
+	void NoteSwapped() {
+		const uint64_t n = m_swapped.fetch_add(1, std::memory_order_relaxed) + 1;
+		if (n == 25 || n == 100 || (n % 250 == 0)) {
+			std::fprintf(stderr, "GPL_UPGRADE upgraded=%llu enqueued=%llu failed=%llu pending=%u\n",
+			             static_cast<unsigned long long>(n),
+			             static_cast<unsigned long long>(m_enqueued.load(std::memory_order_relaxed)),
+			             static_cast<unsigned long long>(m_failed.load(std::memory_order_relaxed)),
+			             m_pending_count.load(std::memory_order_relaxed));
+			std::fflush(stderr);
+		}
+	}
+	void Stop() {
+		{
+			std::scoped_lock lock(m_mutex);
+			if (m_stopped) return;
+			m_stopped = true;
+			m_stopping.store(true, std::memory_order_release);
+			m_stop = true;
+			m_jobs.clear();
+			m_in_flight.clear();
+			m_pending_count.store(0, std::memory_order_relaxed);
+		}
+		m_cv.notify_all();
+		for (auto& t: m_threads) {
+			if (t.joinable()) t.join();
+		}
+		m_threads.clear();
+		for (const auto& item: m_ready) {
+			if (item.optimized != nullptr) m_graphics.device.destroyPipeline(item.optimized, nullptr);
+		}
+		m_ready.clear();
+		m_retired.DrainAll([d = m_graphics.device](vk::Pipeline h) {
+			if (h != nullptr) d.destroyPipeline(h, nullptr);
+		});
+		if (m_enqueued.load(std::memory_order_relaxed) > 0) {
+			std::fprintf(stderr, "GPL_UPGRADE_SHUTDOWN enqueued=%llu upgraded=%llu failed=%llu\n",
+			             static_cast<unsigned long long>(m_enqueued.load(std::memory_order_relaxed)),
+			             static_cast<unsigned long long>(m_swapped.load(std::memory_order_relaxed)),
+			             static_cast<unsigned long long>(m_failed.load(std::memory_order_relaxed)));
+			std::fflush(stderr);
+		}
+	}
+
+private:
+	static constexpr uint32_t kThreads       = 2;
+	static constexpr uint32_t kMaxPending    = 128;
+	static constexpr uint32_t kRetireSeconds = 60;
+
+	void WorkerLoop() {
+		Common::Thread::PinCurrentThreadToEfficiencyCpus();
+		EnterBackgroundCompileThread("GplUpgrade");
+		for (;;) {
+			std::unique_ptr<Job> job;
+			{
+				std::unique_lock lock(m_mutex);
+				m_cv.wait(lock, [this] { return !m_jobs.empty() || m_stop; });
+				if (m_stop) break;
+				job = std::move(m_jobs.front());
+				m_jobs.pop_front();
+			}
+			const vk::Pipeline opt = CreateGraphicsMonolithicBackground(
+			    m_graphics, job->key.rendering, job->key.vertex_input,
+			    std::span<const ShaderVertexInputInfo>(job->vertex_info.data(), job->vertex_count),
+			    job->ps_active ? &job->ps_input_info : nullptr, job->programs, job->key.static_params,
+			    job->pipeline_layout, m_driver_cache);
+			{
+				std::scoped_lock lock(m_mutex);
+				m_in_flight.erase(job->key);
+				m_pending_count.fetch_sub(1, std::memory_order_relaxed);
+				if (opt != nullptr) {
+					m_ready.push_back(ReadyItem {job->key, job->expected_fast, opt});
+				} else {
+					m_failed.fetch_add(1, std::memory_order_relaxed);
+				}
+			}
+		}
+	}
+
+	GraphicContext&                                                 m_graphics;
+	vk::PipelineCache                                               m_driver_cache = nullptr;
+	std::mutex                                                      m_mutex;
+	std::condition_variable                                         m_cv;
+	std::deque<std::unique_ptr<Job>>                                m_jobs;
+	std::unordered_set<GraphicsPipelineKey, GraphicsPipelineKeyHash> m_in_flight;
+	std::vector<ReadyItem>                                          m_ready;
+	PipelineFastFirst::RetireList<vk::Pipeline>                     m_retired;
+	std::vector<std::thread>                                        m_threads;
+	std::atomic<uint32_t>                                           m_pending_count {0};
+	std::atomic<uint64_t>                                           m_enqueued {0}, m_swapped {0}, m_failed {0};
+	std::atomic<bool>                                               m_stopping {false};
+	bool                                                            m_stop = false, m_draining = false, m_stopped = false;
+};
+
 PipelineCache::PipelineCache(GraphicContext&                         graphics,
                              ShaderRecompiler::IR::ImageHeapSource* image_heap)
     : m_graphics(graphics), m_program_cache(std::make_unique<ProgramCache>(graphics, image_heap)) {
@@ -1967,6 +2257,9 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 		if (ff_cfg.enabled) {
 			m_fast_first_compute = std::make_unique<FastFirstComputeWorkers>(m_graphics, m_driver_cache, ff_cfg);
 		}
+		if (m_graphics.gpl_enabled && m_driver_cache != nullptr) {
+			m_gpl_upgrade = std::make_unique<GplUpgradeWorkers>(m_graphics, m_driver_cache);
+		}
 	}
 }
 
@@ -2014,6 +2307,7 @@ void PipelineCache::StopBackgroundCompiles() {
 	SetEarlyComputeShaderCallback(nullptr);
 	if (m_precompiler != nullptr) m_precompiler->Stop();
 	if (m_fast_first_compute != nullptr) m_fast_first_compute->Stop();
+	if (m_gpl_upgrade != nullptr) m_gpl_upgrade->Stop();
 }
 
 // --precompile-only: one PRECOMPILE_* line on stdout (the launcher reads them), flushed at once.
@@ -2151,6 +2445,7 @@ PipelineCache::~PipelineCache() {
 	m_program_cache->precompiler = nullptr;
 	m_precompiler.reset();
 	m_fast_first_compute.reset();
+	m_gpl_upgrade.reset();
 	PipelineBinaryCache::Flush();
 	Save();
 	auto destroy = [this](const auto& pipelines) {
@@ -2216,25 +2511,42 @@ void PipelineCache::InitializeDriverCache() {
 		const auto   file_size = file.IsInvalid() ? 0 : file.Size();
 		const auto   signature = DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties());
 		if (file_size >= signature.size() + sizeof(uint64_t)) {
-			std::string cached_signature(signature.size(), '\0');
-			uint64_t    payload_hash = 0;
-			initial_data.resize(file_size - signature.size() - sizeof(payload_hash));
-			uint32_t signature_read = 0;
-			uint32_t hash_read      = 0;
+			std::string          cached_signature(signature.size(), '\0');
+			uint64_t             payload_hash = 0;
+			std::vector<uint8_t> stored_data(file_size - signature.size() - sizeof(payload_hash));
+			uint32_t             signature_read = 0;
+			uint32_t             hash_read      = 0;
 			file.Read(cached_signature.data(), static_cast<uint32_t>(cached_signature.size()),
 			          &signature_read);
 			file.Read(&payload_hash, sizeof(payload_hash), &hash_read);
-			const uint64_t payload_read = ReadFileChunked(file, initial_data.data(), initial_data.size());
+			const uint64_t payload_read = ReadFileChunked(file, stored_data.data(), stored_data.size());
 			file.Close();
-			read_ms                    = MillisecondsSince(load_begin);
+			read_ms = MillisecondsSince(load_begin);
+			bool header_ok = (signature_read == cached_signature.size() && hash_read == sizeof(payload_hash) &&
+			                  payload_read == stored_data.size() && cached_signature == signature);
+			if (header_ok) {
+				if (stored_data.size() >= kDriverCacheZstdHeaderBytes &&
+				    std::memcmp(stored_data.data(), kDriverCacheZstdMagic, sizeof(kDriverCacheZstdMagic)) == 0) {
+					const size_t disk_bytes = stored_data.size();
+					if (!DecompressDriverCacheZstd(stored_data.data(), stored_data.size(), initial_data)) {
+						header_ok = false;
+					} else {
+						PipelineCacheLog("Vulkan pipeline cache: decompressed {} -> {} bytes (zstd)",
+						                 disk_bytes, initial_data.size());
+					}
+					stored_data.clear();
+					stored_data.shrink_to_fit();
+				} else {
+					initial_data = std::move(stored_data);
+				}
+			}
 			const auto payload_matches = [&] {
 				const auto hash_begin = std::chrono::steady_clock::now();
 				const bool same       = XXH3_64bits(initial_data.data(), initial_data.size()) == payload_hash;
 				hash_ms               = MillisecondsSince(hash_begin);
 				return same;
 			};
-			if (signature_read != cached_signature.size() || hash_read != sizeof(payload_hash) ||
-			    payload_read != initial_data.size() || cached_signature != signature || !payload_matches()) {
+			if (!header_ok || !payload_matches()) {
 				initial_data.clear();
 				PipelineCacheLog(
 				    "Vulkan pipeline cache: invalidating {} (driver, emulator, or data mismatch)",
@@ -2383,6 +2695,30 @@ bool PipelineCache::Save(bool background) {
 					}
 					fetch_ms = MillisecondsSince(save_begin);
 					const uint64_t payload_hash = XXH3_64bits(payload_ptr, out_size);
+					if (DriverCacheZstdEnabled()) {
+						uint64_t   disk_bytes = 0;
+						const bool wrote_zstd = WriteDriverCacheFile(path, signature, payload_ptr, out_size,
+						                                             payload_hash, background, disk_bytes);
+						::UnmapViewOfFile(view);
+						::CloseHandle(hmap);
+						::CloseHandle(hfile);
+						::DeleteFileW(wtemp.c_str());
+						release_res();
+						if (!wrote_zstd) {
+							PipelineCacheLog("Vulkan pipeline cache: failed to write {} (mmap+zstd)", Common::PathToString(path));
+							return false;
+						}
+						PipelineCacheLog("Vulkan pipeline cache: saved {} bytes ({} bytes zstd) to {} (mmap)",
+						                 out_size, disk_bytes, Common::PathToString(path));
+						if (Common::StartupTrace::Enabled()) {
+							std::fprintf(stderr, "STARTUP_PCACHE_SAVE bytes=%zu disk_bytes=%llu fetch_ms=%.0f total_ms=%.0f mode=mmap_zstd\n",
+							             out_size, static_cast<unsigned long long>(disk_bytes), fetch_ms, MillisecondsSince(save_begin));
+							std::fflush(stderr);
+						}
+						saved_bytes = out_size;
+						cache_saved_bytes->store(out_size, std::memory_order_relaxed);
+						return true;
+					}
 					std::memcpy(view, signature.data(), signature.size());
 					std::memcpy(static_cast<uint8_t*>(view) + signature.size(), &payload_hash, sizeof(payload_hash));
 					const uint64_t final_size = static_cast<uint64_t>(prefix_size) + static_cast<uint64_t>(out_size);
@@ -2453,35 +2789,25 @@ bool PipelineCache::Save(bool background) {
 			}
 			payload.resize(size);
 			fetch_ms                = MillisecondsSince(save_begin);
-			auto       prefix       = signature;
 			const auto payload_hash = XXH3_64bits(payload.data(), payload.size());
-			prefix.append(reinterpret_cast<const char*>(&payload_hash), sizeof(payload_hash));
-			if (!Common::File::CreateDirectories(path.parent_path())) {
-				PipelineCacheLog("Vulkan pipeline cache: failed to create cache directory");
-				return false;
-			}
-			auto temp_path = path;
-			temp_path += ".tmp";
-			Common::File file;
-			uint32_t     prefix_written  = 0;
-			uint64_t     payload_written = 0;
-			if (file.Create(temp_path)) {
-				file.Write(prefix.data(), static_cast<uint32_t>(prefix.size()), &prefix_written);
-				payload_written = WriteFileChunked(file, payload.data(), payload.size());
-			}
-			const bool flushed = !file.IsInvalid() && file.Flush();
-			file.Close();
-			if (prefix_written != prefix.size() || payload_written != payload.size() || !flushed ||
-			    !Common::File::RenameFile(temp_path, path)) {
+			uint64_t   disk_bytes   = 0;
+			if (!WriteDriverCacheFile(path, signature, payload.data(), payload.size(), payload_hash, background,
+			                          disk_bytes)) {
 				PipelineCacheLog("Vulkan pipeline cache: failed to write {}",
 				                 Common::PathToString(path));
 				return false;
 			}
-			PipelineCacheLog("Vulkan pipeline cache: saved {} bytes to {}", payload.size(),
-			                 Common::PathToString(path));
+			if (DriverCacheZstdEnabled()) {
+				PipelineCacheLog("Vulkan pipeline cache: saved {} bytes ({} bytes zstd) to {}", payload.size(),
+				                 disk_bytes, Common::PathToString(path));
+			} else {
+				PipelineCacheLog("Vulkan pipeline cache: saved {} bytes to {}", payload.size(),
+				                 Common::PathToString(path));
+			}
 			if (Common::StartupTrace::Enabled()) {
-				std::fprintf(stderr, "STARTUP_PCACHE_SAVE bytes=%zu fetch_ms=%.0f total_ms=%.0f\n", payload.size(),
-				             fetch_ms, MillisecondsSince(save_begin));
+				std::fprintf(stderr, "STARTUP_PCACHE_SAVE bytes=%zu disk_bytes=%llu fetch_ms=%.0f total_ms=%.0f\n",
+				             payload.size(), static_cast<unsigned long long>(disk_bytes), fetch_ms,
+				             MillisecondsSince(save_begin));
 				std::fflush(stderr);
 			}
 			saved_bytes = payload.size();
@@ -3355,9 +3681,63 @@ void PipelineCache::DrainFastFirstCompute() {
 	m_fast_first_compute->DrainExpiredRetired();
 }
 
+void PipelineCache::DrainGplUpgrades() {
+	if (m_gpl_upgrade == nullptr) return;
+	std::vector<GplUpgradeWorkers::ReadyItem> ready;
+	m_gpl_upgrade->TakeReady(ready);
+	if (!ready.empty()) {
+		auto pipelines_lock = Common::StallWatchdog::ContendedUniqueLock(
+		    m_pipelines_mutex, Common::StallWatchdog::Doing::PipelineCacheLock,
+		    Common::StallWatchdog::LockId::PipelineCache);
+		for (const auto& item: ready) {
+			bool swapped = false;
+			if (auto iter = m_graphics_pipelines.find(item.key); iter != m_graphics_pipelines.end()) {
+				if (iter->second->pipeline == item.expected_fast && item.optimized != nullptr) {
+					iter->second->pipeline = item.optimized;
+					swapped                = true;
+					m_gpl_upgrade->RetireFastHandle(item.expected_fast);
+					m_gpl_upgrade->NoteSwapped();
+					m_pipelines_since_save++;
+				}
+			}
+			if (!swapped && item.optimized != nullptr) {
+				m_graphics.device.destroyPipeline(item.optimized, nullptr);
+			}
+		}
+	}
+	m_gpl_upgrade->DrainExpiredRetired();
+}
+
+void PipelineCache::EnqueueGplUpgrade(const GraphicsPipelineKey& key, std::span<const ShaderVertexInputInfo> vertex_info,
+                                      const ShaderPixelInputInfo* ps_input_info, const GraphicsPrograms& programs,
+                                      const Pipeline& fast_pipeline) {
+	if (m_gpl_upgrade == nullptr || !m_gpl_upgrade->CanAccept()) return;
+	if (fast_pipeline.pipeline == nullptr || fast_pipeline.pipeline_layout == nullptr) return;
+	auto job          = std::make_unique<GplUpgradeWorkers::Job>();
+	job->key          = key;
+	job->vertex_count = static_cast<uint32_t>(vertex_info.size());
+	if (job->vertex_count == 0 || job->vertex_count > job->vertex_info.size()) return;
+	for (uint32_t i = 0; i < job->vertex_count; ++i) {
+		job->vertex_info[i]                     = vertex_info[i];
+		job->vertex_info[i].stage.resources     = &job->no_resources;
+		job->vertex_info[i].stage.stagef_record = nullptr;
+	}
+	job->ps_active = (ps_input_info != nullptr);
+	if (job->ps_active) {
+		job->ps_input_info                     = *ps_input_info;
+		job->ps_input_info.stage.resources     = &job->no_resources;
+		job->ps_input_info.stage.stagef_record = nullptr;
+	}
+	job->programs        = programs;
+	job->pipeline_layout = fast_pipeline.pipeline_layout;
+	job->expected_fast   = fast_pipeline.pipeline;
+	(void)m_gpl_upgrade->Enqueue(std::move(job));
+}
+
 void PipelineCache::PipelineHousekeeping() {
 	StartBackgroundCompiles();
 	DrainFastFirstCompute();
+	DrainGplUpgrades();
 	SaveIfDue();
 }
 
@@ -3365,8 +3745,10 @@ void PipelineCache::RecreateGraphicsPipeline(Pipeline& pipeline, const GraphicsP
                                              std::span<const ShaderVertexInputInfo> vertex_info,
                                              const ShaderPixelInputInfo* ps_input_info, const GraphicsPrograms& programs) {
 	// EvictIdlePipelines gave its objects back: created again from the same inputs.
+	bool used_gpl_fastlink = false;
 	CreatePipelineInternal(m_graphics, pipeline, key.rendering, key.vertex_input, vertex_info, ps_input_info, programs,
-	                       key.static_params, m_driver_cache);
+	                       key.static_params, m_driver_cache, &used_gpl_fastlink);
+	if (used_gpl_fastlink) EnqueueGplUpgrade(key, vertex_info, ps_input_info, programs, pipeline);
 	EXIT_NOT_IMPLEMENTED(pipeline.pipeline == nullptr || pipeline.pipeline_layout == nullptr);
 	m_recreated++;
 }
@@ -3420,13 +3802,14 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(
 		m_precompiler->BeforeCompile(precompile.Key());
 	}
 	LogPipelineTrace("CreatePipelineInternal begin", vs_id, ps_id);
+	bool used_gpl_fastlink = false;
 	{
 		ChunkCensus::t_pipelines++; // KYTY_TRACE_CHUNK_CENSUS (hole)
 		Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::PipelinesCreated,
 		                                         Common::DebugCounters::Counter::PipelineCreateNs,
 		                                         Common::DebugCounters::Peak::PipelineCreateNs);
 		CreatePipelineInternal(m_graphics, *cached, rendering, key.vertex_input, vertex_info,
-		                       ps_input_info, programs, static_params, m_driver_cache);
+		                       ps_input_info, programs, static_params, m_driver_cache, &used_gpl_fastlink);
 	}
 	m_pipelines_since_save++;
 	LogPipelineTrace("CreatePipelineInternal done", vs_id, ps_id);
@@ -3445,6 +3828,7 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(
 	auto [iter, inserted] = m_graphics_pipelines.emplace(std::move(key), std::move(cached));
 	pipelines_lock.unlock();
 	EXIT_IF(!inserted);
+	if (used_gpl_fastlink) EnqueueGplUpgrade(iter->first, vertex_info, ps_input_info, programs, *iter->second);
 	// (Upstream 959bee479 checkpoints the driver cache here; ours saves it with SaveIfDue, m_pipelines_since_save.)
 
 	return *iter->second;
@@ -3758,7 +4142,8 @@ void PipelineCache::EvictIdlePipelines(CommandScheduler& scheduler) {
             p.last_used          = last_used;
         }
 	};
-	sweep(m_graphics_pipelines, [](const auto&) { return false; });
+	sweep(m_graphics_pipelines,
+	      [this](const GraphicsPipelineKey& key) { return m_gpl_upgrade != nullptr && m_gpl_upgrade->IsPending(key); });
 	sweep(m_compute_pipelines,
 	      [this](uint64_t key) { return m_fast_first_compute != nullptr && m_fast_first_compute->IsPending(key); });
 	if (retired.empty()) return;
