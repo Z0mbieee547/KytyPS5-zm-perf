@@ -42,11 +42,12 @@ Follow these steps in order — it takes just a few minutes and avoids almost ev
    - Keep your game folder on a short path too (e.g., `C:\Games\PPSA26344\`).
    - For *Ghost of Yōtei*, make sure your dump is **version `02.002.000` (v2.002)**.
 
-### Step 4 — First-Time Graphics Setup (Auto-Recommended Settings)
-1. Click the **Graphics** tab in the left sidebar.
-2. Select the **Normal (Safe)** preset (recommended for most PCs) and click **Apply Recommended Settings**.
-   - The launcher automatically checks your **GPU VRAM**, **System RAM**, **CPU cores/threads**, and whether **DLSS** DLLs are installed, then sets the safest high-performance values for your exact PC.
-   - Under **Graphics**, you can pick a PC-style quality preset or customize **Screen & Render resolution**, **Frame Generation** (`Off`, `NVIDIA DLSS FG`, `AMD FSR FG`), **NVIDIA Reflex Low Latency**, **Vulkan GPL** (`KYTY_GPL`), and **CPU Scheduling** (`Auto`, `Intel P-Core`, `AMD X3D V-Cache`, `Off`), while watching the pinned **VRAM usage bar** in the header.
+### Step 4 — First-Time Display & Graphics Setup (Auto-Recommended Settings)
+1. Click the **Display** tab in the left sidebar to set your **Screen resolution**, **Full screen**, **Overlay**, and **Skip Sony intro**.
+2. Click the **Graphics** tab in the left sidebar.
+3. Select **Normal (Safe)** under **Recommended settings** and click **Apply Recommended Settings**.
+   - The launcher automatically checks your **GPU VRAM**, **System RAM**, **CPU cores/threads**, and whether **DLSS** DLLs are installed, then sets safe high-performance values for your PC.
+   - From there you can pick a **Graphics quality** preset (`Low`, `Medium`, `High`, `Ultra`, or `Custom`) and tune **Render resolution**, **Frame Generation** (`Off`, `NVIDIA DLSS FG`, `AMD FSR FG`), **NVIDIA Reflex Low Latency**, **Texture quality**, **Anisotropic filtering**, **Sun shadows (CSM)**, and **Ray-Traced GI (RTGI)** while watching the pinned **ESTIMATED VRAM USAGE** bar at the top.
    - Any manual changes you make afterward are saved to `Kyty.ini` and will **not** be overwritten on future launches.
 
 ### Step 5 — Import Shader Hints & Precompile (Do Not Skip!)
@@ -71,47 +72,48 @@ Follow these steps in order — it takes just a few minutes and avoids almost ev
 
 ## Tuning Your Graphics Settings (Plain-English Guide)
 
-Start by clicking **Apply Recommended Settings** in **Launcher → Graphics** — it auto-detects your GPU VRAM, RAM, and CPU and picks safe defaults. From there, use the PC-style controls in the **Graphics** tab to dial in your FPS vs. visuals:
+Start by clicking **Apply Recommended Settings** in **Launcher → Graphics** — it auto-detects your GPU VRAM, RAM, and CPU and picks safe defaults. After that, use the **Display**, **Graphics**, and **Advanced** tabs to dial in your FPS vs. visuals:
 
-### 1. Pick a Graphics Quality Preset (Watch the Live VRAM Bar)
-The **pinned VRAM bar** in the launcher header updates live as you change settings. Keep the estimate **at least 1–1.5 GB below your GPU's VRAM** so Windows and Frame Generation have breathing room:
+### 1. Display Tab (`Launcher → Display`)
+- **Screen resolution & Full screen:** Set **Screen resolution** to your monitor's native resolution (`1080p` / `1440p` / `4K`) and keep **Full screen** enabled for the cleanest frame pacing and lowest input lag. Windowed mode automatically fits inside your usable desktop area on scaled displays.
+- **Overlay:** Choose the on-screen telemetry level (or toggle in-game with **`F2`** / **`Shift+F2`**).
+- **Skip Sony intro:** Turn **On** to skip the intro logos and jump straight to the title screen.
 
-| Preset | Render Res | Textures | RTGI (Ray-Traced Lighting) | Anisotropic Filtering | Best For |
-|---|---|---|---|---|---|
-| **Low** | `900p` | Low | Off | `4×` | **8 GB GPUs** or maximum raw FPS |
-| **Medium** | `1080p` | Medium | Off | `8×` | **8–12 GB GPUs** (great balance with Frame Gen on) |
-| **High** | `1440p` | High | On | `16×` | **12–16 GB GPUs** |
-| **Ultra** | `Dynamic` (PS5 native) | Ultra | On | `16×` | **16–32 GB GPUs** |
-| **Custom** | Your choice | Your choice | Your choice | Your choice | Any mix (e.g., High textures + `1080p` + RTGI Off) |
+### 2. Graphics Tab (`Launcher → Graphics`) — Presets & Live VRAM Bar
+The pinned **ESTIMATED VRAM USAGE** bar at the top of the **Graphics** tab updates live as you change settings. Keep the estimate **at least 1–1.5 GB below your GPU's VRAM** so Windows and Frame Generation have breathing room:
 
-### 2. Best Settings for Higher FPS & Smoothness
+| Graphics quality preset | Render resolution | Texture quality | Ray-Traced GI (RTGI) | Sun shadows (CSM) | Anisotropic filtering | Best For |
+|---|---|---|---|---|---|---|
+| **Low** | `900p` | Low | Off | On | `4×` | **8 GB GPUs** or maximum raw FPS |
+| **Medium** | `1080p` | Medium | Off | On | `8×` | **8–12 GB GPUs** (best balance with Frame Gen on) |
+| **High** | `1440p` | High | On | On | `16×` | **12–16 GB GPUs** |
+| **Ultra** | `Dynamic` (PS5 native) | Ultra | On | On | `16×` | **16–32 GB GPUs** |
+| **Custom** | Your choice | Your choice | Your choice | Your choice | Your choice | Any mix (e.g., High textures + `1080p` + RTGI Off) |
+
+### 3. Key Graphics Settings for Higher FPS & Smoothness
 - **Frame Generation (Biggest Smoothness Boost):**
-  - **NVIDIA RTX 40 / 50 series:** Run **`Get-NVIDIA-DLSS.cmd`**, enable **NVIDIA DLSS Frame Generation** (`2×`, or `3×`/`4×` on RTX 50), and set **NVIDIA Reflex** to **`On`** (or **`On + Boost`**) for lower input lag.
-  - **AMD / Intel / older NVIDIA GPUs:** Run **`Get-AMD-FSR.cmd`** and enable **AMD FSR Frame Generation (FSR 3.1 / 4)**.
-  - *VRAM tip:* Frame Generation uses roughly `450 MiB` at 1080p, `700 MiB` at 1440p, and `1200 MiB` at 4K — drop **Textures** or **Render Resolution** one step if the VRAM bar turns tight.
-- **RTGI (Ray-Traced Global Illumination):** Turning **RTGI Off** saves ~1.1 GB of VRAM and gives a large GPU FPS boost on 8–12 GB cards.
-- **Screen vs. Render Resolution:** Set **Screen Resolution** to your monitor's native resolution (`1080p` / `1440p` / `4K`), and lower **Render Resolution** (`900p` / `1080p` / `1440p`) if you are GPU-bound.
-- **Vulkan GPL (`KYTY_GPL`):** Turn **On** if you notice shader stutter when entering new areas (compiles fast-link pipelines immediately and upgrades them in the background on E-cores). Once your shader cache is warm, **Off** gives slightly higher peak FPS.
-- **CPU Scheduling:** Leave on **`Auto`** (automatically tunes for Intel hybrid P/E-cores and AMD X3D V-Cache), or pick **`Intel P-Core`** / **`AMD X3D V-Cache`** explicitly if needed.
+  - **NVIDIA RTX 40 / 50 series:** Run **`Get-NVIDIA-DLSS.cmd`**, select **NVIDIA DLSS** under **Frame Generation** (`2×`, or `3×`/`4×` on RTX 50), and set **NVIDIA Reflex Low Latency** to **`On`** (or **`On + Boost`**).
+  - **AMD / Intel / RTX 20–30 GPUs:** Run **`Get-AMD-FSR.cmd`** and select **AMD FSR** under **Frame Generation** (FSR 3.1 / 4). RTX 20/30 users can also pair AMD FSR FG with **NVIDIA Reflex Low Latency** (`On` / `On + Boost`).
+  - *VRAM tip:* Frame Generation uses roughly `450 MiB` at 1080p, `700 MiB` at 1440p, and `1200 MiB` at 4K — lower **Texture quality** or **Render resolution** one step if the VRAM bar gets tight.
+- **Ray-Traced GI (RTGI):** Setting **RTGI** to **`Off`** saves ~1.1 GB of VRAM and gives a big GPU FPS boost on 8–12 GB cards.
+- **Render resolution:** Independent from **Screen resolution** — drop **Render resolution** (`900p` / `1080p` / `1440p`) if you are GPU-bound while keeping your crisp native **Screen resolution**.
+- **Sun shadows (CSM):** Keep **On** for accurate outdoor lighting; turning it **Off** saves ~350 MiB VRAM on tight 8 GB GPUs.
 
-### 3. Memory & Cache Tuning (Advanced)
+### 4. Advanced Tab (`Launcher → Advanced`) — Memory, Cache & CPU Scheduling
+If **Apply Recommended Settings** already runs smoothly, you don't need to touch these. If you want to fine-tune for your PC:
 
-If **Apply Recommended Settings** already runs smoothly, you don't need to change anything. If you want to fine-tune for your PC:
-
-| Hardware Tier | VRAM Budget | VRAM Headroom | RAM Shader Cache | Temp SSD Cache |
+| Hardware Tier | VRAM Threshold Limit | Headroom | RAM Shader Cache Limit | Temp SSD Cache Limit |
 |---|---|---|---|---|
 | **8 GB GPU / 16 GB RAM** | `6400–7168 MiB` | `12–15%` | `1024–2048 MiB` | `4096 MiB` |
 | **12 GB GPU / 32 GB RAM** | `9728–10752 MiB` | `6–10%` | `2048–3072 MiB` | `4096–6144 MiB` |
 | **16 GB+ GPU / 32–64 GB RAM** | `13312–14336 MiB` (or `0 = Auto`) | `6–10%` | `3072–4096 MiB` (up to `8192` on 64 GB) | `6144–8192 MiB` |
 
-- **What is VRAM Budget & Headroom?** It tells the emulator when to start freeing old textures before your GPU fills up and stutters. Leaving `6–12%` headroom prevents sudden Windows VRAM paging cliffs.
-- **What is RAM Shader Cache Limit?** How much system RAM holds translated shaders during play. On 32 GB PCs, keeping this at **`2048–3072 MiB`** (instead of `8192+ MiB`) prevents Windows paging lag when revisiting heavy areas.
-- **What is Temp SSD Cache Limit & Folder?** A strictly capped, **session-only** temporary SSD area (auto-deleted when you close the game) that avoids ~2–3 GB RAM spikes when saving your shader cache and catches shader overflow.
-  - For 15+ minute sessions with large ~3 GiB caches, **`6144 MiB`** or **`8192 MiB`** works best (set **`0`** to turn it off).
-  - Under **Advanced → Folders → Temp SSD Cache Folder**, you can point it to any fast secondary NVMe SSD (e.g., `D:\TempCache`).
-- **Display & Present Mode**: **1920×1080 Fullscreen** with **Mailbox** present mode gives the cleanest frame pacing and lowest input lag. Windowed mode automatically fits inside your usable desktop area on scaled displays.
-- **Keep "Enable readback" ON**: Required so character faces and GPU-written textures render properly.
-- **Automatic Updates**: Enabled by default under **Advanced → Updates**. When a newer release is published, click **Yes, Update Now** and the launcher updates in place while keeping your saves, settings, and shader cache intact.
+- **VRAM Threshold Limit & Headroom:** Tells the emulator when to start freeing old textures before your GPU fills up and stutters. Leaving `6–12%` headroom prevents sudden Windows VRAM paging cliffs.
+- **RAM Shader Cache Limit:** How much system RAM holds translated shaders during play. On 32 GB PCs, keeping this at **`2048–3072 MiB`** (instead of `8192+ MiB`) prevents Windows paging lag when revisiting heavy areas.
+- **Temp SSD Cache Limit & Folder:** A strictly capped, **session-only** temporary SSD area (auto-deleted when you close the game) that avoids ~2–3 GB RAM spikes when saving your shader cache. For 15+ minute sessions with ~3 GiB caches, **`6144–8192 MiB`** works best (set **`0`** to turn off). You can point **Temp SSD Cache Folder** to any fast secondary NVMe SSD (e.g., `D:\TempCache`).
+- **CPU Thread Scheduling:** Leave on **`Auto`** (auto-tunes for Intel hybrid P/E-cores and AMD X3D V-Cache), or pick **`Intel P-Core`**, **`AMD X3D V-Cache`**, or **`Off`** explicitly.
+- **0 Debug Mode:** Leave **On** for maximum performance (disables debug overhead during play).
+- **Updates:** **Check for updates on startup** is enabled by default under **Advanced → Updates** (you can also click **Check for updates** manually).
 
 ## Quick Troubleshooting
 
