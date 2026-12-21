@@ -9,14 +9,14 @@
 > [!IMPORTANT]
 > KytyPS5-zm-perf is not affiliated with Sony Interactive Entertainment or PlayStation. This project does not distribute games, keys, or copyrighted system software. Use only game dumps that you have legally obtained from your own console.
 
-## Latest Stable Highlights (`perf/phase2-memmap`)
+## Latest Stable Release — v9 (`stable-2026-12-21-v9`)
 
 - **Major CPU & GPU Performance Gains (ThinLTO + PGO-v10):** Async caller-driven buffer downloads, fast buffer-write & BDA dirty-page filtering, local 4 MiB region buffer proofs (`+4–7%` FPS in heavy open-world spin/standing), shared-lock repeat render-target acquisition, and compute shader wave-pair optimizations cutting top compute shader times by up to 49%.
 - **Native Vulkan AMD FSR Frame Generation (FSR 3.1 / 4):** Works on AMD, Intel, and NVIDIA GPUs with async compute workloads, real frame-delta timing, dedicated Vulkan queues, `F2` overlay stats, and zero overhead when Off (fetch official DLLs via **`Get-AMD-FSR.cmd`**).
-- **NVIDIA Reflex Low Latency & 2×–4× DLSS Frame Generation:** Native `VK_NV_low_latency2` and Streamline Reflex (`Off` / `On` / `On + Boost`) alongside RTX 40/50 DLSS Frame Generation (**`Get-NVIDIA-DLSS.cmd`**), plus clean native **Screen + Render resolution** controls.
+- **NVIDIA Reflex Low Latency & 2×–4× DLSS Frame Generation:** Native `VK_NV_low_latency2` and Streamline Reflex (`Off` / `On` / `On + Boost`) alongside RTX 40/50 DLSS Frame Generation (**`Get-NVIDIA-DLSS.cmd`**), clean native **Screen + Render resolution** controls, and a Win32 guest-VA guard fix resolving the RTX 5090 / 32 GB+ GPU DLSS FG startup/frame-49 crash.
 - **3-Tier Vulkan GPL Monolithic Upgrade (`KYTY_GPL=1`):** Cache-first monolithic probe, fast-link on miss to prevent stutter, and E-core background promotion to full-speed monolithic pipelines (zero overhead when GPL is Off).
 - **Automatic zstd Pipeline Cache Compression:** Transparently compresses `_PipelineCache/<title>.bin` on disk (`KYTY_PIPELINE_CACHE_ZSTD=1` default) to save disk space with zero startup penalty.
-- **PC-Style Graphics Launcher & Live VRAM Meter:** Redesigned Graphics tab with quality presets, custom settings, a pinned live VRAM usage bar in the header banner, and Cross-CPU Startup Scheduling (`Auto` / `Intel P-Core` / `AMD X3D V-Cache` / `Off`).
+- **PC-Style Graphics Launcher & Live VRAM Meter:** Redesigned Graphics tab with `Low` / `Medium` / `High` / `Ultra` / `Custom` presets, a pinned live VRAM usage bar in the header banner, **Skip Sony Intro** toggle, and Cross-CPU Startup Scheduling (`Auto` / `Intel P-Core` / `AMD X3D V-Cache` / `Off`).
 
 ## Beginner's Quick Start (First-Time Setup)
 
@@ -69,7 +69,32 @@ Follow these steps in order — it takes just a few minutes and avoids almost ev
 | **RAM** | **16 GB** (keep RAM Shader Cache at `1024–2048 MiB` + Windows pagefile enabled) | **32 GB+** (keeps ~4 GB pinned GPU memory + `2048–3072 MiB` shader store without paging) |
 | **Storage** | SSD with at least **10 GB** free for `_PipelineCache` and temporary session cache | Fast **NVMe SSD** (optional dedicated drive for **Temp SSD Cache Folder**) |
 
-## Graphics & Memory Tuning Tips (Plain-English Guide)
+## Tuning Your Graphics Settings (Plain-English Guide)
+
+Start by clicking **Apply Recommended Settings** in **Launcher → Graphics** — it auto-detects your GPU VRAM, RAM, and CPU and picks safe defaults. From there, use the PC-style controls in the **Graphics** tab to dial in your FPS vs. visuals:
+
+### 1. Pick a Graphics Quality Preset (Watch the Live VRAM Bar)
+The **pinned VRAM bar** in the launcher header updates live as you change settings. Keep the estimate **at least 1–1.5 GB below your GPU's VRAM** so Windows and Frame Generation have breathing room:
+
+| Preset | Render Res | Textures | RTGI (Ray-Traced Lighting) | Anisotropic Filtering | Best For |
+|---|---|---|---|---|---|
+| **Low** | `900p` | Low | Off | `4×` | **8 GB GPUs** or maximum raw FPS |
+| **Medium** | `1080p` | Medium | Off | `8×` | **8–12 GB GPUs** (great balance with Frame Gen on) |
+| **High** | `1440p` | High | On | `16×` | **12–16 GB GPUs** |
+| **Ultra** | `Dynamic` (PS5 native) | Ultra | On | `16×` | **16–32 GB GPUs** |
+| **Custom** | Your choice | Your choice | Your choice | Your choice | Any mix (e.g., High textures + `1080p` + RTGI Off) |
+
+### 2. Best Settings for Higher FPS & Smoothness
+- **Frame Generation (Biggest Smoothness Boost):**
+  - **NVIDIA RTX 40 / 50 series:** Run **`Get-NVIDIA-DLSS.cmd`**, enable **NVIDIA DLSS Frame Generation** (`2×`, or `3×`/`4×` on RTX 50), and set **NVIDIA Reflex** to **`On`** (or **`On + Boost`**) for lower input lag.
+  - **AMD / Intel / older NVIDIA GPUs:** Run **`Get-AMD-FSR.cmd`** and enable **AMD FSR Frame Generation (FSR 3.1 / 4)**.
+  - *VRAM tip:* Frame Generation uses roughly `450 MiB` at 1080p, `700 MiB` at 1440p, and `1200 MiB` at 4K — drop **Textures** or **Render Resolution** one step if the VRAM bar turns tight.
+- **RTGI (Ray-Traced Global Illumination):** Turning **RTGI Off** saves ~1.1 GB of VRAM and gives a large GPU FPS boost on 8–12 GB cards.
+- **Screen vs. Render Resolution:** Set **Screen Resolution** to your monitor's native resolution (`1080p` / `1440p` / `4K`), and lower **Render Resolution** (`900p` / `1080p` / `1440p`) if you are GPU-bound.
+- **Vulkan GPL (`KYTY_GPL`):** Turn **On** if you notice shader stutter when entering new areas (compiles fast-link pipelines immediately and upgrades them in the background on E-cores). Once your shader cache is warm, **Off** gives slightly higher peak FPS.
+- **CPU Scheduling:** Leave on **`Auto`** (automatically tunes for Intel hybrid P/E-cores and AMD X3D V-Cache), or pick **`Intel P-Core`** / **`AMD X3D V-Cache`** explicitly if needed.
+
+### 3. Memory & Cache Tuning (Advanced)
 
 If **Apply Recommended Settings** already runs smoothly, you don't need to change anything. If you want to fine-tune for your PC:
 
