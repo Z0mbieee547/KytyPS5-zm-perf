@@ -60,6 +60,14 @@ Follow these steps in order — it takes just a few minutes and avoids almost ev
 - Click **Play**!
 - Press **`F2`** in-game to show/hide the FPS overlay, or **`Shift+F2`** for detailed VRAM and frame-time telemetry.
 
+> [!IMPORTANT]
+> **Touchpad & Hammer / Forging Controls (*Ghost of Yōtei*):**
+> - **Touchpad (Swiping, Painting, Shamisen, Guiding Wind):** Press **`F6`** on your keyboard to enter **Touchpad Mode**, then **hold Left-Click and draw/swipe on screen with your mouse**. Press **`F6`** again to exit Touchpad Mode. *(DualSense touchpads work natively.)*
+> - **Blacksmithing / Hammer (Lift & Strike):**
+>   - **DualSense / DualShock 4:** Lift and swing the controller normally (native gyro).
+>   - **Xbox / non-gyro controllers:** Press **`Back` / `View`** to toggle Emulated Gyro mode, push **Right Stick Up** to lift and **Right Stick Down** to hammer, then press **`Back` / `View`** again to exit.
+>   - **Keyboard:** Use **`T`** (lift) and **`G`** (hammer/strike) while Emulated Gyro is enabled (bind `GyroToggle` in input settings), or switch forging to button controls in the game's Accessibility menu (**`C`** = `R2`).
+
 ## System Requirements
 
 | Component | Minimum | Recommended |
