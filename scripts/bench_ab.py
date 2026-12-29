@@ -12,6 +12,16 @@ REC_START_RE = re.compile(r"LIVE_PAD_RECORD\s+start\s+path=.*\s+ok=([01])")
 REC_STOP_RE = re.compile(r"LIVE_PAD_RECORD\s+stop\s+records=(\d+)\s+duration_ms=(\d+)")
 REPLAY_START_RE = re.compile(r"LIVE_PAD_REPLAY\s+start\s+path=.*\s+records=(\d+)\s+duration_ms=(\d+)\s+ok=([01])")
 SB_STOP_RE = re.compile(r"LIVE_SHADER_BENCH\s+stop\s+shaders=(\d+)")
+PROFILE_RE = re.compile(
+    r"LIVE_PROFILE\s+label=(\S+)\s+sec=([\d.]+)\s+frames=(\d+)\s+measured_ms=([\d.]+)\s+"
+    r"accounted_ms=([\d.]+)\s+overhead_ms=([\d.]+)\s+overhead_pct=([\d.]+)%\s+panel_ms=([\d.]+)"
+)
+PROFILE_PART_RE = re.compile(
+    r"LIVE_PROFILE_PART\s+label=(\S+)\s+part=(\S+)\s+ms=([\d.]+)\s+pct=([\d.]+)%\s+calls=(\d+)"
+)
+PROFILE_SUB_RE = re.compile(
+    r"LIVE_PROFILE_SUB\s+label=(\S+)\s+parent=(\S+)\s+part=(\S+)\s+ms=([\d.]+)\s+pct=([\d.]+)%\s+calls=(\d+)"
+)
 
 def sample_gpu_while(stop_evt, samples):
     cmd = ["nvidia-smi", "--query-gpu=utilization.gpu,utilization.memory,power.draw,clocks.gr,memory.used", "--format=csv,noheader,nounits"]
@@ -51,7 +61,35 @@ def get_replay_duration_sec(replay_path):
                 except ValueError: pass
     return last_ms / 1000.0 if last_ms > 0 else 0.0
 
-def send_live_cmd(live_file, log_file, cmd_id, lines, expected_label, expected_set, measure_sec, settle_sec, expect_replay=False):
+def parse_profile_chunk(chunk, expected_label):
+    summary = None
+    for m in PROFILE_RE.finditer(chunk):
+        if m.group(1) == expected_label:
+            summary = {
+                "measured_ms": float(m.group(4)),
+                "accounted_ms": float(m.group(5)),
+                "overhead_ms": float(m.group(6)),
+                "overhead_pct": float(m.group(7)),
+                "panel_ms": float(m.group(8)),
+                "parts": {},
+                "subs": {},
+            }
+            break
+    if summary is None:
+        return None
+    for m in PROFILE_PART_RE.finditer(chunk):
+        if m.group(1) == expected_label:
+            summary["parts"][m.group(2)] = {
+                "ms": float(m.group(3)), "pct": float(m.group(4)), "calls": int(m.group(5)),
+            }
+    for m in PROFILE_SUB_RE.finditer(chunk):
+        if m.group(1) == expected_label:
+            summary["subs"][(m.group(2), m.group(3))] = {
+                "ms": float(m.group(4)), "pct": float(m.group(5)), "calls": int(m.group(6)),
+            }
+    return summary
+
+def send_live_cmd(live_file, log_file, cmd_id, lines, expected_label, expected_set, measure_sec, settle_sec, expect_replay=False, expect_profile=False):
     start_pos = log_file.stat().st_size if log_file.exists() else 0
     tmp = live_file.with_suffix(".tmp")
     tmp.write_text(f"id {cmd_id}\n" + "\n".join(lines) + "\n", encoding="utf-8")
@@ -62,7 +100,8 @@ def send_live_cmd(live_file, log_file, cmd_id, lines, expected_label, expected_s
     t = threading.Thread(target=sample_gpu_while, args=(stop_evt, gpu_samples), daemon=True)
     t.start()
     deadline = time.time() + measure_sec + 15.0
-    found_measure, found_set, found_replay = None, None, None
+    end_marker = f"LIVE_END id={cmd_id}"
+    found_measure, found_set, found_replay, found_profile = None, None, None, None
     try:
         while time.time() < deadline:
             if log_file.exists():
@@ -76,16 +115,21 @@ def send_live_cmd(live_file, log_file, cmd_id, lines, expected_label, expected_s
                 if expect_replay and found_replay is None:
                     mr = REPLAY_START_RE.search(chunk)
                     if mr: found_replay = int(mr.group(3))
-                for m in MEASURE_RE.finditer(chunk):
-                    if m.group(1) == expected_label:
-                        found_measure = {
-                            "label": m.group(1), "sec": float(m.group(2)), "frames": int(m.group(3)),
-                            "fps": float(m.group(4)), "p50": float(m.group(5)), "p95": float(m.group(6)),
-                            "p99": float(m.group(7)), "render_cpu": float(m.group(8)),
-                        }
-                        break
+                if found_measure is None:
+                    for m in MEASURE_RE.finditer(chunk):
+                        if m.group(1) == expected_label:
+                            found_measure = {
+                                "label": m.group(1), "sec": float(m.group(2)), "frames": int(m.group(3)),
+                                "fps": float(m.group(4)), "p50": float(m.group(5)), "p95": float(m.group(6)),
+                                "p99": float(m.group(7)), "render_cpu": float(m.group(8)),
+                            }
+                            break
                 if found_measure is not None:
-                    break
+                    if not expect_profile:
+                        break
+                    if end_marker in chunk:
+                        found_profile = parse_profile_chunk(chunk, expected_label)
+                        break
             time.sleep(0.15)
     finally:
         stop_evt.set()
@@ -96,6 +140,10 @@ def send_live_cmd(live_file, log_file, cmd_id, lines, expected_label, expected_s
         raise RuntimeError(f"LIVE_PAD_REPLAY FAILED (ok={found_replay})")
     if found_measure is None:
         raise RuntimeError(f"Timed out waiting for LIVE_MEASURE label={expected_label}")
+    if expect_profile:
+        if found_profile is None:
+            raise RuntimeError(f"Timed out waiting for LIVE_PROFILE label={expected_label}")
+        found_measure["profile"] = found_profile
     for i, k in enumerate(("gpu_util", "mem_util", "gpu_w", "gpu_mhz", "vram_mib")):
         found_measure[k] = statistics.mean(x[i] for x in gpu_samples) if gpu_samples else 0.0
     return found_measure
@@ -114,6 +162,57 @@ def summarize(name, rows):
         "gpu_util": statistics.mean(r["gpu_util"] for r in rows), "gpu_w": statistics.mean(r["gpu_w"] for r in rows),
         "min_fps": min(r["fps"] for r in rows), "max_fps": max(r["fps"] for r in rows),
     }
+
+def aggregate_profiles(rows):
+    profs = [r["profile"] for r in rows if r.get("profile")]
+    if not profs:
+        return None
+    part_keys = sorted({k for p in profs for k in p["parts"]})
+    sub_keys = sorted({k for p in profs for k in p["subs"]})
+    return {
+        "count": len(profs),
+        "measured_ms": statistics.mean(p["measured_ms"] for p in profs),
+        "accounted_ms": statistics.mean(p["accounted_ms"] for p in profs),
+        "overhead_ms": statistics.mean(p["overhead_ms"] for p in profs),
+        "overhead_pct": statistics.mean(p["overhead_pct"] for p in profs),
+        "panel_ms": statistics.mean(p["panel_ms"] for p in profs),
+        "parts": {k: statistics.mean(p["parts"].get(k, {}).get("ms", 0.0) for p in profs) for k in part_keys},
+        "subs": {k: statistics.mean(p["subs"].get(k, {}).get("ms", 0.0) for p in profs) for k in sub_keys},
+    }
+
+def print_profile_baseline(rows):
+    agg = aggregate_profiles(rows)
+    if not agg:
+        return
+    base_ms = agg["measured_ms"] if agg["measured_ms"] > 0 else 1.0
+    print(f"\n=== FRAME PROFILE BREAKDOWN (mean across {agg['count']} rounds) ===")
+    print(f"  measured={agg['measured_ms']:.2f}ms | accounted={agg['accounted_ms']:.2f}ms | overhead={agg['overhead_ms']:.2f}ms ({agg['overhead_pct']:.1f}%) | panel={agg['panel_ms']:.2f}ms")
+    for part, ms in sorted(agg["parts"].items(), key=lambda kv: -kv[1]):
+        print(f"  {part:22s} | {ms:6.2f} ms/frame ({ms / base_ms * 100.0:5.1f}%)")
+        subs = [(sk[1], sms) for sk, sms in agg["subs"].items() if sk[0] == part]
+        for sub, sms in sorted(subs, key=lambda kv: -kv[1]):
+            print(f"    {sub:20s} | {sms:6.2f} ms/frame ({sms / base_ms * 100.0:5.1f}%)")
+
+def print_profile_ab(rows_a, rows_b, name_a, name_b):
+    pa, pb = aggregate_profiles(rows_a), aggregate_profiles(rows_b)
+    if not pa or not pb:
+        return
+    print(f"\n=== FRAME PROFILE BREAKDOWN A/B ({name_a} vs {name_b}, mean ms/frame) ===")
+    print(
+        f"  overhead: A={pa['overhead_ms']:.2f}ms ({pa['overhead_pct']:.1f}%) -> B={pb['overhead_ms']:.2f}ms ({pb['overhead_pct']:.1f}%) | "
+        f"panel: A={pa['panel_ms']:.2f}ms -> B={pb['panel_ms']:.2f}ms"
+    )
+    all_parts = sorted(set(pa["parts"]) | set(pb["parts"]), key=lambda k: -max(pa["parts"].get(k, 0.0), pb["parts"].get(k, 0.0)))
+    all_subs = set(pa["subs"]) | set(pb["subs"])
+    for part in all_parts:
+        va, vb = pa["parts"].get(part, 0.0), pb["parts"].get(part, 0.0)
+        dp = ((vb - va) / va * 100.0) if va > 0.0 else 0.0
+        print(f"  {part:22s} | A={va:6.2f}ms -> B={vb:6.2f}ms ({vb - va:+6.2f}ms, {dp:+5.1f}%)")
+        child_keys = sorted([sk for sk in all_subs if sk[0] == part], key=lambda k: -max(pa["subs"].get(k, 0.0), pb["subs"].get(k, 0.0)))
+        for sk in child_keys:
+            sa_v, sb_v = pa["subs"].get(sk, 0.0), pb["subs"].get(sk, 0.0)
+            sdp = ((sb_v - sa_v) / sa_v * 100.0) if sa_v > 0.0 else 0.0
+            print(f"    {sk[1]:20s} | A={sa_v:6.2f}ms -> B={sb_v:6.2f}ms ({sb_v - sa_v:+6.2f}ms, {sdp:+5.1f}%)")
 
 
 def load_shader_csv(path):
@@ -192,6 +291,7 @@ def main():
     ap.add_argument("--spin-rx", type=int, default=180)
     ap.add_argument("--record", help="Record live pad inputs to file for --seconds")
     ap.add_argument("--replay", help="Replay recorded pad inputs during each round")
+    ap.add_argument("--profile-breakdown", action="store_true", help="Use profile_measure instead of measure and print per-bucket frame-time breakdown / A/B deltas")
     ap.add_argument("--shader-bench", action="store_true", help="Also run camera-independent per-shader A/B comparison")
     ap.add_argument("--shader-bench-sec", type=float, default=6.0, help="Seconds per A/B window for per-shader bench")
     ap.add_argument("--shader-bench-only", action="store_true", help="Run only camera-independent per-shader A/B comparison")
@@ -256,22 +356,26 @@ def main():
     else:
         measure_sec = args.seconds if args.seconds is not None else 8.0
     mode_desc = f"replay={replay_path.name}" if replay_path else f"spin={args.spin}"
+    measure_cmd = "profile_measure" if args.profile_breakdown else "measure"
 
     if args.baseline:
-        print(f"=== CLEAN BASELINE ({args.rounds} x {measure_sec:.2f}s, {mode_desc}) ===")
+        hdr = "PROFILED BASELINE" if args.profile_breakdown else "CLEAN BASELINE"
+        print(f"=== {hdr} ({args.rounds} x {measure_sec:.2f}s, {mode_desc}) ===")
         rows = []
         for i in range(1, args.rounds + 1):
             label = f"base_{i}"
             lines = ([f"pad_replay {replay_path}"] if replay_path else ([f"pad 128 128 {args.spin_rx} 128 0 {measure_sec + 0.5:.2f}"] if args.spin else []))
-            lines.append(f"measure {measure_sec:.2f} {label}")
+            lines.append(f"{measure_cmd} {measure_sec:.2f} {label}")
             if replay_path: lines.append("pad_replay_stop")
-            r = send_live_cmd(live_file, log_file, cmd_id, lines, label, None, measure_sec, 0.0, expect_replay=bool(replay_path))
+            r = send_live_cmd(live_file, log_file, cmd_id, lines, label, None, measure_sec, 0.0, expect_replay=bool(replay_path), expect_profile=args.profile_breakdown)
             cmd_id += 1
             print_row(r)
             rows.append(r)
         s = summarize("BASELINE", rows)
         print("-" * 92)
         print(f"  AGGREGATE  | {s['fps']:6.2f} FPS ({s['avg_ms']:5.2f}ms) | p50={s['p50']:5.2f} p95={s['p95']:5.2f} p99={s['p99']:5.2f} | cpu={s['render_cpu']:5.2f}ms | GPU={s['gpu_util']:4.1f}% {s['gpu_w']:5.1f}W | range=[{s['min_fps']:.2f}, {s['max_fps']:.2f}]")
+        if args.profile_breakdown:
+            print_profile_baseline(rows)
         return
 
     if not args.switch:
@@ -287,9 +391,9 @@ def main():
             lines = [f"set {args.switch} {val}", f"sleep {args.settle:.2f}"]
             if replay_path: lines.append(f"pad_replay {replay_path}")
             elif args.spin: lines.append(f"pad 128 128 {args.spin_rx} 128 0 {measure_sec + 0.5:.2f}")
-            lines.append(f"measure {measure_sec:.2f} {label}")
+            lines.append(f"{measure_cmd} {measure_sec:.2f} {label}")
             if replay_path: lines.append("pad_replay_stop")
-            r = send_live_cmd(live_file, log_file, cmd_id, lines, label, (args.switch, val), measure_sec, args.settle, expect_replay=bool(replay_path))
+            r = send_live_cmd(live_file, log_file, cmd_id, lines, label, (args.switch, val), measure_sec, args.settle, expect_replay=bool(replay_path), expect_profile=args.profile_breakdown)
             cmd_id += 1
             print_row(r)
             bucket.append(r)
@@ -301,6 +405,8 @@ def main():
     for s in (sa, sb):
         print(f"  {s['name']:10s} | {s['fps']:6.2f} FPS ({s['avg_ms']:5.2f}ms) | p50={s['p50']:5.2f} p95={s['p95']:5.2f} p99={s['p99']:5.2f} | cpu={s['render_cpu']:5.2f}ms | GPU={s['gpu_util']:4.1f}% {s['gpu_w']:5.1f}W")
     print(f"  DELTA      | {dfps:+6.2f} FPS ({dpct:+5.2f}%) | {sb['avg_ms']-sa['avg_ms']:+6.2f} ms/frame | STRICT GATE (every B > every A): {'PASS' if strict else 'FAIL'}")
+    if args.profile_breakdown:
+        print_profile_ab(rows_a, rows_b, sa["name"], sb["name"])
     if args.shader_bench:
         run_shader_bench_ab(live_file, log_file, cmd_id, args.switch, args.val_a, args.val_b, args.shader_bench_sec, args.settle, args.spin, args.spin_rx)
 
