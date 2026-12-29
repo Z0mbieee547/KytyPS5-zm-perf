@@ -13,6 +13,7 @@
 //     set <name> <value>           toggle any LiveSwitch live
 //     switches                     list all registered LiveSwitch values
 //     measure <seconds> [label]    measure clean presented FPS, p50/p95/p99 ms, and render-thread CPU ms/frame
+//     profile_measure <sec> [lbl]  same as measure, plus headless FrameProfile per-stage breakdown (Workflow 03 soft A/B)
 //     sleep <seconds>              pause between scripted A/B steps
 //     pgo <path>                   dump LLVM PGO .profraw profile on demand (when built with PGO-gen)
 //     pad_record_start <path>      record live controller state transitions to <path>

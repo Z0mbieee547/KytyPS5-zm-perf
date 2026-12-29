@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/gpuTimer.h"
 
+#include "common/frameProfile.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/debugSample.h"
@@ -211,6 +212,10 @@ void Accumulate(State& s, const Chunk& chunk) {
 	}
 	s.cbs++;
 	s.busy += end - begin;
+	if (Common::FrameProfile::Enabled() && chunk.commands.empty() && chunk.marks.empty()) {
+		const auto busy_ns = static_cast<uint64_t>(static_cast<double>(end - begin) * s.ns_per_tick);
+		Common::FrameProfile::AddExternalNs(Common::FrameProfile::Bucket::GpuRunningCmdBufs, busy_ns);
+	}
 	if (s.last_end != 0 && begin > s.last_end) {
 		s.gap += begin - s.last_end;
 	}
@@ -243,8 +248,18 @@ void Accumulate(State& s, const Chunk& chunk) {
 		if (command.marker < s.marker_costs.size()) s.marker_costs[command.marker].ticks += ticks;
 		if (mark) {
 			s.marked += ticks;
+			if (Common::FrameProfile::Enabled()) {
+				const auto ns = static_cast<uint64_t>(static_cast<double>(ticks) * s.ns_per_tick);
+				Common::FrameProfile::AddExternalNs(Common::FrameProfile::Bucket::GpuEmuCallbacks, ns);
+			}
 		} else {
 			s.cmd += ticks;
+			if (Common::FrameProfile::Enabled()) {
+				const auto ns = static_cast<uint64_t>(static_cast<double>(ticks) * s.ns_per_tick);
+				const auto b  = command.kind == 'c' ? Common::FrameProfile::Bucket::GpuComputeDispatches
+				                                    : Common::FrameProfile::Bucket::GpuDraws;
+				Common::FrameProfile::AddExternalNs(b, ns);
+			}
 		}
 	}
 	for (const auto& command: chunk.commands) {

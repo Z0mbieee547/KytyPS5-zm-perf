@@ -1,4 +1,5 @@
 #include "common/liveControl.h"
+#include "common/frameProfile.h"
 #include "common/shaderBench.h"
 
 #include <algorithm>
@@ -276,6 +277,21 @@ void PollLoop() {
 					(void)(iss >> label);
 					RunMeasure(sec, label);
 				}
+			} else if (cmd == "profile_measure") {
+				double      sec = 5.0;
+				std::string label;
+				if (iss >> sec) {
+					(void)(iss >> label);
+					Common::FrameProfile::SetSourceEnabled(Common::FrameProfile::Source::LiveControl, true);
+					const auto snap0 = Common::FrameProfile::CaptureSnapshot();
+					RunMeasure(sec, label);
+					const auto snap1 = Common::FrameProfile::CaptureSnapshot();
+					Common::FrameProfile::SetSourceEnabled(Common::FrameProfile::Source::LiveControl, false);
+					const auto        delta  = Common::FrameProfile::ComputeDelta(snap0, snap1);
+					const std::string report = Common::FrameProfile::FormatLiveReport(delta, label.c_str());
+					std::fwrite(report.data(), 1, report.size(), stderr);
+					std::fflush(stderr);
+				}
 			} else if (cmd == "sleep") {
 				double sec = 1.0;
 				if (iss >> sec && sec > 0.0 && sec <= 120.0) {
@@ -430,6 +446,7 @@ void RegisterRenderThread() {
 }
 
 void NotePresent() {
+	Common::FrameProfile::NoteFrame();
 	EnsureStarted();
 	auto& s = GetState();
 	if (!s.active.load(std::memory_order_relaxed)) return;

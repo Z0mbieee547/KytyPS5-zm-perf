@@ -594,6 +594,12 @@ add_executable(stall_watchdog_tests EXCLUDE_FROM_ALL
 target_link_libraries(stall_watchdog_tests common)
 target_include_directories(stall_watchdog_tests PRIVATE ${inc_headers})
 
+add_executable(frame_profile_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/FrameProfileTests.cpp"
+)
+target_link_libraries(frame_profile_tests common)
+target_include_directories(frame_profile_tests PRIVATE ${inc_headers})
+
 add_executable(shader_vertex_metadata_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ShaderVertexMetadataTests.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/hostMemory.cpp"

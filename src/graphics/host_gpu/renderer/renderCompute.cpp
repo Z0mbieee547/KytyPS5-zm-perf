@@ -1,3 +1,4 @@
+#include "common/frameProfile.h"
 #include "common/shaderBench.h" // KYTY_TRACE_SHADER_BENCH (diagnostic)
 #include "common/slowFrame.h" // KYTY_TRACE_SLOW_FRAMES (diagnostic)
 #include "common/stallWatchdog.h"
@@ -560,7 +561,8 @@ bool TryCaptureFsr3ForStreamline(RenderContext& ctx, vk::CommandBuffer cmd, cons
 void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
                                     uint32_t thread_group_x, uint32_t thread_group_y,
                                     uint32_t thread_group_z, uint32_t mode, bool async_compute) {
-	const Common::SlowFrame::Scope slow_frame_scope(Common::SlowFrame::DispatchOp); // KYTY_TRACE_SLOW_FRAMES
+	const Common::SlowFrame::Scope    slow_frame_scope(Common::SlowFrame::DispatchOp); // KYTY_TRACE_SLOW_FRAMES
+	const Common::FrameProfile::Scope fp_dispatch(Common::FrameProfile::Bucket::ExecRecordDrawDispatch);
 	Common::ShaderBench::Scope     shader_bench(async_compute ? Common::ShaderBench::Kind::CsAsync
 	                                                          : Common::ShaderBench::Kind::CsDirect); // KYTY_TRACE_SHADER_BENCH
 	CleanDraws::NoteBreak(async_compute ? CleanDraws::BreakAsync : CleanDraws::BreakDispatch); // KYTY_TRACE_CLEAN_DRAWS
@@ -739,6 +741,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	} const plan_buffers_scope {use_plan};
 	if (plan_buffers_scope.on) PlanBuffersBegin();
 	for (uint32_t preparation = chunk_check ? 0u : 1u; preparation < 2u; preparation++) {
+		const Common::FrameProfile::Scope fp_bind_disp(Common::FrameProfile::Bucket::ExecBindDispatchResources);
 		// The first preparation (the oracle's) into bindings of its own.
 		auto&             prepared       = preparation == 0u ? ChunkScratchBindings(4) : bindings;
 		PreparedBindings* prepared_stage = &prepared;
@@ -1168,6 +1171,7 @@ void RenderExecutor::EnsureIndirectThreadDimsPipeline() {
 
 void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
                                         uint64_t args_addr, uint32_t mode, bool async_compute) {
+	const Common::FrameProfile::Scope fp_dispatch(Common::FrameProfile::Bucket::ExecRecordDrawDispatch);
 	GpuBurnAt(async_compute ? GpuBurnSite::DispatchAsync : GpuBurnSite::DispatchGfx); // as DispatchDirect's
 	Common::ShaderBench::Scope shader_bench(async_compute ? Common::ShaderBench::Kind::CsAsyncIndirect
 	                                                      : Common::ShaderBench::Kind::CsIndirect); // KYTY_TRACE_SHADER_BENCH

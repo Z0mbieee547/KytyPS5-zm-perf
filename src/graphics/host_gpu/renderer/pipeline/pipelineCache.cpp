@@ -11,6 +11,7 @@
 #include "common/emulatorConfig.h"
 #include "common/envRead.h"
 #include "common/file.h"
+#include "common/frameProfile.h"
 #include "common/logging/log.h"
 #include "common/lookupMemo.h"
 #include "common/onceValue.h"
@@ -1008,6 +1009,7 @@ struct PipelineCache::ProgramCache {
 		// A plain block, not a lambda: a lambda inside this template would make `entry` a dependent type.
 		decltype(programs)::iterator entry;
 		{
+			const Common::FrameProfile::Scope fp_find(Common::FrameProfile::Bucket::ResolveFindProgram);
 			KYTY_PROFILER_BLOCK("ProgramCache::Lookup");
 			const DispatchSubTimer key_timer(std::is_same_v<InputInfo, ShaderComputeInputInfo> ? DispatchSub::KeyFind
 			                                                                                   : DispatchSub::GLookup);
@@ -1066,6 +1068,7 @@ struct PipelineCache::ProgramCache {
 					if (!resolved) mr_timer.emplace(DispatchSub::GMr);
 				}
 				if (!resolved) {
+					const Common::FrameProfile::Scope fp_tables(Common::FrameProfile::Bucket::ResolveWalkTables);
 					KYTY_PROFILER_BLOCK("MaterializeResources");
 					const bool perf_walk  = Common::EnvRead::PerfLines();
 					const auto walk_begin = perf_walk ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
@@ -1086,6 +1089,7 @@ struct PipelineCache::ProgramCache {
 				}
 				KYTY_PROFILER_BLOCK("ProgramCache::FindPermutation");
 				{
+					const Common::FrameProfile::Scope fp_perm(Common::FrameProfile::Bucket::ResolveMatchVariant);
 					const DispatchSubTimer permutation_timer(std::is_same_v<InputInfo, ShaderComputeInputInfo>
 					                                             ? DispatchSub::Permutation
 					                                             : DispatchSub::GPerm);

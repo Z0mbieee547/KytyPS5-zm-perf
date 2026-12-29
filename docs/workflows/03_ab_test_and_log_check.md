@@ -18,7 +18,7 @@ Record real gameplay inputs (D-pad, walking/sprinting, rapid camera pans) once s
 3. **Boot 1 — Single-Boot Live Sweep:**
    - Auto-restore save -> launch clean (`scripts/launch_bench.ps1`, **zero** `KYTY_TRACE_*` flags) -> auto-press DS4 Cross on **Continue** -> verify in-game VRAM + visual `screenshot` (never benchmark on the title screen):
      `python scripts/auto_bench.py --save-restore <name>_save --run-route camera_pan_stress --switch <name> --sweep 0,1 --rounds 3 --tag exp`
-   - Run `presentmon_capture`, `tracy_capture_summary`, and `bench_ab.py --shader-bench` inside this same boot.
+   - Run `presentmon_capture`, `tracy_capture_summary`, and `bench_ab.py --shader-bench` inside this same boot. For fast headless per-stage attribution (soft A/B gate without ImGui panel cost), use `profile_measure <seconds> [label]` in `KYTY_LIVE_FILE` to emit `LIVE_PROFILE` / `LIVE_PROFILE_PART` / `LIVE_PROFILE_SUB` alongside `LIVE_MEASURE`.
    - If the live sweep fails or regresses camera-pan hitches, stop immediately—zero extra boots needed.
 4. **Boot 2 — Final Promotion Gate (Direct vs Clean `main`):**
    - Run clean `main` vs candidate on the exact same restored save and `.pad` routes, then compare PresentMon CSVs:

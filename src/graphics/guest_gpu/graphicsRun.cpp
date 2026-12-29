@@ -13,6 +13,7 @@
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/envRead.h"
+#include "common/frameProfile.h"
 #include "common/liveAb.h"
 #include "common/logging/log.h"
 #include "common/onceValue.h"
@@ -1066,7 +1067,8 @@ void GuestGpu::ExecutionThread() {
 				std::optional<Common::LiveAb::BusyScope>* live;
 			} scopes {&perf_process, &live_busy};
 			const uint64_t claim_t0 = ChunkLead::PeekCensusOn() ? ChunkLead::Tsc() : 0; // (way B measurement)
-			const Common::SlowFrame::Scope slow_claim(Common::SlowFrame::Claim); // KYTY_TRACE_SLOW_FRAMES
+			const Common::SlowFrame::Scope    slow_claim(Common::SlowFrame::Claim); // KYTY_TRACE_SLOW_FRAMES
+			const Common::FrameProfile::Scope fp_claim(Common::FrameProfile::Bucket::ExecCheckResolvedAhead);
 			ClaimResolved(
 			    *operation,
 			    [](void* context, bool waiting) {
@@ -1468,6 +1470,7 @@ void GuestGpu::ResolveThread() {
 			}
 			if (g_gpu_stage_stats) g_stage_stats.resolve_idle_ns.fetch_add(StageNowNs() - idle_start, std::memory_order_relaxed);
 		}
+		const Common::FrameProfile::Scope fp_resolve(Common::FrameProfile::Bucket::ResolveThreadWork);
 		// The register snapshots stay valid until the operation executed.
 		const auto& state    = operation->state;
 		const auto  kind     = operation->kind;
@@ -1660,6 +1663,7 @@ void GuestGpu::ResolveHelperThread(uint32_t index) {
 			ChunkLead::ResolveOperationStart();
 		}
 		const uint64_t lead_t0 = lead ? ChunkLead::Tsc() : 0;
+		const Common::FrameProfile::Scope fp_helper(Common::FrameProfile::Bucket::ResolveHelpersWork);
 		const bool     ok      = executor.ResolveTaskInto(*task->slot, *task);
 		if (lead) {
 			ChunkLead::NoteResolve(task->pass_id, task->dispatch, ChunkLead::Tsc() - lead_t0, ok);
@@ -2968,6 +2972,7 @@ void GuestGpu::ThreadRun(void* data) {
 }
 
 bool GuestGpu::Process(Submission& submission) {
+	const Common::FrameProfile::Scope fp_cp(Common::FrameProfile::Bucket::CommandProcessorWork);
 	const bool first_slice = !submission.started;
 	auto&      cp          = GetProcessor(submission.queue_id);
 	// BDA sync epoch: a submission starting or resuming sees the guest writes made before it.

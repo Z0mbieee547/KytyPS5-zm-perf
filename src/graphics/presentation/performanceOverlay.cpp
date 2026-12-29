@@ -4,6 +4,8 @@
 
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
+#include "common/envRead.h"
+#include "common/frameProfile.h"
 #include "common/hostStats.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/presentation/brushStroke.h"
@@ -102,6 +104,9 @@ struct Snapshot {
 	uint64_t                                                   history_first = 0; // id of history[0]
 	Clock::time_point                                          sample_time {};
 	LibKernel::Memory::DebugStats                              guest_memory;
+	Common::FrameProfile::Snapshot                             profile_prev {};
+	bool                                                       has_profile_prev = false;
+	Common::FrameProfile::Delta                                profile_delta {};
 };
 
 std::mutex            g_frame_mutex;
@@ -116,6 +121,13 @@ uint64_t                    g_host_generation = 0;
 std::condition_variable_any g_sampler_wait;
 std::jthread                g_sampler;
 
+bool OverlayProfileAllowed() noexcept {
+	if (Common::EnvRead::ZeroDebug()) return false;
+	const char* env = std::getenv("KYTY_OVERLAY_PROFILE");
+	if (env != nullptr && env[0] == '0') return false;
+	return true;
+}
+
 void SetOverlayEnabled(bool enabled) {
 	{
 		std::scoped_lock lock(g_host_mutex);
@@ -125,6 +137,8 @@ void SetOverlayEnabled(bool enabled) {
 			g_generation.fetch_add(1, std::memory_order_release);
 		}
 		Common::DebugCounters::SetEnabled(enabled);
+		Common::FrameProfile::SetSourceEnabled(Common::FrameProfile::Source::Overlay,
+		                                       enabled && OverlayProfileAllowed());
 	}
 	g_sampler_wait.notify_all();
 }
@@ -420,6 +434,17 @@ void Refresh(Snapshot& shown, const GraphicContext& graphics, Clock::time_point 
 	if (g_details.load(std::memory_order_acquire)) {
 		shown.guest_memory = LibKernel::Memory::GetDebugStats();
 	}
+	if (Common::FrameProfile::Enabled()) {
+		const auto cur = Common::FrameProfile::CaptureSnapshot();
+		if (shown.has_profile_prev) {
+			shown.profile_delta = Common::FrameProfile::ComputeDelta(shown.profile_prev, cur);
+		}
+		shown.profile_prev     = cur;
+		shown.has_profile_prev = true;
+	} else {
+		shown.has_profile_prev = false;
+		shown.profile_delta    = {};
+	}
 }
 
 void DlssOverlayRows(const Snapshot& shown) {
@@ -481,6 +506,64 @@ void DrawCompact(const Snapshot& shown) {
 		    Bytes(*host.system_memory_used) + " / " + Bytes(*host.system_memory_total));
 	}
 	ImGui::EndTable();
+}
+
+void DrawFrameBreakdown(const Snapshot& shown) {
+	if (!Common::FrameProfile::Enabled()) return;
+	const auto& d = shown.profile_delta;
+	if (d.frames == 0 || d.groups.empty()) return;
+	ImGui::SeparatorText("Where the frame's time goes");
+	if (ImGui::BeginTable("##frame_breakdown", 3, TABLE_FLAGS)) {
+		ImGui::TableNextRow();
+		ImGui::TableNextColumn();
+		ImGui::TextDisabled("Part");
+		ImGui::TableNextColumn();
+		ImGui::TextDisabled("ms/frame");
+		ImGui::TableNextColumn();
+		ImGui::TextDisabled("%%");
+		for (const auto& g: d.groups) {
+			ImGui::TableNextRow();
+			ImGui::TableNextColumn();
+			ImGui::TextUnformatted(g.label);
+			ImGui::TableNextColumn();
+			ImGui::Text("%5.1f", g.ms_per_frame);
+			ImGui::TableNextColumn();
+			ImGui::Text("%3.0f%%", g.pct_of_frame);
+			for (const auto& c: g.children) {
+				ImGui::TableNextRow();
+				ImGui::TableNextColumn();
+				ImGui::TextDisabled("  %s", c.label);
+				ImGui::TableNextColumn();
+				ImGui::TextDisabled("%5.1f", c.ms_per_frame);
+				ImGui::TableNextColumn();
+				ImGui::TextDisabled("%3.0f%%", c.pct_of_frame);
+			}
+			if (g.smaller_count > 0 && g.smaller_ms >= 0.05) {
+				ImGui::TableNextRow();
+				ImGui::TableNextColumn();
+				ImGui::TextDisabled("  %u smaller parts", g.smaller_count);
+				ImGui::TableNextColumn();
+				ImGui::TextDisabled("%5.1f", g.smaller_ms);
+				ImGui::TableNextColumn();
+				ImGui::TextDisabled("%3.0f%%", g.smaller_pct);
+			}
+		}
+		if (d.smaller_groups_count > 0 && d.smaller_groups_ms >= 0.05) {
+			ImGui::TableNextRow();
+			ImGui::TableNextColumn();
+			ImGui::TextDisabled("%u smaller parts", d.smaller_groups_count);
+			ImGui::TableNextColumn();
+			ImGui::TextDisabled("%5.1f", d.smaller_groups_ms);
+			ImGui::TableNextColumn();
+			ImGui::TextDisabled("%3.0f%%", d.smaller_groups_pct);
+		}
+		ImGui::EndTable();
+	}
+	ImGui::Text("Total %.1f ms   measured %.1f ms/frame   (%llu frames, %.1f s)", d.total_accounted_ms,
+	            d.measured_frame_ms, static_cast<unsigned long long>(d.frames), d.elapsed_s);
+	ImGui::TextDisabled("Overlay costs %.2f ms/frame: profile %.2f (%.1f%% of execution), panel %.2f",
+	                    d.profile_overhead_ms + d.panel_ms, d.profile_overhead_ms, d.profile_overhead_pct,
+	                    d.panel_ms);
 }
 
 void DrawFramesAndCpu(const Snapshot& shown, vk::Extent2D extent) {
@@ -726,6 +809,7 @@ float DrawPerformanceOverlay(const GraphicContext& graphics, vk::Extent2D extent
 	if (!PerformanceOverlayEnabled()) {
 		return 0.0f;
 	}
+	const uint64_t panel_t0 = Common::FrameProfile::Enabled() ? Common::FrameProfile::NowNs() : 0ull;
 	EnsureSampler();
 
 	static Snapshot shown;
@@ -819,8 +903,10 @@ float DrawPerformanceOverlay(const GraphicContext& graphics, vk::Extent2D extent
 				DrawMemoryAndIo(shown);
 				ImGui::EndTable();
 			}
+			DrawFrameBreakdown(shown);
 		} else {
 			DrawCompact(shown);
+			DrawFrameBreakdown(shown);
 		}
 #if defined(__APPLE__)
 		ImGui::TextDisabled(details ? "Cmd+Shift+P compact   Cmd+P hide"
@@ -839,6 +925,13 @@ float DrawPerformanceOverlay(const GraphicContext& graphics, vk::Extent2D extent
 	ImGui::PopStyleVar(5);
 	ImGui::PopStyleColor();
 	ImGui::PopFont();
+	if (panel_t0 != 0ull) {
+		const uint64_t panel_t1 = Common::FrameProfile::NowNs();
+		if (panel_t1 > panel_t0) {
+			Common::FrameProfile::AddExternalNs(Common::FrameProfile::Bucket::OverlayPanelDraw,
+			                                    panel_t1 - panel_t0);
+		}
+	}
 	return bottom;
 }
 

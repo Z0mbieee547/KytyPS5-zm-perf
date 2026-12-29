@@ -12,6 +12,7 @@
 - `set <name> <value>` — Flip a registered `Common::LiveSwitch` at runtime; logs `LIVE_SET <name>=<value> ok=1`.
 - `reset` / `status` — Restore all live switches to defaults or dump current values.
 - `measure <label> <seconds>` — Measure clean frame times and CPU exec time over `<seconds>` and emit a `LIVE_MEASURE` summary line.
+- `profile_measure <seconds> [label]` — Same as `measure`, plus headless `Common::FrameProfile` per-stage breakdown (`LIVE_PROFILE` / `LIVE_PROFILE_PART` / `LIVE_PROFILE_SUB`) for Workflow 03 Boot-1 soft A/B testing (zero ImGui panel overhead).
 - `pad <lx> <ly> <rx> <ry> <buttons_hex> <seconds>` / `pad clear` — Inject or release deterministic virtual controller input.
 - `pad_record_start <path>` / `pad_record_stop` — Record real-time live controller state transitions (`ms buttons_hex lx ly rx ry l2 r2`) to `<path>` for deterministic replay.
 - `pad_replay <path>` / `pad_replay_stop` — Replay a recorded controller route in real time (zero hot-path overhead when inactive).

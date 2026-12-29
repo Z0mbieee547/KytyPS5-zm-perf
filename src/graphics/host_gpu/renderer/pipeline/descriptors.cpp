@@ -13,6 +13,7 @@
 #include "common/common.h"
 #include "common/emulatorConfig.h"
 #include "common/envDefaults.h"
+#include "common/frameProfile.h"
 #include "common/envRead.h"
 #include "common/liveAb.h"
 #include "common/file.h"
@@ -4757,7 +4758,8 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 
 void RenderExecutor::PrepareBindingsToday(const ShaderStageRuntime& runtime,
                                           PreparedBindings& prepared) {
-	const Common::SlowFrame::Scope slow_frame_scope(Common::SlowFrame::PrepToday); // KYTY_TRACE_SLOW_FRAMES
+	const Common::SlowFrame::Scope    slow_frame_scope(Common::SlowFrame::PrepToday); // KYTY_TRACE_SLOW_FRAMES
+	const Common::FrameProfile::Scope fp_stage(Common::FrameProfile::Bucket::ExecStageResources);
 	BindSplit bind_split; // KYTY_TRACE_LONG_PREP
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(!runtime);
@@ -6315,7 +6317,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
                                     vk::PipelineBindPoint              pipeline_bind_point,
                                     const PipelineCache::Pipeline&     pipeline,
                                     std::span<PreparedBindings* const> prepared_bindings) {
-	const Common::SlowFrame::Scope slow_frame_scope(Common::SlowFrame::Commit); // KYTY_TRACE_SLOW_FRAMES
+	const Common::SlowFrame::Scope    slow_frame_scope(Common::SlowFrame::Commit); // KYTY_TRACE_SLOW_FRAMES
+	const Common::FrameProfile::Scope fp_desc(Common::FrameProfile::Bucket::ExecWriteDescriptors);
 	KYTY_PROFILER_FUNCTION();
 	std::optional<DispatchSubTimer> census_part(std::in_place, DispatchSub::BPre); // KYTY_TRACE_DRAW_CENSUS
 	auto   vk_buffer        = buffer.Handle();

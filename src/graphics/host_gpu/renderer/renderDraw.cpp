@@ -1,3 +1,4 @@
+#include "common/frameProfile.h"
 #include "common/shaderBench.h" // KYTY_TRACE_SHADER_BENCH (diagnostic)
 #include "common/slowFrame.h" // KYTY_TRACE_SLOW_FRAMES (diagnostic)
 #include "common/stallWatchdog.h"
@@ -973,7 +974,8 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
                                                  uint32_t color_count, RenderDepthInfo& depth,
                                                  vk::ImageAspectFlags& feedback_aspects,
                                                  std::span<PreparedBindings* const> stages) {
-	const Common::SlowFrame::Scope slow_frame_scope(Common::SlowFrame::Targets); // KYTY_TRACE_SLOW_FRAMES
+	const Common::SlowFrame::Scope    slow_frame_scope(Common::SlowFrame::Targets); // KYTY_TRACE_SLOW_FRAMES
+	const Common::FrameProfile::Scope fp_rt(Common::FrameProfile::Bucket::ExecRenderTargets);
 	KYTY_PROFILER_BLOCK("Draw::AcquireRenderTargets");
 	EXIT_IF(colors == nullptr || color_count > RENDER_COLOR_ATTACHMENTS_MAX);
 	feedback_aspects = {};
@@ -3333,6 +3335,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			marks[0]          = std::chrono::steady_clock::now();
 		}
 		{
+			const Common::FrameProfile::Scope fp_bind_draw(Common::FrameProfile::Bucket::ExecBindDrawResources);
 			for (uint32_t i = 0; i < vertex_stages.size(); i++) {
 				m_plan_set_version = use_plan && !PlanNoSetHint() ? PlanSetVersion(state.vertex_info[i].stage.program) : 0u; // N4.3
 				PrepareBindings(state.vertex_info[i].stage, bindings.vertex[i]);
@@ -3416,6 +3419,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 // The second half of a draw: records what its preparation left in the plan (renderDrawPlan.h). With the render mutex held.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 void RenderExecutor::CommitPreparedDraw(DrawPlan& plan) {
+	const Common::FrameProfile::Scope fp_vk_cmd(Common::FrameProfile::Bucket::ExecRecordVulkan);
 	const ChunkLead::FloorTimer floor_commit(ChunkLead::FpCommit); // KYTY_TRACE_PEEK_CENSUS (N3.0)
 	const auto                submit_id                = plan.submit_id;
 	CommandBuffer&            buffer                   = *plan.buffer;
@@ -4761,7 +4765,8 @@ void RenderExecutor::PeekAhead(ResolvedDraw* slot, const HW::Context& ctx, const
 
 bool RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
                                const DrawIndexArgs& args) {
-	const Common::SlowFrame::Scope slow_frame_scope(Common::SlowFrame::DrawOp); // KYTY_TRACE_SLOW_FRAMES
+	const Common::SlowFrame::Scope    slow_frame_scope(Common::SlowFrame::DrawOp); // KYTY_TRACE_SLOW_FRAMES
+	const Common::FrameProfile::Scope fp_draw(Common::FrameProfile::Bucket::ExecRecordDrawDispatch);
 	if (args.indirect.address != 0) {
 		// Upstream c513a4a13 / 949de19bb: GPU-read indexed indirect records. Not drawn on this path (our
 		// DrawIndirectGpu and the CPU expansion are): the caller expands them on the CPU.
@@ -4910,6 +4915,7 @@ bool RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 bool RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const DrawAutoArgs& args) {
+	const Common::FrameProfile::Scope fp_draw(Common::FrameProfile::Bucket::ExecRecordDrawDispatch);
 	if (args.indirect.address != 0) {
 		// Upstream 86fed10b8: GPU-read non-indexed indirect records; as in DrawIndex, the caller expands them.
 		NoteUpstreamIndirectRecords();
@@ -5037,7 +5043,8 @@ bool RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 const char* RenderExecutor::DrawIndirectGpu(uint64_t submit_id, CommandBuffer& buffer,
                                             const DrawIndirectGpuArgs& args) {
-	const Common::SlowFrame::Scope slow_frame_scope(Common::SlowFrame::DrawIndirect); // KYTY_TRACE_SLOW_FRAMES
+	const Common::SlowFrame::Scope    slow_frame_scope(Common::SlowFrame::DrawIndirect); // KYTY_TRACE_SLOW_FRAMES
+	const Common::FrameProfile::Scope fp_draw(Common::FrameProfile::Bucket::ExecRecordDrawDispatch);
 	Common::ShaderBench::Scope     shader_bench(Common::ShaderBench::Kind::DrawIndirect); // KYTY_TRACE_SHADER_BENCH
 	// The checks that need only the registers and the packet (none of the draw's programs): IndirectEarlyChecks (N7.2: the
 	// same function builds a helper's plan).
