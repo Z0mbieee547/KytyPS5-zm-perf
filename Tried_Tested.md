@@ -190,6 +190,18 @@
   - Mode comparison (`Quality` `032958.log` vs `Performance` `033341.log`, both 3m20s with 2x DLSS FG): `Performance` (Preset M) cut >100 ms warnings by 33% (`165` -> `110`, `5.09%` -> `3.27%`) and increased presented frames by +13% (`4,635` -> `5,256`), with `0` crashes/errors.
 - **Retry Condition:** Keep strictly opt-in (`KYTY_DLSS_SR=0` default). Best for image quality at 1080p or paired with `900p`/`720p` Render resolution for a net FPS gain; keep OFF for maximum FPS at 1080p.
 
+### [DIAG] Zero-Overhead Hierarchical Frame-Time Breakdown (`Common::FrameProfile`, F2 Overlay & Headless `profile_measure`) - `KEPT`
+- **Source / Commits:** `eabc7b23`
+- **Functions & Files:** `Common::FrameProfile` (`src/common/frameProfile.h/.cpp`), `Common::DiagFastPath::kFrameProfile` (`src/common/diagFastPath.h/.cpp`), `DrawFrameBreakdown` (`src/graphics/presentation/performanceOverlay.cpp`), `profile_measure` (`src/common/liveControl.h/.cpp`), scoped hooks in `graphicsRun.cpp`, `renderDraw.cpp`, `renderCompute.cpp`, `descriptors.cpp`, `pipelineCache.cpp`, `gpuTimer.cpp`, `tests/FrameProfileTests.cpp`.
+- **All References Checked:** Audited `DiagFastPath::g_state`, `PerformanceOverlay*`, `LiveControl::NotePresent`, `PrepareBindingsToday`, `CommitBindings`, `AcquireRenderTargets`, `CommitPreparedDraw`, `GpuTimer`, and `KYTY_ZERO_DEBUG=1`. `FrameProfileTests`, `StallWatchdogTests`, and `GpuPipelineTests` all passed.
+- **Build / Cache Impact:** None (`KYTY_SHADER_REVISION` and warm shader/pipeline caches untouched; zero hot-path overhead when off: 1 relaxed byte load of `DiagFastPath::g_state`).
+- **Result (Live Ghost of Yotei, `eabc7b2`, `_Build\bench_live.log`):**
+  - Clean uninstrumented `measure 5`: `18.00 FPS` (`p50=54.54 ms`, `p95=64.84 ms`, `p99=75.39 ms`, `render_cpu=48.96 ms`).
+  - Headless `profile_measure 5` (no ImGui panel): `16.40 FPS` (`p50=61.02 ms`, `render_cpu=49.73 ms`, `+0.77 ms` on render thread); emitted full `LIVE_PROFILE` / `LIVE_PROFILE_PART` / `LIVE_PROFILE_SUB` breakdown (`resolve_helpers=41.20 ms`, `resolve_work=29.74 ms`, `cp_work=24.99 ms`, `exec_bind=21.59 ms`, `exec_record=15.74 ms`, `exec_check_ahead=0.66 ms`).
+  - F2 overlay visually verified in-game via lossless zoom: `"Where the frame's time goes"` table + self-overhead footer rendered cleanly (`17.3 FPS / 57.9 ms`, `panel 0.21 ms`, `0` crashes/errors).
+- **Root Cause / Design:** Lock-free single-writer `alignas(64)` thread slots with nested-child subtraction avoid double counting and cross-thread atomic RMWs. Use `profile_measure` as Workflow 03 Boot-1 soft attribution gate; keep Boot-2 final promotion gate uninstrumented via clean `PresentMon`.
+- **Retry Condition / Optional Polish:** Switching `FrameProfile::NowNs()` from `QueryPerformanceCounter` to startup-calibrated `__rdtsc()` can reduce active multi-thread scope overhead (`~8.5 ms` summed across 6 threads) by ~4-5x.
+
 ---
 
 ## Reverted & Do-Not-Re-Try Experiments (`REVERTED` / `DO NOT RE-TRY`)
