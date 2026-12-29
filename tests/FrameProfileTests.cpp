@@ -122,10 +122,20 @@ void TestHierarchyNoDoubleCountAndMultithread() {
 	CHECK(report.find("LIVE_PROFILE_SUB label=test_ab parent=exec_record part=exec_rt") != std::string::npos);
 }
 
+void TestNowNsAccuracy() {
+	const uint64_t t0 = NowNs();
+	BusySpinUs(5000);
+	const uint64_t t1    = NowNs();
+	const double   dt_ms = static_cast<double>(t1 > t0 ? (t1 - t0) : 0ull) / 1.0e6;
+	CHECK(t1 > t0);
+	CHECK(dt_ms > 3.0 && dt_ms < 25.0);
+}
+
 } // namespace
 
 int main() {
 	TestDisabledZeroCollection();
+	TestNowNsAccuracy();
 	TestMultiSourceActivation();
 	TestHierarchyNoDoubleCountAndMultithread();
 	if (g_failures != 0) {

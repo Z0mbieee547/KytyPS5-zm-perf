@@ -5,13 +5,16 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <mutex>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#if defined(_M_X64) || defined(__x86_64__)
+#include <intrin.h>
+#define KYTY_FRAMEPROFILE_X64_RDTSC 1
+#endif
 #endif
 
 namespace Common::FrameProfile {
@@ -56,30 +59,29 @@ constexpr std::array<BucketMeta, kBucketCount> kMeta {{
 
 static_assert(kMeta.size() == kBucketCount);
 
-// Single-writer per-thread counters: the owning thread writes with relaxed store
-// (compiling to plain mov/add on x86-64, zero lock-xadd); snapshot readers load relaxed.
+// Single-writer per-thread counters: the owning thread writes raw clock ticks with relaxed store
+// (compiling to plain mov/add on x86-64, zero lock-xadd, zero FP math in hot scopes);
+// CaptureSnapshot() converts raw ticks to nanoseconds once per snapshot.
 struct alignas(64) ThreadSlot {
-	std::atomic<bool>                     in_use {false};
-	std::array<std::atomic<uint64_t>, kBucketCount> self_ns {};
+	std::atomic<bool>                               in_use {false};
+	std::array<std::atomic<uint64_t>, kBucketCount> self_ticks {};
 	std::array<std::atomic<uint64_t>, kBucketCount> calls {};
-	uint64_t                              local_self_ns[kBucketCount] {};
-	uint64_t                              local_calls[kBucketCount] {};
-	uint64_t                              child_ns[kMaxStackDepth] {};
-	uint32_t                              depth = 0;
+	uint64_t                                        local_self_ticks[kBucketCount] {};
+	uint64_t                                        local_calls[kBucketCount] {};
+	uint64_t                                        child_ticks[kMaxStackDepth] {};
+	uint32_t                                        depth = 0;
 };
 
 struct GlobalState {
-	std::atomic<uint8_t>                  source_mask {0};
-	std::atomic<uint64_t>                 frame_count {0};
-	std::array<ThreadSlot, kMaxThreadSlots> slots {};
-	// External / multi-producer counters (e.g. GPU timer callbacks, overlay panel).
+	std::atomic<uint8_t>                            source_mask {0};
+	std::atomic<uint64_t>                           frame_count {0};
+	std::array<ThreadSlot, kMaxThreadSlots>         slots {};
+	// External / multi-producer counters (already in nanoseconds, e.g. GPU timer, overlay panel).
 	std::array<std::atomic<uint64_t>, kBucketCount> ext_ns {};
 	std::array<std::atomic<uint64_t>, kBucketCount> ext_calls {};
-	// Overflow sink if > 64 threads ever enter simultaneously.
-	std::array<std::atomic<uint64_t>, kBucketCount> overflow_ns {};
+	// Overflow sink in raw ticks if > 64 threads ever enter simultaneously.
+	std::array<std::atomic<uint64_t>, kBucketCount> overflow_ticks {};
 	std::array<std::atomic<uint64_t>, kBucketCount> overflow_calls {};
-	double                                calibrated_scope_ns = 35.0;
-	std::once_flag                        calibrate_once;
 };
 
 GlobalState& State() noexcept {
@@ -87,34 +89,91 @@ GlobalState& State() noexcept {
 	return s;
 }
 
+struct ClockCalibration {
+	bool     use_rdtsc           = false;
+	double   ticks_to_ns         = 1.0;
+	uint64_t tsc_origin          = 0;
+	double   calibrated_scope_ns = 15.0;
+};
+
+[[nodiscard]] inline uint64_t ReadRawTicks(const ClockCalibration& cal) noexcept {
+#if defined(KYTY_FRAMEPROFILE_X64_RDTSC)
+	if (cal.use_rdtsc) [[likely]] {
+		return __rdtsc();
+	}
+#endif
 #if defined(_WIN32)
-double QpcTicksToNs() noexcept {
-	static const double scale = [] {
-		LARGE_INTEGER freq {};
-		QueryPerformanceFrequency(&freq);
-		return freq.QuadPart > 0 ? (1.0e9 / static_cast<double>(freq.QuadPart)) : 1.0;
-	}();
-	return scale;
+	(void)cal;
+	LARGE_INTEGER counter {};
+	QueryPerformanceCounter(&counter);
+	return static_cast<uint64_t>(counter.QuadPart);
+#else
+	(void)cal;
+	return static_cast<uint64_t>(
+	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+#endif
 }
+
+ClockCalibration BuildClockCalibration() noexcept {
+	ClockCalibration cal;
+#if defined(_WIN32)
+	LARGE_INTEGER freq {};
+	QueryPerformanceFrequency(&freq);
+	const double qpc_to_ns = freq.QuadPart > 0 ? (1.0e9 / static_cast<double>(freq.QuadPart)) : 1.0;
+	cal.ticks_to_ns        = qpc_to_ns;
+#if defined(KYTY_FRAMEPROFILE_X64_RDTSC)
+	int regs[4] {};
+	__cpuid(regs, static_cast<int>(0x80000000u));
+	if (static_cast<uint32_t>(regs[0]) >= 0x80000007u && freq.QuadPart > 0) {
+		__cpuid(regs, static_cast<int>(0x80000007u));
+		const bool invariant_tsc = (static_cast<uint32_t>(regs[3]) & (1u << 8u)) != 0u;
+		if (invariant_tsc) {
+			LARGE_INTEGER q0 {};
+			LARGE_INTEGER q1 {};
+			QueryPerformanceCounter(&q0);
+			const uint64_t r0 = __rdtsc();
+			Sleep(15);
+			QueryPerformanceCounter(&q1);
+			const uint64_t r1 = __rdtsc();
+
+			const double   elapsed_ns = q1.QuadPart > q0.QuadPart
+			                                ? (static_cast<double>(q1.QuadPart - q0.QuadPart) * qpc_to_ns)
+			                                : 0.0;
+			const uint64_t delta_tsc  = r1 > r0 ? (r1 - r0) : 0ull;
+			if (elapsed_ns >= 1.0e6 && delta_tsc > 0) {
+				const double ns_per_tick = elapsed_ns / static_cast<double>(delta_tsc);
+				// Sanity-check invariant TSC frequency in [0.5 GHz, 10.0 GHz].
+				if (ns_per_tick >= 0.1 && ns_per_tick <= 2.0) {
+					cal.use_rdtsc   = true;
+					cal.ticks_to_ns = ns_per_tick;
+					cal.tsc_origin  = r1;
+				}
+			}
+		}
+	}
+#endif
 #endif
 
-void CalibrateOnce() noexcept {
-	auto& s = State();
-	std::call_once(s.calibrate_once, [&]() {
-		constexpr int kIters = 1024;
-		const uint64_t t0    = NowNs();
-		volatile uint64_t sink = 0;
-		for (int i = 0; i < kIters; ++i) {
-			const uint64_t a = NowNs();
-			const uint64_t b = NowNs();
-			sink += (b - a);
-		}
-		const uint64_t t1 = NowNs();
-		(void)sink;
-		const double avg = static_cast<double>(t1 > t0 ? (t1 - t0) : 0ull) / static_cast<double>(kIters);
-		// Clamp to a sane range [10 ns, 500 ns] so outliers don't skew overhead estimates.
-		s.calibrated_scope_ns = std::clamp(avg, 10.0, 500.0);
-	});
+	constexpr int     kIters = 4096;
+	const uint64_t    t0     = ReadRawTicks(cal);
+	volatile uint64_t sink   = 0;
+	for (int i = 0; i < kIters; ++i) {
+		const uint64_t a = ReadRawTicks(cal);
+		const uint64_t b = ReadRawTicks(cal);
+		sink += (b - a);
+	}
+	const uint64_t t1 = ReadRawTicks(cal);
+	(void)sink;
+	const double avg_ns =
+	    (static_cast<double>(t1 > t0 ? (t1 - t0) : 0ull) * cal.ticks_to_ns) / static_cast<double>(kIters);
+	// Clamp to [2 ns, 500 ns] so outliers don't skew overhead estimates while preserving fast RDTSC timings.
+	cal.calibrated_scope_ns = std::clamp(avg_ns, 2.0, 500.0);
+	return cal;
+}
+
+const ClockCalibration& GetClockCalibration() noexcept {
+	static const ClockCalibration cal = BuildClockCalibration();
+	return cal;
 }
 
 struct ThreadSlotHandle {
@@ -139,8 +198,8 @@ ThreadSlot* CurrentThreadSlot() noexcept {
 }
 
 void UpdateDiagBit() noexcept {
-	auto&          s    = State();
-	uint8_t        mask = s.source_mask.load(std::memory_order_acquire);
+	auto&   s    = State();
+	uint8_t mask = s.source_mask.load(std::memory_order_acquire);
 	if (Common::EnvRead::ZeroDebug()) {
 		mask &= static_cast<uint8_t>(Source::LiveControl);
 	}
@@ -158,7 +217,7 @@ void SetSourceEnabled(Source source, bool enabled) noexcept {
 	auto&         s   = State();
 	const uint8_t bit = static_cast<uint8_t>(source);
 	if (enabled) {
-		CalibrateOnce();
+		(void)GetClockCalibration();
 		s.source_mask.fetch_or(bit, std::memory_order_acq_rel);
 	} else {
 		s.source_mask.fetch_and(static_cast<uint8_t>(~bit), std::memory_order_acq_rel);
@@ -171,13 +230,20 @@ bool SourceEnabled(Source source) noexcept {
 }
 
 uint64_t NowNs() noexcept {
+	const auto& cal = GetClockCalibration();
+#if defined(KYTY_FRAMEPROFILE_X64_RDTSC)
+	if (cal.use_rdtsc) [[likely]] {
+		const uint64_t t = __rdtsc();
+		return static_cast<uint64_t>(
+		    static_cast<double>(t >= cal.tsc_origin ? (t - cal.tsc_origin) : 0ull) * cal.ticks_to_ns);
+	}
+#endif
 #if defined(_WIN32)
 	LARGE_INTEGER counter {};
 	QueryPerformanceCounter(&counter);
-	return static_cast<uint64_t>(static_cast<double>(counter.QuadPart) * QpcTicksToNs());
+	return static_cast<uint64_t>(static_cast<double>(counter.QuadPart) * cal.ticks_to_ns);
 #else
-	return static_cast<uint64_t>(
-	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+	return ReadRawTicks(cal);
 #endif
 }
 
@@ -203,40 +269,40 @@ namespace Detail {
 
 void EnterScope(Bucket bucket, ScopeToken& out) noexcept {
 	out.bucket   = bucket;
-	out.start_ns = NowNs();
+	out.start_ns = ReadRawTicks(GetClockCalibration());
 	out.active   = true;
 	if (ThreadSlot* slot = CurrentThreadSlot(); slot != nullptr) {
 		const uint32_t d = slot->depth;
 		out.depth        = d;
 		if (d < kMaxStackDepth) {
-			slot->child_ns[d] = 0;
+			slot->child_ticks[d] = 0;
 		}
 		slot->depth = d + 1u;
 	}
 }
 
 void ExitScope(const ScopeToken& token) noexcept {
-	const uint64_t end_ns   = NowNs();
-	const uint64_t total_ns = end_ns > token.start_ns ? (end_ns - token.start_ns) : 0ull;
-	const size_t   idx      = static_cast<size_t>(token.bucket);
+	const uint64_t end_ticks   = ReadRawTicks(GetClockCalibration());
+	const uint64_t total_ticks = end_ticks > token.start_ns ? (end_ticks - token.start_ns) : 0ull;
+	const size_t   idx         = static_cast<size_t>(token.bucket);
 	if (idx >= kBucketCount) return;
 
 	if (ThreadSlot* slot = CurrentThreadSlot(); slot != nullptr) {
 		if (slot->depth > 0) {
 			slot->depth--;
 		}
-		const uint64_t nested = token.depth < kMaxStackDepth ? slot->child_ns[token.depth] : 0ull;
-		const uint64_t self   = total_ns > nested ? (total_ns - nested) : 0ull;
+		const uint64_t nested = token.depth < kMaxStackDepth ? slot->child_ticks[token.depth] : 0ull;
+		const uint64_t self   = total_ticks > nested ? (total_ticks - nested) : 0ull;
 		if (token.depth > 0 && (token.depth - 1u) < kMaxStackDepth) {
-			slot->child_ns[token.depth - 1u] += total_ns;
+			slot->child_ticks[token.depth - 1u] += total_ticks;
 		}
-		slot->local_self_ns[idx] += self;
+		slot->local_self_ticks[idx] += self;
 		slot->local_calls[idx] += 1u;
-		slot->self_ns[idx].store(slot->local_self_ns[idx], std::memory_order_relaxed);
+		slot->self_ticks[idx].store(slot->local_self_ticks[idx], std::memory_order_relaxed);
 		slot->calls[idx].store(slot->local_calls[idx], std::memory_order_relaxed);
 	} else {
 		auto& s = State();
-		s.overflow_ns[idx].fetch_add(total_ns, std::memory_order_relaxed);
+		s.overflow_ticks[idx].fetch_add(total_ticks, std::memory_order_relaxed);
 		s.overflow_calls[idx].fetch_add(1u, std::memory_order_relaxed);
 	}
 }
@@ -245,21 +311,33 @@ void ExitScope(const ScopeToken& token) noexcept {
 
 Snapshot CaptureSnapshot() noexcept {
 	Snapshot snap;
-	snap.timestamp = std::chrono::steady_clock::now();
-	auto& s        = State();
-	snap.frames    = s.frame_count.load(std::memory_order_relaxed);
+	snap.timestamp        = std::chrono::steady_clock::now();
+	auto&       s         = State();
+	snap.frames           = s.frame_count.load(std::memory_order_relaxed);
+	const bool  has_ticks = s.source_mask.load(std::memory_order_relaxed) != 0;
+	double      to_ns     = 1.0;
+	bool        loaded_cal = false;
 
 	for (size_t i = 0; i < kBucketCount; ++i) {
-		uint64_t ns    = s.ext_ns[i].load(std::memory_order_relaxed) + s.overflow_ns[i].load(std::memory_order_relaxed);
+		uint64_t ticks = s.overflow_ticks[i].load(std::memory_order_relaxed);
 		uint64_t calls = s.ext_calls[i].load(std::memory_order_relaxed) + s.overflow_calls[i].load(std::memory_order_relaxed);
 		for (const auto& slot: s.slots) {
 			if (!slot.in_use.load(std::memory_order_relaxed)) continue;
-			ns += slot.self_ns[i].load(std::memory_order_relaxed);
+			ticks += slot.self_ticks[i].load(std::memory_order_relaxed);
 			calls += slot.calls[i].load(std::memory_order_relaxed);
+		}
+		uint64_t ns = s.ext_ns[i].load(std::memory_order_relaxed);
+		if (ticks > 0) {
+			if (!loaded_cal) {
+				to_ns      = GetClockCalibration().ticks_to_ns;
+				loaded_cal = true;
+			}
+			ns += static_cast<uint64_t>(static_cast<double>(ticks) * to_ns);
 		}
 		snap.self_ns[i] = ns;
 		snap.calls[i]   = calls;
 	}
+	(void)has_ticks;
 	return snap;
 }
 
@@ -284,8 +362,9 @@ Delta ComputeDelta(const Snapshot& start, const Snapshot& end) noexcept {
 
 	const double inv_ms_per_frame = 1.0 / (1.0e6 * denom_frames);
 	out.panel_ms = static_cast<double>(d_ns[static_cast<size_t>(Bucket::OverlayPanelDraw)]) * inv_ms_per_frame;
+	const double scope_ns = total_scope_calls > 0 ? GetClockCalibration().calibrated_scope_ns : 0.0;
 	out.profile_overhead_ms =
-	    (static_cast<double>(total_scope_calls) * State().calibrated_scope_ns) * inv_ms_per_frame;
+	    (static_cast<double>(total_scope_calls) * scope_ns) * inv_ms_per_frame;
 
 	// Roll up top-level groups and their children.
 	std::vector<GroupEntry> all_groups;
