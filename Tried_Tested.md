@@ -191,16 +191,19 @@
 - **Retry Condition:** Keep strictly opt-in (`KYTY_DLSS_SR=0` default). Best for image quality at 1080p or paired with `900p`/`720p` Render resolution for a net FPS gain; keep OFF for maximum FPS at 1080p.
 
 ### [DIAG] Zero-Overhead Hierarchical Frame-Time Breakdown (`Common::FrameProfile`, F2 Overlay & Headless `profile_measure`) - `KEPT`
-- **Source / Commits:** `eabc7b23`
+- **Source / Commits:** `eabc7b23` (initial QPC implementation), `abc03dac` (startup-calibrated invariant `__rdtsc()` + raw tick accumulation in hot scopes)
 - **Functions & Files:** `Common::FrameProfile` (`src/common/frameProfile.h/.cpp`), `Common::DiagFastPath::kFrameProfile` (`src/common/diagFastPath.h/.cpp`), `DrawFrameBreakdown` (`src/graphics/presentation/performanceOverlay.cpp`), `profile_measure` (`src/common/liveControl.h/.cpp`), scoped hooks in `graphicsRun.cpp`, `renderDraw.cpp`, `renderCompute.cpp`, `descriptors.cpp`, `pipelineCache.cpp`, `gpuTimer.cpp`, `tests/FrameProfileTests.cpp`.
-- **All References Checked:** Audited `DiagFastPath::g_state`, `PerformanceOverlay*`, `LiveControl::NotePresent`, `PrepareBindingsToday`, `CommitBindings`, `AcquireRenderTargets`, `CommitPreparedDraw`, `GpuTimer`, and `KYTY_ZERO_DEBUG=1`. `FrameProfileTests`, `StallWatchdogTests`, and `GpuPipelineTests` all passed.
+- **All References Checked:** Audited `DiagFastPath::g_state`, `PerformanceOverlay*`, `LiveControl::NotePresent`, `PrepareBindingsToday`, `CommitBindings`, `AcquireRenderTargets`, `CommitPreparedDraw`, `GpuTimer`, and `KYTY_ZERO_DEBUG=1`. `FrameProfileTests` (including `TestNowNsAccuracy`), `StallWatchdogTests`, and `GpuPipelineTests` all passed.
 - **Build / Cache Impact:** None (`KYTY_SHADER_REVISION` and warm shader/pipeline caches untouched; zero hot-path overhead when off: 1 relaxed byte load of `DiagFastPath::g_state`).
-- **Result (Live Ghost of Yotei, `eabc7b2`, `_Build\bench_live.log`):**
-  - Clean uninstrumented `measure 5`: `18.00 FPS` (`p50=54.54 ms`, `p95=64.84 ms`, `p99=75.39 ms`, `render_cpu=48.96 ms`).
-  - Headless `profile_measure 5` (no ImGui panel): `16.40 FPS` (`p50=61.02 ms`, `render_cpu=49.73 ms`, `+0.77 ms` on render thread); emitted full `LIVE_PROFILE` / `LIVE_PROFILE_PART` / `LIVE_PROFILE_SUB` breakdown (`resolve_helpers=41.20 ms`, `resolve_work=29.74 ms`, `cp_work=24.99 ms`, `exec_bind=21.59 ms`, `exec_record=15.74 ms`, `exec_check_ahead=0.66 ms`).
-  - F2 overlay visually verified in-game via lossless zoom: `"Where the frame's time goes"` table + self-overhead footer rendered cleanly (`17.3 FPS / 57.9 ms`, `panel 0.21 ms`, `0` crashes/errors).
-- **Root Cause / Design:** Lock-free single-writer `alignas(64)` thread slots with nested-child subtraction avoid double counting and cross-thread atomic RMWs. Use `profile_measure` as Workflow 03 Boot-1 soft attribution gate; keep Boot-2 final promotion gate uninstrumented via clean `PresentMon`.
-- **Retry Condition / Optional Polish:** Switching `FrameProfile::NowNs()` from `QueryPerformanceCounter` to startup-calibrated `__rdtsc()` can reduce active multi-thread scope overhead (`~8.5 ms` summed across 6 threads) by ~4-5x.
+- **Result (Live Ghost of Yotei, `_Build\bench_live.log`):**
+  - Initial QPC (`eabc7b2`): `measure 5` `18.00 FPS` (`p50=54.54 ms`, `render_cpu=48.96 ms`) vs `profile_measure 5` `16.40 FPS` (`p50=61.02 ms`, `render_cpu=49.73 ms`, `overhead_ms=12.13 (19.9%)`, `panel_ms=0.13`). F2 overlay visually verified in-game via lossless zoom (`0` crashes/errors).
+  - Calibrated `__rdtsc()` (`abc03da`, A-B-A `4 s` windows):
+    - `clean_a`: `18.75 FPS` (`p50=52.73 ms`, `p95=59.65 ms`, `render_cpu=44.38 ms`)
+    - `prof_b`: `19.25 FPS` (`p50=51.99 ms`, `p95=56.64 ms`, `render_cpu=43.63 ms`) — **`overhead_ms=0.78 (1.5%)`, `panel_ms=0.12`** (down **15.6×** from `12.13 ms / 19.9%` on QPC), zero measurable FPS impact.
+    - `clean_c`: `19.25 FPS` (`p50=51.06 ms`, `p95=55.85 ms`, `render_cpu=42.41 ms`)
+    - Full breakdown (`prof_b`): `resolve_helpers=37.37 ms`, `resolve_work=25.21 ms`, `cp_work=20.73 ms`, `exec_bind=19.19 ms` (`dispatch=6.51`, `draw=6.39`, `stage_res=4.47`, `write_desc=1.83`), `exec_record=13.72 ms` (`rt=1.24`, `vk_cmd=1.19`), `exec_check_ahead=0.81 ms`.
+- **Root Cause / Design:** Lock-free single-writer `alignas(64)` thread slots with nested-child subtraction avoid double counting and cross-thread atomic RMWs. Accumulating raw invariant `__rdtsc()` ticks in `EnterScope`/`ExitScope` eliminates QPC calls and FP math from hot scopes, converting ticks to nanoseconds once per snapshot. Use `profile_measure` as Workflow 03 Boot-1 soft attribution gate; keep Boot-2 final promotion gate uninstrumented via clean `PresentMon`.
+- **Retry Condition / Optional Polish:** Done (`abc03dac`). Active profiling overhead is now `0.78 ms/frame (1.5%)` across all threads.
 
 ---
 
