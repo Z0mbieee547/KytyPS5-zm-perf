@@ -48,6 +48,8 @@ constexpr std::array<BucketMeta, kBucketCount> kMeta {{
     {"exec_record", "Execution thread: recording draws and dispatches", Bucket::Count, false},
     {"exec_rt", "render targets", Bucket::ExecRecordDrawDispatch, false},
     {"exec_vk_cmd", "recording the Vulkan commands", Bucket::ExecRecordDrawDispatch, false},
+    {"exec_vk_dispatch", "recording compute Vulkan commands", Bucket::ExecRecordDrawDispatch, false},
+    {"exec_pipeline", "looking up the Vulkan pipeline", Bucket::ExecRecordDrawDispatch, false},
     {"exec_state", "the rest of the draw or dispatch (state, checks)", Bucket::ExecRecordDrawDispatch, false},
 
     {"resolve_helpers", "Resolve helpers: work", Bucket::Count, false},

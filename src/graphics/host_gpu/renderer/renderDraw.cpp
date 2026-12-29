@@ -3226,6 +3226,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	} else {
 		bool failed    = false; // (a worker could not create it: today's creation on this thread)
 		const ChunkLead::FloorTimer floor_pipeline(ChunkLead::FpPipeline); // KYTY_TRACE_PEEK_CENSUS (N3.0)
+		const Common::FrameProfile::Scope fp_pipe(Common::FrameProfile::Bucket::ExecPipelineLookup);
 		async_pipeline = m_context.GetPipelineCache().GetGraphicsPipelineAsync(
 		    std::span {state.color_info, state.color_count}, state.depth_info, vertex_stages, buffer,
 		    state.ps_active ? &state.ps_input_info : nullptr, topology, primitive_restart_enable, state.programs, &failed);
@@ -3236,12 +3237,13 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			return;
 		}
 	}
-	auto& pipeline = async_pipeline != nullptr
-	                     ? *async_pipeline
-	                     : m_context.GetPipelineCache().GetGraphicsPipeline(
-	                           std::span {state.color_info, state.color_count}, state.depth_info, vertex_stages, buffer,
-	                           state.ps_active ? &state.ps_input_info : nullptr, topology, primitive_restart_enable,
-	                           state.programs);
+	auto& pipeline = [&]() -> PipelineCache::Pipeline& {
+		if (async_pipeline != nullptr) return *async_pipeline;
+		const Common::FrameProfile::Scope fp_pipe(Common::FrameProfile::Bucket::ExecPipelineLookup);
+		return m_context.GetPipelineCache().GetGraphicsPipeline(
+		    std::span {state.color_info, state.color_count}, state.depth_info, vertex_stages, buffer,
+		    state.ps_active ? &state.ps_input_info : nullptr, topology, primitive_restart_enable, state.programs);
+	}();
 	peek_compare(&pipeline);
 	if (c0_parts) {
 		const auto total = static_cast<uint64_t>(

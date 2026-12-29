@@ -726,7 +726,10 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	census_timer.Mark(3);
 	floor_phase.Next(ChunkLead::FpD4);
 	std::optional<DispatchSubTimer> sub_timer(std::in_place, DispatchSub::Pipeline); // KYTY_TRACE_DISPATCH_CENSUS
-	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info, compute_program);
+	auto& pipeline = [&]() -> PipelineCache::Pipeline& {
+		const Common::FrameProfile::Scope fp_pipe(Common::FrameProfile::Bucket::ExecPipelineLookup);
+		return m_context.GetPipelineCache().GetComputePipeline(input_info, compute_program);
+	}();
 	auto& bindings = m_compute_bindings;
 	PreparedBindings* descriptor_stage = &bindings;
 	// KYTY_CHECK_CHUNKS=2 (project 15, the oracle v2): a chunk-member dispatch is prepared once more before its preparation;
@@ -783,6 +786,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
 	sub_timer.reset();
+	const Common::FrameProfile::Scope fp_vk_disp(Common::FrameProfile::Bucket::ExecRecordCompute);
 	if (StreamlineDlss::Active() || FsrFrameGen::Active()) [[unlikely]] {
 		bool clobbered_compute = false;
 		if (TryCaptureFsr3ForStreamline(m_context, vk_buffer, program, bindings, clobbered_compute)) {
@@ -1235,7 +1239,10 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	if (ref_capture) RefCapture::Prefetch(cs_regs);
 	buffer.EndRendering();
 	census_timer.Mark(3);
-	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info, compute_program);
+	auto& pipeline = [&]() -> PipelineCache::Pipeline& {
+		const Common::FrameProfile::Scope fp_pipe(Common::FrameProfile::Bucket::ExecPipelineLookup);
+		return m_context.GetPipelineCache().GetComputePipeline(input_info, compute_program);
+	}();
 	auto&      bindings = m_compute_bindings;
 	const bool use_plan = !ChunkCensus::CheckOn() && !BufferCache::PlanBufferCheck() && PlanPresent() && PlanProgramsHold();
 	struct PlanBuffersScope {
@@ -1245,25 +1252,30 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		}
 	} const plan_buffers_scope {use_plan};
 	if (plan_buffers_scope.on) PlanBuffersBegin();
-	PrepareBindings(input_info.stage, bindings);
-	census_timer.Mark(4);
 	PreparedBindings* descriptor_stage = &bindings;
-	FindBuffers(std::span {&descriptor_stage, 1u});
-	const auto& program = *input_info.stage.program;
-	if (program.info.uses_dma) {
-		m_context.PrepareBda();
+	const auto&       program          = *input_info.stage.program;
+	Buffer*           args_buffer      = nullptr;
+	vk::DeviceSize    args_offset      = 0;
+	{
+		const Common::FrameProfile::Scope fp_bind_disp(Common::FrameProfile::Bucket::ExecBindDispatchResources);
+		PrepareBindings(input_info.stage, bindings);
+		census_timer.Mark(4);
+		FindBuffers(std::span {&descriptor_stage, 1u});
+		if (program.info.uses_dma) {
+			m_context.PrepareBda();
+		}
+		PrepareRayQuery(m_context, input_info.stage, bindings);
+		BindSharedMemory(m_context, input_info, bindings, args_addr);
+		if (program.info.uses_image_heap) {
+			m_context.GetImageHeap().Rebind(*this);
+		}
+		RebindImages(bindings);
+		// Acquiring arguments can merge cache buffers; finalize shader bindings afterward.
+		std::tie(args_buffer, args_offset) = m_context.GetBufferCache().ObtainBuffer(
+		    args_addr, sizeof(vk::DispatchIndirectCommand), false);
+		EXIT_IF(args_buffer == nullptr || (args_offset & 3u) != 0);
+		RebindBuffers(bindings);
 	}
-	PrepareRayQuery(m_context, input_info.stage, bindings);
-	BindSharedMemory(m_context, input_info, bindings, args_addr);
-	if (program.info.uses_image_heap) {
-		m_context.GetImageHeap().Rebind(*this);
-	}
-	RebindImages(bindings);
-	// Acquiring arguments can merge cache buffers; finalize shader bindings afterward.
-	const auto [args_buffer, args_offset] = m_context.GetBufferCache().ObtainBuffer(
-	    args_addr, sizeof(vk::DispatchIndirectCommand), false);
-	EXIT_IF(args_buffer == nullptr || (args_offset & 3u) != 0);
-	RebindBuffers(bindings);
 	census_timer.Mark(5);
 	const auto vk_buffer = buffer.Handle();
 	PrepareNativeRayTracing(m_context, vk_buffer, cs_regs, bindings);
@@ -1322,6 +1334,7 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	}
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
+	const Common::FrameProfile::Scope fp_vk_disp(Common::FrameProfile::Bucket::ExecRecordCompute);
 	const bool has_storage_writes = bindings.shared_memory.buffer != nullptr ||
 	    HasShaderBufferWrites(input_info.stage) ||
 	    program.has_address_writes || program.info.uses_dma ||

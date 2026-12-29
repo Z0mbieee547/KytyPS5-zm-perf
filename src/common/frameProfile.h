@@ -39,6 +39,8 @@ enum class Bucket : uint16_t {
 	ExecRecordDrawDispatch, // Execution thread: recording draws and dispatches
 	ExecRenderTargets,      //   render targets
 	ExecRecordVulkan,       //   recording the Vulkan commands
+	ExecRecordCompute,      //   recording compute Vulkan commands
+	ExecPipelineLookup,     //   looking up the Vulkan pipeline
 	ExecDrawDispatchState,  //   state, checks, resetting bindings
 
 	ResolveHelpersWork,     // Resolve helpers: work
