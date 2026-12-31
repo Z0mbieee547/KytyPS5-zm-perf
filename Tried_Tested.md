@@ -514,3 +514,15 @@ ebind_buf -5.5%, prep_today -5.4%), sync_buf did NOT drop (2.25 -> 2.41 ms), AND
   - `PAIR_D243` on `d243813a8f6fd98a`: bit-exact (`twins=164`, `5,781,196,800` words, `differ=0`) and `128 -> 72` regs, but **`+0.08 to +0.11 ms/f` slower live** (`2.36–2.49` vs `2.28–2.38 ms/f`) due to texture-fetch/L2 locality loss.
   - Uncapped `PAIR_MAX_EXCHANGES=64`: unpairing giant shaders (`> 3600` words, `671–1,663 KB` paired SPIR-V like `70e4b6d3`) caused `8–18.5s` driver compiles -> fixed by `words <= 3600` cap.
   - `EmitIfElected` + `OpStore`/`OpLoad` CFG diamonds in `EmitPairExchange`: slowed driver CFG optimization (`14s` on `c1989e05`) and bloated SASS (`+17.7 KB` on `d0bbff78`) -> replaced with branchless dead-store drop.
+
+
+### Exp 1 (exp/exec-rewrite-phase0) — `[BufferCache]` `perf_page_write_memo` Single-Page 4 KiB Write Memo — **FAIL / REVERTED (2026-12-30)**
+- **Commit (reverted):** `50123da5` (reverted to `c04c7098` on `exp/exec-rewrite-phase0`).
+- **Files & Functions:** `src/graphics/host_gpu/renderer/cache/bufferCache.cpp` (`PageWriteMemoEntry`, `PageWriteMemoFind`, `PageWriteMemoStore`, `BufferCache::ObtainBufferPath`).
+- **Hypothesis:** `PERF write_memo` showed 45.7% miss rate with 71.1% `range` misses (sliding/disjoint ring-buffer offsets). A 1024-set × 4-way (~136 KiB L2-resident) 4 KiB page-keyed write memo was tested to skip `FindBuffer` + `SynchronizeBuffer` + `ForEachUploadRange` on single-page writes while still running exact-range `NoteObtainedWrite` + `CommitUploadBatch`.
+- **Same-Process A/B (`bench_ab.py`, `A=0` vs `B=1`, 3×5s, clean build `50123da`):**
+  - `A(0)`: `20.00 FPS (50.00 ms)`, `p50=49.05`, `p95=57.94`, `p99=92.28`, `cpu=40.94 ms`, `exec_bind=17.90 ms`, `exec_record=12.32 ms`.
+  - `B(1)`: `20.07 FPS (49.83 ms)`, `p50=48.88`, `p95=58.85`, `p99=73.79`, `cpu=41.73 ms`, `exec_bind=17.99 ms`, `exec_record=12.20 ms`.
+  - **Delta:** `+0.07 FPS (+0.33%)`, `cpu +0.79 ms`, `exec_bind +0.09 ms` — **STRICT GATE: FAIL**.
+- **Root Cause / DO-NOT-RETRY:** Single-page `g_page_write_memo` misses multi-page ring writes and still pays full `NoteObtainedWrite` (`GpuDirtyAdd`, `NoteWriteTick`, `NoteWriteFrame`, `BumpHotGeneration`, `NoteGpuWriteTick`, `AddBarPendingWrite`), which is the actual dominant cost inside `RebindBuffers` `WR` (`~3.4 ms/f`), not `ForEachUploadRange` on already-clean single pages.
+- **Retry Condition:** Only revisit `RebindBuffers` `WR` by optimizing `NoteObtainedWrite` itself (e.g., batching/coalescing `GpuDirtyAdd`/`NoteWriteTick`/`NoteGpuWriteTick` per draw/dispatch) rather than adding another front-end lookup cache.
