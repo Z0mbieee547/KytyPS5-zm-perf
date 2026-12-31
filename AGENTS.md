@@ -36,7 +36,7 @@
 
 | Task / Investigation | Recommended Tool(s) |
 | :--- | :--- |
-| Same-process alternating A/B benchmarks + 2 Hz live GPU telemetry | `scripts/auto_bench.py`, `scripts/bench_ab.py`, `scripts/launch_bench.ps1`, `scripts/presentmon_report.py` + `presentmon-cli` |
+| Same-process alternating A/B benchmarks + 2 Hz live GPU telemetry | `scripts/live_ab_hud.py`, `scripts/bench_ab.py`, `scripts/launch_bench.ps1`, `scripts/presentmon_report.py` + `presentmon-cli` |
 | CPU single-thread / Execution Thread / lock-contention profiling | `Tracy` (0.14.1, built-in) + `vtune` + `nsys` |
 | Windows `VirtualProtect` TLB shootdowns & page-fault latency | `wpr` + `wpa` / `wpaexporter` |
 | SPIR-V inspection & offline Vulkan frame replay | `spirv-cross`, `spirv-dis`, `spirv-opt`, `gfxrecon-replay` |
