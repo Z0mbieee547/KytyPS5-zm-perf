@@ -4334,6 +4334,7 @@ void TextureCache::ArmImageRead(Image& image) {
 			image.read_lifted = false;
 			m_page_manager.ArmImageRead(image.read_address, image.read_size);
 			g_gpu_dirty_clock.fetch_add(1, std::memory_order_release);
+			NoteGpuDirtyRange(image.read_address, image.read_size);
 		}
 		return;
 	}
@@ -4361,6 +4362,7 @@ void TextureCache::ArmImageRead(Image& image) {
 	image.read_size    = end - begin;
 	m_page_manager.ArmImageRead(image.read_address, image.read_size);
 	g_gpu_dirty_clock.fetch_add(1, std::memory_order_release);
+	NoteGpuDirtyRange(image.read_address, image.read_size);
 }
 
 void TextureCache::DisarmImageRead(Image& image) {
