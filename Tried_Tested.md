@@ -526,3 +526,24 @@ ebind_buf -5.5%, prep_today -5.4%), sync_buf did NOT drop (2.25 -> 2.41 ms), AND
   - **Delta:** `+0.07 FPS (+0.33%)`, `cpu +0.79 ms`, `exec_bind +0.09 ms` — **STRICT GATE: FAIL**.
 - **Root Cause / DO-NOT-RETRY:** Single-page `g_page_write_memo` misses multi-page ring writes and still pays full `NoteObtainedWrite` (`GpuDirtyAdd`, `NoteWriteTick`, `NoteWriteFrame`, `BumpHotGeneration`, `NoteGpuWriteTick`, `AddBarPendingWrite`), which is the actual dominant cost inside `RebindBuffers` `WR` (`~3.4 ms/f`), not `ForEachUploadRange` on already-clean single pages.
 - **Retry Condition:** Only revisit `RebindBuffers` `WR` by optimizing `NoteObtainedWrite` itself (e.g., batching/coalescing `GpuDirtyAdd`/`NoteWriteTick`/`NoteGpuWriteTick` per draw/dispatch) rather than adding another front-end lookup cache.
+
+### Exp 2A (exp/exec-rewrite-phase0) — `[BufferCache]` `perf_bda_lockfree_fallback` Lock-Free Fast-Path in `MapTimeInstall` & `ApplyFallbackMaps` — **PASS / KEPT (default=1, 2026-12-30)**
+- **Commit:** `d0401970` (tested as `0` vs `1`) -> promoted default `1` on `exp/exec-rewrite-phase0` (retains live `=0` kill-switch).
+- **Files & Functions:** `src/graphics/host_gpu/renderer/cache/bufferCache.h/.cpp` (`m_maptime.has_ready`, `m_fallback_has_pending`, `MapTimeWorker`, `MapTimeInstall`, `RegisterFallbackMap`, `ApplyFallbackMaps`).
+- **All References Checked:** Every producer (`MapTimeWorker` -> `m_maptime.ready.emplace_back`, `RegisterFallbackMap` -> `m_fallback_pending.emplace_back`) sets the atomic flag with `memory_order_release` under the same mutex before unlock; consumers (`MapTimeInstall`, `ApplyFallbackMaps`) check `load(memory_order_acquire)` and clear `store(false, memory_order_relaxed)` inside the lock before swapping; `gpu_pipeline_tests.exe` passed.
+- **Same-Process A/B (`d0401970`, clean Release, 1440p, RTX 5070 2940 MHz):**
+  - **Manual Pan (`scripts/live_ab_hud.py`, 3×8.0s):** `A(0)=15.83 FPS (ExecCPU 53.73 ms, p99=85.62 ms, 1 hitch / worst 300.03 ms, GPUBusy=39.74 ms)` vs **`B(1)=17.38 FPS (ExecCPU 48.68 ms, p99=83.38 ms, 0 hitches / worst 92.12 ms, GPUBusy=37.44 ms)`** -> **`+1.54 FPS (+9.74%)`, `ExecCPU -5.05 ms`, `p99 -2.25 ms`** (`B` beat `A` in every pair: `18.12/15.12`, `17.87/16.87`, `16.12/15.50`).
+  - **Fixed Standing Confirmation (`scripts/bench_ab.py --profile-breakdown`, 3×5.0s):** `A(0)=16.93 FPS (ExecCPU 49.91 ms, p50=58.43 ms, p99=86.76 ms)` vs **`B(1)=17.20 FPS (ExecCPU 48.28 ms, p50=56.90 ms, p99=80.81 ms)`** -> **`ExecCPU -1.63 ms (-3.27%)`, `p50 -1.53 ms`, `p99 -5.95 ms`** (every paired `B` beat `A` on `ExecCPU`: `47.23/49.82`, `49.29/51.07`, `48.31/48.85`). `FrameProfile`: `exec_bind 22.36 -> 21.96 ms (-0.40 ms)`, `exec_record 15.79 -> 15.56 ms (-0.23 ms)`, `resolve_work 30.53 -> 29.64 ms (-0.89 ms)`, `cp_work 24.97 -> 24.41 ms (-0.57 ms)`.
+- **Root Cause:** Eliminates ~6,800 empty-queue `std::mutex` acquisitions per frame in `PrepareBda` -> `ApplyFallbackMaps()` / `MapTimeInstall()`, removing both CPU lock overhead and cross-thread cache-line bouncing on `m_maptime.mutex` and `m_fallback_pending_mutex`.
+
+### Exp 2B (exp/exec-rewrite-phase0) — `[BufferCache]` `perf_write_tick_fast` In-Place Right-Extend in `InsertTickRangeJoined` — **FAIL / REVERTED (2026-12-30)**
+- **Commit:** `d0401970` (tested), reverted cleanly on `exp/exec-rewrite-phase0`.
+- **Files & Functions:** `src/graphics/host_gpu/renderer/cache/bufferCache.cpp` (`InsertTickRangeJoined`).
+- **Same-Process A/B (`scripts/live_ab_hud.py`, 3×8.0s, `d0401970`):** `A(0)=16.38 FPS (ExecCPU 50.67 ms, p99=85.60 ms, 0 hitches)` vs `B(1)=16.29 FPS (ExecCPU 50.98 ms, p99=96.90 ms, 2 hitches)` -> **`-0.08 FPS (-0.51%)`, `ExecCPU +0.31 ms`** — **EFFECT GATE: FAIL / NOISE**.
+- **Root Cause / DO-NOT-RETRY:** Adjacent right-extension of same-tick ranges in `m_write_ticks` / `m_write_frames` is too rare relative to `m_recent_write_ticks` hits and disjoint ring offsets to offset the extra branch in `InsertTickRangeJoined`.
+
+### Exp 2C (exp/exec-rewrite-phase0) — `[Descriptors]` `perf_srt_words_fast` Direct `m_table_words` Span in `ResolveSrtWords` — **FAIL / REVERTED (2026-12-30)**
+- **Commit:** `d0401970` (tested), reverted cleanly on `exp/exec-rewrite-phase0`.
+- **Files & Functions:** `src/graphics/host_gpu/renderer/pipeline/descriptors.cpp` (`ResolveSrtWords`).
+- **Same-Process A/B (`scripts/live_ab_hud.py`, 3×8.0s, `d0401970`):** Pass 1 standing `18.25 -> 18.25 FPS (ExecCPU 45.91 -> 46.02 ms)`; 3-round aggregate `A(0)=15.21 FPS (ExecCPU 56.86 ms, p99=95.22 ms)` vs `B(1)=15.33 FPS (ExecCPU 56.08 ms, p99=92.03 ms)` -> **`+0.12 FPS (+0.82%)`, `ExecCPU -0.78 ms`** — **EFFECT GATE: FAIL / NOISE**.
+- **Root Cause / DO-NOT-RETRY:** Skipping the small `std::vector` copy in `ResolveSrtWords` saves negligible time because `srt_gpu_word_addrs` cost is dominated by guest memory address translation / read verification rather than vector allocation.

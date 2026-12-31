@@ -5382,76 +5382,67 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		const uint64_t p0_srt_t0 = p0_on ? ChunkLead::Tsc() : 0;
 		const auto& words = program.info.srt_gpu_words;
 		auto&       cache = m_context.GetBufferCache();
-		static auto& srt_fast_sw = Common::LiveSwitch::Find("perf_srt_words_fast", 0);
-		const bool   no_direct_fast =
-		    srt_fast_sw.load(std::memory_order_relaxed) != 0 &&
-		    !cache.InDirectRange(word_addrs.front().first, (word_addrs.back().first + sizeof(uint32_t)) - word_addrs.front().first);
-		const std::vector<std::pair<uint64_t, uint32_t>>* non_direct_words = &word_addrs;
-		if (!no_direct_fast) {
-			m_gpu_word_addresses.clear();
-			m_gpu_word_values.clear();
-			const bool quiet_words = !BufferCache::PlanBufferCheck(); // (batch 1: the fast path; the check run takes today's path)
-			for (const auto& [address, index]: word_addrs) {
-				if (cache.InDirectRange(address, sizeof(uint32_t))) {
-					// A word in a direct range (host memory; written by the CPU and the command processor, never waited for):
-					// read here as the walker did - GPU writes waited for, pending command-processor writes put over it - and
-					// given to the shader from device-local memory (walk 9.11: read from host memory in every invocation, the
-					// menu's GPU time went 14.6 -> 33.4 ms per frame).
-					uint32_t value = 0;
-					if (quiet_words && cache.DirectWordQuiet(address)) {
-						// Batch 1: no listed GPU write may cover the word - today's wait would return at once with an empty overlay
-						LibKernel::Memory::ReadGuestPlain(&value, address, sizeof(uint32_t));
-					} else {
-						(void)cache.WaitDirectGpuWrites(address, sizeof(uint32_t), true);
-						LibKernel::Memory::ReadGuestPlain(&value, address, sizeof(uint32_t));
-						cache.ApplyDirectCpWrites(address, &value, sizeof(uint32_t));
-					}
-					m_gpu_word_values.emplace_back(index, value, address);
-					if (gw_key) gw_mix((uint64_t {index} << 32u) | value, address);
-					continue;
+		m_gpu_word_addresses.clear();
+		m_gpu_word_values.clear();
+		const bool  quiet_words = !BufferCache::PlanBufferCheck(); // (batch 1: the fast path; the check run takes today's path)
+		for (const auto& [address, index]: word_addrs) {
+			if (cache.InDirectRange(address, sizeof(uint32_t))) {
+				// A word in a direct range (host memory; written by the CPU and the command processor, never waited for):
+				// read here as the walker did - GPU writes waited for, pending command-processor writes put over it - and
+				// given to the shader from device-local memory (walk 9.11: read from host memory in every invocation, the
+				// menu's GPU time went 14.6 -> 33.4 ms per frame).
+				uint32_t value = 0;
+				if (quiet_words && cache.DirectWordQuiet(address)) {
+					// Batch 1: no listed GPU write may cover the word - today's wait would return at once with an empty overlay
+					LibKernel::Memory::ReadGuestPlain(&value, address, sizeof(uint32_t));
+				} else {
+					(void)cache.WaitDirectGpuWrites(address, sizeof(uint32_t), true);
+					LibKernel::Memory::ReadGuestPlain(&value, address, sizeof(uint32_t));
+					cache.ApplyDirectCpWrites(address, &value, sizeof(uint32_t));
 				}
-				m_gpu_word_addresses.emplace_back(address, index);
+				m_gpu_word_values.emplace_back(index, value, address);
+				if (gw_key) gw_mix((uint64_t {index} << 32u) | value, address);
+				continue;
 			}
-			if (!m_gpu_word_values.empty()) {
-				auto&      stream           = cache.WordStream();
-				const auto bytes            = m_gpu_word_values.size() * sizeof(uint32_t);
-				const auto [mapped, offset] = stream.Map(bytes, 16);
-				EXIT_IF(mapped == nullptr);
-				const vk::DeviceAddress base = stream.BufferDeviceAddress() + offset;
-				for (size_t i = 0; i < m_gpu_word_values.size(); ++i) {
-					const auto [index, value, guest] = m_gpu_word_values[i];
-					std::memcpy(mapped + i * sizeof(uint32_t), &value, sizeof(uint32_t));
-					const auto& word = words[index];
-					const auto  host = base + i * sizeof(uint32_t);
-					if (word.verify != UINT32_MAX) BufferCache::NoteGpuWordBind(host, guest);
-					m_gpu_word_patches.emplace_back(word.slot, static_cast<uint32_t>(host));
-					m_gpu_word_patches.emplace_back(word.hi, static_cast<uint32_t>(host >> 32u));
-				}
-				stream.Commit();
-			}
-			non_direct_words = &m_gpu_word_addresses;
+			m_gpu_word_addresses.emplace_back(address, index);
 		}
-		// snapshot.srt_gpu_word_addrs is already sorted by (address, index), so non_direct_words is sorted.
-		const auto& nd_addrs = *non_direct_words;
-		for (size_t first = 0; first < nd_addrs.size();) {
+		if (!m_gpu_word_values.empty()) {
+			auto&      stream            = cache.WordStream();
+			const auto bytes             = m_gpu_word_values.size() * sizeof(uint32_t);
+			const auto [mapped, offset] = stream.Map(bytes, 16);
+			EXIT_IF(mapped == nullptr);
+			const vk::DeviceAddress base = stream.BufferDeviceAddress() + offset;
+			for (size_t i = 0; i < m_gpu_word_values.size(); ++i) {
+				const auto [index, value, guest] = m_gpu_word_values[i];
+				std::memcpy(mapped + i * sizeof(uint32_t), &value, sizeof(uint32_t));
+				const auto& word = words[index];
+				const auto  host = base + i * sizeof(uint32_t);
+				if (word.verify != UINT32_MAX) BufferCache::NoteGpuWordBind(host, guest);
+				m_gpu_word_patches.emplace_back(word.slot, static_cast<uint32_t>(host));
+				m_gpu_word_patches.emplace_back(word.hi, static_cast<uint32_t>(host >> 32u));
+			}
+			stream.Commit();
+		}
+		// snapshot.srt_gpu_word_addrs is already sorted by (address, index), so m_gpu_word_addresses is sorted.
+		for (size_t first = 0; first < m_gpu_word_addresses.size();) {
 			// One range per run of words no more than 256 bytes apart inside one 64 KiB block.
-			const uint64_t start = nd_addrs[first].first;
+			const uint64_t start = m_gpu_word_addresses[first].first;
 			size_t         last  = first;
-			while (last + 1u < nd_addrs.size() &&
-			       nd_addrs[last + 1u].first <= nd_addrs[last].first + 4u + 256u &&
-			       (nd_addrs[last + 1u].first >> 16u) == (start >> 16u)) {
+			while (last + 1u < m_gpu_word_addresses.size() &&
+			       m_gpu_word_addresses[last + 1u].first <= m_gpu_word_addresses[last].first + 4u + 256u &&
+			       (m_gpu_word_addresses[last + 1u].first >> 16u) == (start >> 16u)) {
 				++last;
 			}
-			const uint64_t end             = nd_addrs[last].first + sizeof(uint32_t);
-			const auto [buffer, offset]    = cache.ObtainBdaRange(start, end - start, false);
+			const uint64_t end              = m_gpu_word_addresses[last].first + sizeof(uint32_t);
+			const auto [buffer, offset]     = cache.ObtainBdaRange(start, end - start, false);
 			const vk::DeviceAddress device = buffer->BufferDeviceAddress() + offset;
 			for (size_t i = first; i <= last; ++i) {
-				const auto& word = words[nd_addrs[i].second];
-				const auto  host = device + (nd_addrs[i].first - start);
+				const auto& word = words[m_gpu_word_addresses[i].second];
+				const auto  host = device + (m_gpu_word_addresses[i].first - start);
 				if (word.verify != UINT32_MAX) {
 					// Bits 56..: what was over the word when it was bound (1 deferred label, 2 pending CP write, 4 GPU-modified
 					// page, 8 GPU-dirty bytes).
-					const uint64_t guest = nd_addrs[i].first;
+					const uint64_t guest = m_gpu_word_addresses[i].first;
 					uint64_t       flags = GuestGpu::PendingWriteKind(guest);
 					if (cache.IsRegionGpuModified(guest, 4u)) flags |= 4u | (cache.HasGpuDirtyBytes(guest, 4u) ? 8u : 0u);
 					BufferCache::NoteGpuWordBind(host, guest | (flags << 56u));

@@ -438,7 +438,7 @@ void BufferCache::MapTimeWorker() {
 // GPU thread: the worker's views become the granules' fallback chunks and the granules' mapped pages get entries.
 void BufferCache::MapTimeInstall() {
 	if (!m_fallback_sized) SizeFallback();
-	static auto& lockfree_sw = Common::LiveSwitch::Find("perf_bda_lockfree_fallback", 0);
+	static auto& lockfree_sw = Common::LiveSwitch::Find("perf_bda_lockfree_fallback", 1);
 	if (lockfree_sw.load(std::memory_order_relaxed) != 0 && !m_maptime.has_ready.load(std::memory_order_acquire)) return;
 	std::vector<std::pair<size_t, std::unique_ptr<Buffer>>> ready;
 	std::vector<uint64_t>                                   ranges;
@@ -525,7 +525,7 @@ bool BufferCache::WasFallbackPage(uint64_t address, uint32_t frames) const {
 
 void BufferCache::ApplyFallbackMaps() {
 	MapTimeInstall();
-	static auto& lockfree_sw = Common::LiveSwitch::Find("perf_bda_lockfree_fallback", 0);
+	static auto& lockfree_sw = Common::LiveSwitch::Find("perf_bda_lockfree_fallback", 1);
 	std::vector<std::pair<uint64_t, uint64_t>> pending;
 	if (lockfree_sw.load(std::memory_order_relaxed) == 0 || m_fallback_has_pending.load(std::memory_order_acquire)) {
 		std::scoped_lock lock(m_fallback_pending_mutex);
@@ -5012,16 +5012,6 @@ void BufferCache::InsertTickRangeJoined(std::map<uint64_t, WriteTick>& ticks, ui
 	if (at != ticks.begin()) {
 		const auto holder = std::prev(at);
 		if (holder->second.end >= end && holder->second.tick == tick) return;
-		static auto& fast_sw = Common::LiveSwitch::Find("perf_write_tick_fast", 0);
-		if (fast_sw.load(std::memory_order_relaxed) != 0 && holder->second.end >= start && holder->second.tick == tick &&
-		    (at == ticks.end() || at->first >= end)) {
-			holder->second.end = end;
-			if (at != ticks.end() && at->first == end && at->second.tick == tick) {
-				holder->second.end = at->second.end;
-				ticks.erase(at);
-			}
-			return;
-		}
 	}
 	InsertTickRange(ticks, start, end, tick);
 	auto self = ticks.find(start);

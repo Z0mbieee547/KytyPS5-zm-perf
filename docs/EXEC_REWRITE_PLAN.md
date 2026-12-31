@@ -40,9 +40,11 @@
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | 0 | `FrameProfile` decomposition (`exec_adopt`, `exec_target_memo`, `resolve_slot`, `resolve_push`, `exec_wait_ops`) | `c04c7098` | Diagnostics | Proved `resolve_push=21.15 ms`, `exec_wait_ops=16.93 ms`, `exec_adopt=4.60 ms` | **KEPT** |
 | 1 | `perf_page_write_memo` (4 KiB single-page L2 write memo in `ObtainBufferPath`) | `50123da5` (reverted `72afc40f`) | `exec_bind` (`rebind_buf` `WR`) | `A(0) 20.00 FPS (cpu 40.94 ms)` vs `B(1) 20.07 FPS (cpu 41.73 ms)`, `+0.33%`, strict gate FAIL | **REVERTED** |
-| 2 | **Boot 1 Bundle (NEXT):**<br>• `perf_bda_lockfree_fallback` (`bufferCache.h/.cpp`)<br>• `perf_write_tick_fast` (`bufferCache.cpp`)<br>• `perf_srt_words_fast` (`descriptors.cpp`) | *In progress* | `PrepareBda` (`2.2 ms`), `NoteObtainedWrite` (`3.4 ms`), `srt_gpu_word_addrs` (`1.95 ms`) | Pending user manual load + `scripts/live_ab_hud.py` | **BUILDING** |
-| 3 | `exec_adopt` (`ReadsUnchangedFast`, `4.60 ms/f`) optimization | *Queued* | `exec_record` (`exec_adopt`) | Audit `g_fast_verify_hook` (`FastVerifyLoggedReads`) + consecutive-draw page/backing reuse | **NEXT** |
-| 4 | `exec_wait_ops` (`16.93 ms/f`) CPU-GPU bubble investigation | *Queued* | `exec_wait_ops` (`WaitForOperations`) | Profile `DeferLabel` (`lag_ms_avg=4.47 ms`), `buf_rb=317`, `tex_rb=321`, and flip/sync bubbles via Tracy | **QUEUED** |
+| 2A | `perf_bda_lockfree_fallback` (`bufferCache.h/.cpp` atomic `has_ready`/`has_pending` fast-path) | `d0401970` (promoted default=1) | `PrepareBda` (`ApplyFallbackMaps` / `MapTimeInstall`) | **Manual pan (`live_ab_hud.py` 3×8s):** `+1.54 FPS (+9.74%)`, `ExecCPU -5.05 ms`, `p99 -2.25 ms`, hitches `1 -> 0`. **Standing (`bench_ab.py` 3×5s):** `ExecCPU 49.91 -> 48.28 ms (-1.63 ms / -3.27%)`, `p99 -5.95 ms`, every B beat A (`exec_bind -0.40`, `exec_record -0.23`, `resolve_work -0.89`) | **KEPT (default=1)** |
+| 2B | `perf_write_tick_fast` (`InsertTickRangeJoined` right-extend fast-path) | `d0401970` (reverted) | `NoteObtainedWrite` (`3.4 ms`) | `live_ab_hud.py` 3×8s: `-0.08 FPS (-0.51%)`, `ExecCPU +0.31 ms`, `p99 +11.3 ms` — FAIL / NOISE | **REVERTED** |
+| 2C | `perf_srt_words_fast` (`ResolveSrtWords` direct span) | `d0401970` (reverted) | `srt_gpu_word_addrs` (`1.95 ms`) | `live_ab_hud.py` 3×8s: standing flat (`18.25 -> 18.25`), aggregate `+0.82%`, `ExecCPU -0.78 ms` — FAIL / NOISE | **REVERTED** |
+| 3 | `exec_adopt` (`ReadsUnchangedFast`, `6.01 ms/f`) optimization | *Next* | `exec_record` (`exec_adopt`) | Audit `g_fast_verify_hook` (`FastVerifyLoggedReads`) + consecutive-draw page/backing reuse (target `>= 2 ms`) | **NEXT** |
+| 4 | `exec_wait_ops` (`17.31 ms/f`) CPU-GPU bubble investigation | *Queued* | `exec_wait_ops` (`WaitForOperations`) | Profile `DeferLabel` (`lag_ms_avg=4.47 ms`), `buf_rb=317`, `tex_rb=321`, and flip/sync bubbles via Tracy | **QUEUED** |
 
 ---
 

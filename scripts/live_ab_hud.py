@@ -19,7 +19,7 @@ try:
 except ImportError:
     winsound = None
 
-REPO_ROOT = Path(r"E:\Emulator\KytyPS5-zm-perf")
+REPO_ROOT = Path(__file__).resolve().parent.parent
 LIVE_FILE_DEFAULT = REPO_ROOT / "_Build" / "live.txt"
 LOG_FILE_DEFAULT = REPO_ROOT / "_Build" / "bench_live.log"
 PM_CLI = Path(r"E:\Tools\PresentMon\presentmon-cli.exe")
@@ -105,7 +105,7 @@ def start_presentmon(csv_path, duration_sec):
 
 
 def run_single_window(hud_q, live_file, log_file, cmd_id, switch, val, label, display_title, color_bg,
-                      prompt_text, measure_sec, settle_sec, use_beep, tag):
+                      prompt_text, measure_sec, settle_sec, use_beep, tag, info_line=""):
     # 1. Settle phase
     if switch is not None:
         write_live_cmd(live_file, cmd_id, [f"set {switch} {val}"])
@@ -117,7 +117,14 @@ def run_single_window(hud_q, live_file, log_file, cmd_id, switch, val, label, di
         rem = t_end - time.time()
         if rem <= 0:
             break
-        hud_q.put(("UPDATE", f"SETTLE -> {display_title}", f"Reset position / camera ({rem:0.1f}s)", "#B45309"))
+        hud_q.put((
+            "UPDATE",
+            f"SETTLE -> {display_title}  |  {rem:0.1f}s",
+            info_line,
+            f"NEXT: {prompt_text}",
+            "Reset position/camera now — recording starts when HUD turns BLUE/GREEN",
+            "#B45309",
+        ))
         time.sleep(0.1)
 
     # 2. Active measurement phase
@@ -145,7 +152,14 @@ def run_single_window(hud_q, live_file, log_file, cmd_id, switch, val, label, di
     try:
         while time.time() < deadline:
             rem = max(0.0, measure_sec - (time.time() - t_start))
-            hud_q.put(("UPDATE", f"{display_title}  |  {rem:0.1f}s", prompt_text, color_bg))
+            hud_q.put((
+                "UPDATE",
+                f"RECORDING  {display_title}  |  {rem:0.1f}s",
+                info_line,
+                f"DO NOW: {prompt_text}",
+                "Keep movement identical between A & B for a clean comparison",
+                color_bg,
+            ))
             if log_file.exists():
                 with open(log_file, "r", encoding="utf-8", errors="ignore") as f:
                     f.seek(start_pos)
@@ -251,6 +265,13 @@ def worker_thread(args, hud_q):
         hud_q.put(("ERROR", f"Log not found: {log_file} (launch game with scripts/launch_bench.ps1 first)"))
         return
 
+    round_prompts = [p.strip() for p in args.round_prompts.split("|") if p.strip()] if args.round_prompts else []
+    def prompt_for_round(rnd):
+        if round_prompts:
+            return round_prompts[min(rnd - 1, len(round_prompts) - 1)]
+        return args.prompt
+
+    info_line = f"Switch: {args.switch}  |  Metric: {args.metric}"
     cmd_id = int(time.time()) % 1000000
     try:
         if args.sweep:
@@ -258,13 +279,14 @@ def worker_thread(args, hud_q):
             results_by_val = {v: [] for v in vals}
             print(f"\n=== MANUAL LIVE SWEEP: {args.switch} in {vals} ({args.rounds} rounds x {args.seconds:.1f}s) ===", flush=True)
             for rnd in range(1, args.rounds + 1):
+                rnd_prompt = prompt_for_round(rnd)
                 for idx, v in enumerate(vals):
                     label = f"V{v}_R{rnd}"
                     title = f"ROUND {rnd}/{args.rounds} — {args.switch}={v}" if not args.blind else f"ROUND {rnd}/{args.rounds} — PHASE {idx + 1}"
                     color = "#1D4ED8" if idx == 0 else "#15803D"
                     r, cmd_id = run_single_window(
                         hud_q, live_file, log_file, cmd_id, args.switch, v, label, title, color,
-                        args.prompt, args.seconds, args.settle, not args.no_beep, args.tag
+                        rnd_prompt, args.seconds, args.settle, not args.no_beep, args.tag, info_line
                     )
                     print_window_row(r)
                     results_by_val[v].append(r)
@@ -281,6 +303,7 @@ def worker_thread(args, hud_q):
             rows_a, rows_b = [], []
             print(f"\n=== MANUAL LIVE A/B: {args.switch} (A={args.val_a} vs B={args.val_b}, {args.rounds}x{args.seconds:.1f}s, blind={args.blind}) ===", flush=True)
             for rnd in range(1, args.rounds + 1):
+                rnd_prompt = prompt_for_round(rnd)
                 for p_idx, (tag_ab, val, color) in enumerate(order, start=1):
                     label = f"{tag_ab}{rnd}"
                     if args.blind:
@@ -288,11 +311,11 @@ def worker_thread(args, hud_q):
                         hud_color = "#1D4ED8" if p_idx == 1 else "#0F766E"
                     else:
                         role = "BASELINE" if tag_ab == "A" else "CANDIDATE"
-                        title = f"{tag_ab}{rnd}: {role} ({val})"
+                        title = f"ROUND {rnd}/{args.rounds}  {tag_ab}{rnd}: {role} ({val})"
                         hud_color = color
                     r, cmd_id = run_single_window(
                         hud_q, live_file, log_file, cmd_id, args.switch, val, label, title, hud_color,
-                        args.prompt, args.seconds, args.settle, not args.no_beep, args.tag
+                        rnd_prompt, args.seconds, args.settle, not args.no_beep, args.tag, info_line
                     )
                     print_window_row(r)
                     (rows_a if tag_ab == "A" else rows_b).append(r)
@@ -330,6 +353,8 @@ def main():
     ap.add_argument("--seconds", type=float, default=10.0, help="Seconds per window (default: 10)")
     ap.add_argument("--settle", type=float, default=3.0, help="Settle/reset countdown seconds between windows (default: 3)")
     ap.add_argument("--prompt", default="Perform the agreed camera pan / movement", help="Short movement cue shown on HUD")
+    ap.add_argument("--round-prompts", default="", help="Pipe-separated per-round movement cues (e.g. 'Standing|Pan L/R|Pan L/R')")
+    ap.add_argument("--metric", default="ExecCPU (ms/f) & p99", help="Primary pass/fail metric shown on HUD")
     ap.add_argument("--blind", action="store_true", help="Hide A/B identity on HUD until run finishes")
     ap.add_argument("--no-beep", action="store_true", help="Disable audio cue on phase switch")
     ap.add_argument("--tag", default="manual", help="Filename tag for PresentMon CSVs")
@@ -341,18 +366,22 @@ def main():
     root = tk.Tk()
     root.overrideredirect(True)
     root.attributes("-topmost", True)
-    root.attributes("-alpha", 0.88)
+    root.attributes("-alpha", 0.90)
 
-    w, h = 440, 82
+    w, h = 580, 142
     sw = root.winfo_screenwidth()
     root.geometry(f"{w}x{h}+{sw - w - 24}+24")
 
     frame = tk.Frame(root, bg="#1F2937", bd=2, relief="solid")
     frame.pack(fill="both", expand=True)
-    lbl_title = tk.Label(frame, text="STARTING A/B HUD...", fg="#FFFFFF", bg="#1F2937", font=("Segoe UI", 14, "bold"))
+    lbl_title = tk.Label(frame, text="STARTING A/B HUD...", fg="#FFFFFF", bg="#1F2937", font=("Segoe UI", 13, "bold"))
     lbl_title.pack(pady=(8, 2))
-    lbl_sub = tk.Label(frame, text=args.prompt, fg="#E5E7EB", bg="#1F2937", font=("Segoe UI", 10))
-    lbl_sub.pack(pady=(0, 6))
+    lbl_info = tk.Label(frame, text=f"Switch: {args.switch}  |  Metric: {args.metric}", fg="#D1D5DB", bg="#1F2937", font=("Segoe UI", 9))
+    lbl_info.pack(pady=(0, 4))
+    lbl_action = tk.Label(frame, text=args.prompt, fg="#FEF08A", bg="#1F2937", font=("Segoe UI", 11, "bold"), wraplength=556)
+    lbl_action.pack(pady=(0, 4))
+    lbl_tip = tk.Label(frame, text="Waiting for first window...", fg="#E5E7EB", bg="#1F2937", font=("Segoe UI", 9))
+    lbl_tip.pack(pady=(0, 6))
 
     root.update_idletasks()
     make_clickthrough_noactivate(root)
@@ -366,21 +395,27 @@ def main():
                 msg = hud_q.get_nowait()
                 kind = msg[0]
                 if kind == "UPDATE":
-                    _, title, sub, bg = msg
+                    _, title, info, action, tip, bg = msg
                     frame.config(bg=bg)
                     lbl_title.config(text=title, bg=bg)
-                    lbl_sub.config(text=sub, bg=bg)
+                    lbl_info.config(text=info, bg=bg)
+                    lbl_action.config(text=action, bg=bg)
+                    lbl_tip.config(text=tip, bg=bg)
                 elif kind == "DONE":
                     frame.config(bg="#065F46")
                     lbl_title.config(text=msg[1], bg="#065F46")
-                    lbl_sub.config(text="Closing HUD in 2s...", bg="#065F46")
+                    lbl_info.config(text=f"Switch: {args.switch} finished", bg="#065F46")
+                    lbl_action.config(text="Check terminal / chat for A/B verdict", bg="#065F46")
+                    lbl_tip.config(text="Closing HUD in 2s...", bg="#065F46")
                     root.after(2000, root.destroy)
                     return
                 elif kind == "ERROR":
                     print(f"ERROR: {msg[1]}", file=sys.stderr, flush=True)
                     frame.config(bg="#991B1B")
                     lbl_title.config(text="A/B ERROR — Check terminal", bg="#991B1B")
-                    lbl_sub.config(text=msg[1][:65], bg="#991B1B")
+                    lbl_info.config(text="", bg="#991B1B")
+                    lbl_action.config(text=msg[1][:75], bg="#991B1B")
+                    lbl_tip.config(text="Closing HUD in 3s...", bg="#991B1B")
                     root.after(3000, root.destroy)
                     return
         except queue.Empty:
