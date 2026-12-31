@@ -547,3 +547,12 @@ ebind_buf -5.5%, prep_today -5.4%), sync_buf did NOT drop (2.25 -> 2.41 ms), AND
 - **Files & Functions:** `src/graphics/host_gpu/renderer/pipeline/descriptors.cpp` (`ResolveSrtWords`).
 - **Same-Process A/B (`scripts/live_ab_hud.py`, 3×8.0s, `d0401970`):** Pass 1 standing `18.25 -> 18.25 FPS (ExecCPU 45.91 -> 46.02 ms)`; 3-round aggregate `A(0)=15.21 FPS (ExecCPU 56.86 ms, p99=95.22 ms)` vs `B(1)=15.33 FPS (ExecCPU 56.08 ms, p99=92.03 ms)` -> **`+0.12 FPS (+0.82%)`, `ExecCPU -0.78 ms`** — **EFFECT GATE: FAIL / NOISE**.
 - **Root Cause / DO-NOT-RETRY:** Skipping the small `std::vector` copy in `ResolveSrtWords` saves negligible time because `srt_gpu_word_addrs` cost is dominated by guest memory address translation / read verification rather than vector allocation.
+
+### Exp 3 (exp/exec-rewrite-phase0) — `[Adopt/Memory]` `perf_fv_region_epoch` Per-4MiB-Region GPU-Dirty Epoch in `FastVerifyLoggedReads` — **FAIL / REVERTED (2026-12-30)**
+- **Commits:** `f1ecd316` + `d546a29c` (tested as `0` vs `1`), reverted cleanly to `4de1406f` source on `exp/exec-rewrite-phase0`.
+- **Files & Functions:** `src/graphics/host_gpu/regionManager.h` (`g_gpu_dirty_region_epochs`, `NoteGpuDirtyRegion`, `NoteGpuDirtyRange`), `bufferCache.cpp`, `textureCache.cpp` (`ArmImageRead`), `src/kernel/memory.cpp` (`FastVerifyLoggedReads`).
+- **Same-Process A/B (`d546a29c`, clean Release, 1440p, RTX 5070 2940 MHz):**
+  - **Manual (`scripts/live_ab_hud.py`, 3×8.0s):** `A(0)=16.29 FPS (ExecCPU 51.32 ms, p99=84.75 ms, 0 hitches)` vs `B(1)=15.75 FPS (ExecCPU 52.05 ms, p99=108.28 ms, 2 hitches)` -> **`-0.54 FPS (-3.32%)`, `ExecCPU +0.74 ms`** — **EFFECT GATE: FAIL**.
+  - **Standing (`scripts/bench_ab.py --profile-breakdown`, 2×4.0s):** `A(0)=17.12 FPS (cpu=47.69 ms)` vs `B(1)=17.00 FPS (cpu=48.13 ms)` (`-0.73%`, `+0.43 ms/f`). **`FrameProfile`:** `exec_adopt` **`5.93 -> 6.66 ms (+0.73 ms, +12.2%)`**.
+- **Root Cause / DO-NOT-RETRY:** Adding a per-run `gpu_dirty_epochs[region]` atomic load (from a 16 MiB array) + `HasPendingReadback` + `DirectRangeQuiet` on every `t_fv_cache` hit, plus `HasGpuDirtyBytes(first_page, 4096u)` on GPU-modified regions, cost `+0.73 ms/f` more than the existing `t_fv_cache` generation check.
+- **Retry Condition:** Do not add per-run atomic/epoch lookups to `FastVerifyLoggedReads`; instead profile where `exec_adopt` (`5.93 ms/f`) actually spends time (e.g., `FastMemEqual` vs `CompareBackingBatch` vs `ProgramCache::Adopt` / `AdoptResolvedPrograms`) via Tracy or `DiagAdoptAssume` ceiling before writing another `exec_adopt` change.
