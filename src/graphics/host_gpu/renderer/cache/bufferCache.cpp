@@ -219,6 +219,7 @@ void BufferCache::QueueFallbackMap(uint64_t vaddr, uint64_t size) {
 	}
 	std::scoped_lock lock(m_fallback_pending_mutex);
 	m_fallback_pending.emplace_back(vaddr, size);
+	m_fallback_has_pending.store(true, std::memory_order_release);
 }
 
 // The fallback entry of a 16 KiB guest page: the device address of its bytes in the imported backing, bit 0 set.
@@ -378,6 +379,7 @@ void BufferCache::MapTimeWorker() {
 						m_maptime.ready.push_back(std::move(view));
 						count++;
 					}
+					if (!m_maptime.ready.empty()) m_maptime.has_ready.store(true, std::memory_order_release);
 					continue;
 				}
 				// the span could not be imported: the granule alone, as without the switch
@@ -400,6 +402,7 @@ void BufferCache::MapTimeWorker() {
 			m_maptime.granule_imports++;
 			m_maptime.imported_bytes += bytes;
 			m_maptime.ready.emplace_back(granule, std::move(import));
+			m_maptime.has_ready.store(true, std::memory_order_release);
 			continue;
 		}
 		const uint64_t start  = static_cast<uint64_t>(piece) * MapTimeImportBytes;
@@ -428,16 +431,20 @@ void BufferCache::MapTimeWorker() {
 		m_maptime.imported_bytes += bytes;
 		m_maptime.memories.push_back(memory);
 		for (auto& view: views) m_maptime.ready.push_back(std::move(view));
+		if (!m_maptime.ready.empty()) m_maptime.has_ready.store(true, std::memory_order_release);
 	}
 }
 
 // GPU thread: the worker's views become the granules' fallback chunks and the granules' mapped pages get entries.
 void BufferCache::MapTimeInstall() {
 	if (!m_fallback_sized) SizeFallback();
+	static auto& lockfree_sw = Common::LiveSwitch::Find("perf_bda_lockfree_fallback", 0);
+	if (lockfree_sw.load(std::memory_order_relaxed) != 0 && !m_maptime.has_ready.load(std::memory_order_acquire)) return;
 	std::vector<std::pair<size_t, std::unique_ptr<Buffer>>> ready;
 	std::vector<uint64_t>                                   ranges;
 	{
 		std::scoped_lock lock(m_maptime.mutex);
+		m_maptime.has_ready.store(false, std::memory_order_relaxed);
 		if (m_maptime.ready.empty()) return;
 		ready.swap(m_maptime.ready);
 		for (auto& [granule, view]: ready) {
@@ -518,9 +525,11 @@ bool BufferCache::WasFallbackPage(uint64_t address, uint32_t frames) const {
 
 void BufferCache::ApplyFallbackMaps() {
 	MapTimeInstall();
+	static auto& lockfree_sw = Common::LiveSwitch::Find("perf_bda_lockfree_fallback", 0);
 	std::vector<std::pair<uint64_t, uint64_t>> pending;
-	{
+	if (lockfree_sw.load(std::memory_order_relaxed) == 0 || m_fallback_has_pending.load(std::memory_order_acquire)) {
 		std::scoped_lock lock(m_fallback_pending_mutex);
+		m_fallback_has_pending.store(false, std::memory_order_relaxed);
 		pending.swap(m_fallback_pending);
 	}
 	for (const auto& [vaddr, size]: pending) {
@@ -1172,6 +1181,7 @@ BufferCache::~BufferCache() {
 		m_maptime.wake.notify_all();
 		m_maptime.worker.join();
 		m_maptime.ready.clear();
+		m_maptime.has_ready.store(false, std::memory_order_relaxed);
 		m_fallback_chunks.clear(); // the views before the imported pieces they are bound to
 		for (const auto memory: m_maptime.memories) m_graphics.device.freeMemory(memory, nullptr);
 	}
@@ -5002,6 +5012,16 @@ void BufferCache::InsertTickRangeJoined(std::map<uint64_t, WriteTick>& ticks, ui
 	if (at != ticks.begin()) {
 		const auto holder = std::prev(at);
 		if (holder->second.end >= end && holder->second.tick == tick) return;
+		static auto& fast_sw = Common::LiveSwitch::Find("perf_write_tick_fast", 0);
+		if (fast_sw.load(std::memory_order_relaxed) != 0 && holder->second.end >= start && holder->second.tick == tick &&
+		    (at == ticks.end() || at->first >= end)) {
+			holder->second.end = end;
+			if (at != ticks.end() && at->first == end && at->second.tick == tick) {
+				holder->second.end = at->second.end;
+				ticks.erase(at);
+			}
+			return;
+		}
 	}
 	InsertTickRange(ticks, start, end, tick);
 	auto self = ticks.find(start);

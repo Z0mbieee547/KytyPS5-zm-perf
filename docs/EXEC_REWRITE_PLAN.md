@@ -1,0 +1,56 @@
+# `exec_bind` & `exec_record` Optimization Plan (`KytyPS5-exec-exp` / `exp/exec-rewrite-phase0`)
+
+> **STATUS: PHASE 0 DIAGNOSTICS COMPLETE — ACTIVE TARGETED `Common::LiveSwitch` OPTIMIZATION LOOP (Dec 30 2026)**
+> **ACTIVE WORKSPACE:** `E:\Emulator\KytyPS5-exec-exp` (branch `exp/exec-rewrite-phase0`, pushed to `github/exp/exec-rewrite-phase0`). Primary repo `E:\Emulator\KytyPS5-zm-perf` stays untouched until Workflow 03 Boot 2 passes.
+
+> **MANDATORY AGENT CONTRACT (Read Before Every Task):**
+> 1. **Always read `Tried_Tested.md` first** before proposing, creating, or modifying any code in this plan.
+> 2. **Always update `Tried_Tested.md`** AND this plan doc after every tested, kept, opt-in, or reverted experiment.
+> 3. **Manual Playtesting Only (`docs/workflows/03_ab_test_and_log_check.md`):** Never auto-click Continue or drive the game with a virtual gamepad. Always give the 2–3 line Pre-Test Brief, notify the user to manually load into in-game gameplay, and run `scripts/live_ab_hud.py` once ready.
+> 4. **Never benchmark `-dirty` builds:** Commit cleanly before building/benchmarking so `KYTY_GIT_HASH` never ends with `-dirty`.
+> 5. **Wipe ThinLTO cache on core header edits:** After modifying `graphicContext.h`, `hardwareContext.h`, `pm4.h`, `bindlessTable.h`, or `pipelineCache.h`, wipe **both** `_Build\windows\CMakeFiles\kyty_emulator.dir` AND `_Build\windows\lto_cache`.
+> 6. **One test at a time:** Never overlap builds or emulator runs.
+
+---
+
+## 1. Verified Ground-Truth Diagnostics (`c04c7098`, Dec 30 2026)
+
+- **Target Hardware:** Windows 11 | Intel Core Ultra 7 270K Plus (8P + 16E, 24 threads) | 32 GB RAM | NVIDIA GeForce RTX 5070 12 GB VRAM
+- **Workload:** *Ghost of Yōtei* (`PPSA26344`), 1440p, RTGI off, DLSS FG off.
+- **Key Phase 0 Findings (`c04c7098` `FrameProfile` + `KYTY_TRACE_SLOW_FRAMES=1`):**
+  1. **`commands=18.87 ms/f` was a timer artifact:** `ChunkLead::NoteIdle` (`graphicsRun.cpp:1038`) misattributed `WaitForOperations()` sleeps whenever a tiny `DeferLabel` ran. Real `RunCommands()` is only **`0.6–1.0 ms/f`**, while `exec_wait_ops` (`WaitForOperations()`) is **`15.5–16.9 ms/f`** (5–9 gaps/frame of `~2.2–2.7 ms` waiting on game CPU / GPU sync).
+  2. **`ResolveThread` is NOT starving `ExecutionThread`:** `resolve_work = 23.31 ms/f` is **`90.7%` `resolve_push = 21.15 ms/f`** (queue backpressure waiting for `ExecutionThread` to drain `m_resolved`), while `resolve_slot = 0.57 ms`, `resolve_tables = 0.35 ms`, `resolve_variant = 0.03 ms`.
+  3. **`ExecutionThread` active CPU (`~31.0 ms/f` in a `50.0 ms` / `20.0 FPS` standing frame):**
+     - **`exec_bind = 17.90 ms/f`** (`exec_bind_dispatch=6.80`, `exec_bind_draw=5.48`, `exec_stage_res=4.14`, `exec_write_desc=1.47`):
+       - `RebindBuffers`: **`~8.7–9.2 ms/f`** (`NoteObtainedWrite` `WR` `~3.4 ms/f`, `srt_gpu_word_addrs` `~1.95 ms/f`, `RO_CLEAN` `~0.75 ms/f`).
+       - `PrepareBindingsToday`: **`~5.6–6.2 ms/f`** (includes `bindless = 1.2–2.3 ms/f`).
+       - `PrepareBda`: **`~2.2–2.3 ms/f`** (~3,400 calls/f, ~6,800 mutex locks/f in `MapTimeInstall`/`ApplyFallbackMaps`, `18.4` `RegionPass` syncs/f).
+       - `PageManager` `protect`: **`~2.1–2.4 ms/f`** (~950 `VirtualProtect` calls/f).
+     - **`exec_record = 12.32 ms/f`**:
+       - `exec_adopt`: **`4.60 ms/f`** (`ReadsUnchangedFast` in `ResourceMaterialization.cpp:3064`).
+       - `exec_target_memo`: **`1.81 ms/f`**.
+       - `exec_vk_cmd`: **`1.11 ms/f`**, `exec_rt`: **`1.08 ms/f`**, `exec_vk_dispatch`: **`0.34 ms/f`**, `exec_pipeline`: **`0.26 ms/f`**, unlabeled remainder `~3.1 ms/f`.
+     - **`exec_check_ahead = 0.72 ms/f`**.
+
+---
+
+## 2. Experiment Ledger & Development Progress
+
+| # | Switch / Experiment | Commit | Target Bucket | Result & Metrics | Status |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 0 | `FrameProfile` decomposition (`exec_adopt`, `exec_target_memo`, `resolve_slot`, `resolve_push`, `exec_wait_ops`) | `c04c7098` | Diagnostics | Proved `resolve_push=21.15 ms`, `exec_wait_ops=16.93 ms`, `exec_adopt=4.60 ms` | **KEPT** |
+| 1 | `perf_page_write_memo` (4 KiB single-page L2 write memo in `ObtainBufferPath`) | `50123da5` (reverted `72afc40f`) | `exec_bind` (`rebind_buf` `WR`) | `A(0) 20.00 FPS (cpu 40.94 ms)` vs `B(1) 20.07 FPS (cpu 41.73 ms)`, `+0.33%`, strict gate FAIL | **REVERTED** |
+| 2 | **Boot 1 Bundle (NEXT):**<br>• `perf_bda_lockfree_fallback` (`bufferCache.h/.cpp`)<br>• `perf_write_tick_fast` (`bufferCache.cpp`)<br>• `perf_srt_words_fast` (`descriptors.cpp`) | *In progress* | `PrepareBda` (`2.2 ms`), `NoteObtainedWrite` (`3.4 ms`), `srt_gpu_word_addrs` (`1.95 ms`) | Pending user manual load + `scripts/live_ab_hud.py` | **BUILDING** |
+| 3 | `exec_adopt` (`ReadsUnchangedFast`, `4.60 ms/f`) optimization | *Queued* | `exec_record` (`exec_adopt`) | Audit `g_fast_verify_hook` (`FastVerifyLoggedReads`) + consecutive-draw page/backing reuse | **NEXT** |
+| 4 | `exec_wait_ops` (`16.93 ms/f`) CPU-GPU bubble investigation | *Queued* | `exec_wait_ops` (`WaitForOperations`) | Profile `DeferLabel` (`lag_ms_avg=4.47 ms`), `buf_rb=317`, `tex_rb=321`, and flip/sync bubbles via Tracy | **QUEUED** |
+
+---
+
+## 3. Verified Codebase Invariants & Do-Not-Repeat Guardrails
+
+- **Do NOT expand `g_obtain_memo` / `g_write_memo` to 64K entries** (Step 4A `8.7 MiB` L3 thrash) or add front-end single-page write memos (`50123da5` flat).
+- **Do NOT use `MEM_WRITE_WATCH` / `GetWriteWatch`** on PS5 `MapViewOfFile3` section views (OS impossible).
+- **Do NOT batch/narrow `Image::Transit` barriers** (Step 6A-1 regressed `-5.98%`).
+- **Do NOT hard-pin Execution/Resolve threads to P-cores** (keep only `KYTY_SHADER_BG_ECORES=1`).
+- **Do NOT move `TableSet` lookup to helpers or lower `PlanMargin` to 16** (Step 6C regressed).
+- **Workflow 03 Promotion Gate:** `>= 3%` or `>= 1.0 ms` gain on primary metric (`render_cpu` / `ExecCPU` / `exec_bind` / `exec_record`), `0` `p99` regression, VRAM `< 10.0 GiB`, clean manual feel & visuals.

@@ -879,11 +879,13 @@ private:
 		std::thread                                          worker;
 		bool                                                 stop = false;
 		std::atomic<uint64_t>                                zero {0};
+		std::atomic<bool>                                    has_ready {false};
 		uint64_t imports = 0, granule_imports = 0, imported_bytes = 0, import_us = 0, refused = 0, installed = 0, dropped = 0;
 	} m_maptime;
 	std::vector<std::unique_ptr<Buffer>>              m_fallback_chunks; // imported backing per granule, null: not yet
 	bool                                              m_fallback_sized = false;
 	std::mutex                                        m_fallback_pending_mutex;
+	std::atomic<bool>                                 m_fallback_has_pending {false};
 	std::vector<std::pair<uint64_t, uint64_t>>        m_fallback_pending;
 	std::unordered_set<uint64_t>                      m_fallback_pages; // 16 KiB guest pages with a fallback entry
 	std::unordered_map<uint64_t, uint32_t>            m_fallback_replaced; // page -> frame a buffer replaced its entry
