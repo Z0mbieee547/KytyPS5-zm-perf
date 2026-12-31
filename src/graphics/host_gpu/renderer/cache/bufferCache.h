@@ -187,6 +187,7 @@ public:
 	static void SetPlanBuffers(std::vector<PlanBuffer>* entries);
 	[[nodiscard]] static bool HasPlanBuffers() noexcept;
 	[[nodiscard]] static bool PlanBufferCheck();
+	[[nodiscard]] static uint64_t ObtainWorkCounter();
 	// Project 15 way B P1: the running draw's plan entry of a stage's read-only buffer resource (the first unused one of that
 	// program and resource from the shared cursor; null without a plan). The only path since batch 1 (10.11).
 	[[nodiscard]] static PlanBuffer* PlanStageEntry(const void* program, uint32_t resource);

@@ -5290,8 +5290,13 @@ static void PlanBindingCheck(const PlanBuffer& entry, const vk::DescriptorBuffer
 	             static_cast<unsigned long long>(s.detected));
 }
 
+#include "phase0BufCensus.inc"
+
 void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	const Common::SlowFrame::Scope slow_frame_scope(Common::SlowFrame::RebindBuf); // KYTY_TRACE_SLOW_FRAMES
+	const bool p0_on = Phase0BufCensus::Enabled();
+	const uint64_t p0_rebind_t0 = p0_on ? ChunkLead::Tsc() : 0;
+	struct P0Guard { bool on; uint64_t t0; ~P0Guard() { if (on) Phase0BufCensus::FinishRebind(ChunkLead::Tsc() - t0); } } p0_guard {p0_on, p0_rebind_t0};
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(prepared.runtime == nullptr || !*prepared.runtime);
 	const auto& program   = *prepared.runtime->program;
@@ -5336,6 +5341,9 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	// binding of the same bytes cannot take a stream copy of what the shader writes through BDA.
 	for (const auto& range: prepared.indirect_ranges) {
 		if (range.resident == 0u) continue;
+		const uint64_t p0_t0 = p0_on ? ChunkLead::Tsc() : 0;
+		const uint64_t p0_w0 = p0_on ? BufferCache::ObtainWorkCounter() : 0;
+		const bool p0_dir = p0_on && m_context.GetBufferCache().InDirectRange(range.address, range.resident);
 		(void)m_context.GetBufferCache().ObtainBdaRange(range.address, range.resident, range.written, range.id);
 		if (range.written) {
 			if (TextureCache::OwnerMode() != 0u) {
@@ -5351,6 +5359,12 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 			if (BufferCache::RecordKeyedVerifyEnabled() || BufferCache::D6C0Enabled()) // KYTY_RECORD_KEYED_VERIFY, KYTY_D6_C0
 				m_context.GetBufferCache().NoteRecordKeyedWrite(range.address, range.resident);
 		}
+		if (p0_on) [[unlikely]] {
+			const auto b = range.written ? (p0_dir ? Phase0BufCensus::BdaWrDir : Phase0BufCensus::BdaWrNonDir)
+			    : (BufferCache::ObtainWorkCounter() != p0_w0 ? (p0_dir ? Phase0BufCensus::BdaRoDirtyDir : Phase0BufCensus::BdaRoDirtyNonDir)
+			                                                 : (p0_dir ? Phase0BufCensus::BdaRoCleanDir : Phase0BufCensus::BdaRoCleanNonDir));
+			Phase0BufCensus::Record(b, ChunkLead::Tsc() - p0_t0);
+		}
 	}
 	// KYTY_PERF_SRT_GPU_WORDS: the shader reads its shader-only SRT words from GPU memory. Each word's guest address
 	// (the flat words the materialization wrote) becomes the device address of the cached buffer that holds it:
@@ -5365,6 +5379,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		prepared.gpu_words_key = (prepared.gpu_words_key ^ (a * 0x9E3779B97F4A7C15ull) ^ (b + 0x632BE59BD9B4E019ull)) * 0x100000001B3ull;
 	};
 	if (const auto& word_addrs = snapshot.srt_gpu_word_addrs; !word_addrs.empty()) {
+		const uint64_t p0_srt_t0 = p0_on ? ChunkLead::Tsc() : 0;
 		const auto& words = program.info.srt_gpu_words;
 		auto&       cache = m_context.GetBufferCache();
 		m_gpu_word_addresses.clear();
@@ -5438,6 +5453,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 			}
 			first = last + 1u;
 		}
+		if (p0_on) [[unlikely]] Phase0BufCensus::Record(Phase0BufCensus::SrtWords, ChunkLead::Tsc() - p0_srt_t0);
 	}
 	sub_timer.reset();
 	floor_part.emplace(ChunkLead::FpBufLoop); // (W3 P0: from here to the end of the buffer loop)
@@ -5484,6 +5500,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 					plan_entry = BufferCache::PlanStageEntry(&program, resource);
 				}
 			}
+			const uint64_t p0_bt0 = p0_on ? ChunkLead::Tsc() : 0;
 			const bool usable = plan_entry != nullptr && plan_entry->ready && plan_entry->vaddr == source.address &&
 			                    plan_entry->size == source.size && source.address != 0 && source.size != 0;
 			if (usable && !plan_check && buf_cache.PlanAnswerBinding(*plan_entry, source.address, source.size)) {
@@ -5492,9 +5509,18 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 				if (has_stride) {
 					prepared.shader_data[layout.memory_stride_dword + index] = plan_entry->stride;
 				}
+				if (p0_on) [[unlikely]] Phase0BufCensus::Record(Phase0BufCensus::PlanHit, ChunkLead::Tsc() - p0_bt0);
 				continue;
 			}
+			const uint64_t p0_w0 = p0_on ? BufferCache::ObtainWorkCounter() : 0;
+			const bool p0_dir = p0_on && source.address != 0 && source.size != 0 && buf_cache.InDirectRange(source.address, source.size);
 			prepared.buffers[index] = NativeStorageBuffer(m_context, prepared.buffer_sources[index], buffer, buffer_offset);
+			if (p0_on) [[unlikely]] {
+				const auto b = buffer.written ? (p0_dir ? Phase0BufCensus::BufWrDir : Phase0BufCensus::BufWrNonDir)
+				    : (BufferCache::ObtainWorkCounter() != p0_w0 ? (p0_dir ? Phase0BufCensus::BufRoDirtyDir : Phase0BufCensus::BufRoDirtyNonDir)
+				                                                 : (p0_dir ? Phase0BufCensus::BufRoCleanDir : Phase0BufCensus::BufRoCleanNonDir));
+				Phase0BufCensus::Record(b, ChunkLead::Tsc() - p0_bt0);
+			}
 			if (plan_check && usable) [[unlikely]] PlanBindingCheck(*plan_entry, prepared.buffers[index], buffer_offset, snapshot, resource, has_stride);
 		}
 		pack_memory_offset(index, buffer_offset);
