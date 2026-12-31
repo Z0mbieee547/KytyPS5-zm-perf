@@ -1143,6 +1143,9 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 		g_cpu_dirty_region_epochs.store(new std::atomic<uint32_t>[CPU_DIRTY_REGION_COUNT] {}, std::memory_order_release);
 	}
 	g_gpu_clean_region_epochs.store(new std::atomic<uint32_t>[CPU_DIRTY_REGION_COUNT] {}, std::memory_order_release);
+	if (g_gpu_dirty_region_epochs.load(std::memory_order_acquire) == nullptr) {
+		g_gpu_dirty_region_epochs.store(new std::atomic<uint32_t>[CPU_DIRTY_REGION_COUNT] {}, std::memory_order_release);
+	}
 	if (g_buffer_region_epochs.load(std::memory_order_acquire) == nullptr) {
 		g_buffer_region_epochs.store(new std::atomic<uint32_t>[CPU_DIRTY_REGION_COUNT] {}, std::memory_order_release);
 	}

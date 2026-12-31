@@ -10,6 +10,7 @@
 > 4. **Never benchmark `-dirty` builds:** Commit cleanly before building/benchmarking so `KYTY_GIT_HASH` never ends with `-dirty`.
 > 5. **Wipe ThinLTO cache on core header edits:** After modifying `graphicContext.h`, `hardwareContext.h`, `pm4.h`, `bindlessTable.h`, or `pipelineCache.h`, wipe **both** `_Build\windows\CMakeFiles\kyty_emulator.dir` AND `_Build\windows\lto_cache`.
 > 6. **One test at a time:** Never overlap builds or emulator runs.
+> 7. **Diagnose before reverting a `FAIL`:** Before reverting any failed/flat experiment, first verify whether the delta is a fixable implementation flaw that can still hit the planned target gain; iterate on it if fixable, and revert/move on only if the core hypothesis itself is capped or non-viable.
 
 ---
 

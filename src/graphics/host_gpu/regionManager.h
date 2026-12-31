@@ -306,6 +306,24 @@ inline void NoteGpuCleanRange(uint64_t vaddr, uint64_t size) {
 constexpr uint64_t CPU_DIRTY_REGION_COUNT = TRACKER_ADDRESS_SIZE / TRACKER_REGION_SIZE;
 static_assert(CPU_DIRTY_REGION_COUNT % 4096 == 0);
 
+// Per-4MiB-region GPU-dirty / image-read-arm epoch for FastVerifyLoggedReads miss-only re-promotion.
+inline std::atomic<std::atomic<uint32_t>*> g_gpu_dirty_region_epochs {nullptr};
+inline void NoteGpuDirtyRegion(uint64_t region) {
+	if (auto* epochs = g_gpu_dirty_region_epochs.load(std::memory_order_acquire); epochs != nullptr && region < CPU_DIRTY_REGION_COUNT) {
+		epochs[region].fetch_add(1, std::memory_order_release);
+	}
+}
+inline void NoteGpuDirtyRange(uint64_t vaddr, uint64_t size) {
+	if (size == 0) return;
+	auto* epochs = g_gpu_dirty_region_epochs.load(std::memory_order_acquire);
+	if (epochs == nullptr) return;
+	const uint64_t first = vaddr / TRACKER_REGION_SIZE;
+	const uint64_t last  = std::min((vaddr + size - 1u) / TRACKER_REGION_SIZE, CPU_DIRTY_REGION_COUNT - 1u);
+	for (uint64_t region = first; region <= last; region++) {
+		epochs[region].fetch_add(1, std::memory_order_release);
+	}
+}
+
 struct CpuDirtyRegionMap {
 	std::atomic<uint64_t> bottom[CPU_DIRTY_REGION_COUNT / 64] {};
 	std::atomic<uint64_t> top[CPU_DIRTY_REGION_COUNT / 4096] {};
@@ -546,6 +564,7 @@ public:
 				NoteCpuDirtyRegion(m_cpu_addr / TRACKER_REGION_SIZE);
 			} else if constexpr (source == DirtySource::Gpu) {
 				g_gpu_dirty_clock.fetch_add(1, std::memory_order_release);
+				NoteGpuDirtyRegion(m_cpu_addr / TRACKER_REGION_SIZE);
 			}
 		} else {
 			bits.UnsetRange(start, end);
@@ -574,6 +593,7 @@ public:
 		}
 		GetSummary<DirtySource::Gpu>().store(true, std::memory_order_release);
 		g_gpu_dirty_clock.fetch_add(1, std::memory_order_release);
+		NoteGpuDirtyRegion(m_cpu_addr / TRACKER_REGION_SIZE);
 		UpdateProtection<true, true>();
 	}
 

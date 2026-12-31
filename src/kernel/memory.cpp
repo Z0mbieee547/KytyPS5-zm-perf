@@ -6,6 +6,7 @@
 
 #include "common/assert.h"
 #include "common/liveAb.h"
+#include "common/liveControl.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
@@ -1694,11 +1695,17 @@ static Graphics::ShaderRecompiler::IR::FastVerifyResult FastVerifyLoggedReads(
 		const char* v = std::getenv("KYTY_FAST_VERIFY_CACHE");
 		return !(v != nullptr && v[0] == '0' && v[1] == '\0');
 	}();
+	static auto& fv_region_sw = Common::LiveSwitch::Find("perf_fv_region_epoch", 0);
+	const auto* const gpu_dirty_epochs = (fv_region_sw.load(std::memory_order_relaxed) != 0)
+	                                         ? Graphics::g_gpu_dirty_region_epochs.load(std::memory_order_acquire)
+	                                         : nullptr;
 	struct FvCleanPageSlot {
-		uint64_t       page       = ~uint64_t {0};
-		const uint8_t* backing    = nullptr;
-		uint64_t       ranges_gen = ~uint64_t {0};
-		uint64_t       clean_gen  = 0;
+		uint64_t       page            = ~uint64_t {0};
+		const uint8_t* backing         = nullptr;
+		uint64_t       ranges_gen      = ~uint64_t {0};
+		uint64_t       clean_gen       = 0;
+		uint32_t       gpu_dirty_epoch = 0;
+		uint8_t        page_clean      = 0;
 	};
 	constexpr size_t             kFvCacheSlots       = 1024;
 	thread_local FvCleanPageSlot t_fv_cache[kFvCacheSlots] {};
@@ -1760,21 +1767,37 @@ static Graphics::ShaderRecompiler::IR::FastVerifyResult FastVerifyLoggedReads(
 				if (fv_slot.clean_gen == active_fv_gen && fv_slot.page == first_page) {
 					ptr               = fv_slot.backing;
 					page_proven_clean = true;
+				} else if (gpu_dirty_epochs != nullptr && fv_slot.page == first_page &&
+				           fv_slot.ranges_gen == cur_ranges_gen && fv_slot.backing != nullptr &&
+				           fv_slot.page_clean != 0u &&
+				           (first_page / Graphics::TRACKER_REGION_SIZE) < Graphics::CPU_DIRTY_REGION_COUNT &&
+				           fv_slot.gpu_dirty_epoch ==
+				               gpu_dirty_epochs[first_page / Graphics::TRACKER_REGION_SIZE].load(std::memory_order_acquire) &&
+				           !buffers.HasPendingReadback(first_page, 4096u) &&
+				           (direct_empty || buffers.DirectRangeQuiet(first_page, 4096u))) {
+					ptr               = fv_slot.backing;
+					fv_slot.clean_gen = active_fv_gen;
+					page_proven_clean = true;
 				} else if (IsGpuAddressRange(first_page, 4096u) &&
 				           !buffers.IsRegionGpuModified(first_page, 4096u) &&
 				           !buffers.HasPendingReadback(first_page, 4096u) &&
 				           (direct_empty || buffers.DirectRangeQuiet(first_page, 4096u)) &&
 				           !GuestImageReadArmed(first_page, 4096u)) {
+					const uint64_t region      = first_page / Graphics::TRACKER_REGION_SIZE;
+					const bool     in_reg      = gpu_dirty_epochs != nullptr && region < Graphics::CPU_DIRTY_REGION_COUNT;
+					const uint32_t cur_reg_gpu = in_reg ? gpu_dirty_epochs[region].load(std::memory_order_acquire) : 0u;
 					if (fv_slot.page == first_page && fv_slot.ranges_gen == cur_ranges_gen &&
 					    fv_slot.backing != nullptr) {
-						ptr               = fv_slot.backing;
-						fv_slot.clean_gen = active_fv_gen;
-						page_proven_clean = true;
+						ptr                     = fv_slot.backing;
+						fv_slot.clean_gen       = active_fv_gen;
+						fv_slot.gpu_dirty_epoch = cur_reg_gpu;
+						fv_slot.page_clean      = in_reg ? 1u : 0u;
+						page_proven_clean       = true;
 					} else {
 						uint64_t backing_off = 0;
 						if (g_guest_address_space->BackingOffset(first_page, 4096u, &backing_off)) {
 							ptr               = reinterpret_cast<const uint8_t*>(backing_base + backing_off);
-							fv_slot           = {first_page, ptr, cur_ranges_gen, active_fv_gen};
+							fv_slot           = {first_page, ptr, cur_ranges_gen, active_fv_gen, cur_reg_gpu, static_cast<uint8_t>(in_reg ? 1u : 0u)};
 							page_proven_clean = true;
 						}
 					}
@@ -1786,12 +1809,13 @@ static Graphics::ShaderRecompiler::IR::FastVerifyResult FastVerifyLoggedReads(
 				           !GuestImageReadArmed(head.address, run_size)) {
 					if (fv_slot.page == first_page && fv_slot.ranges_gen == cur_ranges_gen &&
 					    fv_slot.backing != nullptr) {
-						ptr = fv_slot.backing;
+						ptr                = fv_slot.backing;
+						fv_slot.page_clean = 0u;
 					} else {
 						uint64_t backing_off = 0;
 						if (g_guest_address_space->BackingOffset(first_page, 4096u, &backing_off)) {
 							ptr     = reinterpret_cast<const uint8_t*>(backing_base + backing_off);
-							fv_slot = {first_page, ptr, cur_ranges_gen, 0u};
+							fv_slot = {first_page, ptr, cur_ranges_gen, 0u, 0u, 0u};
 						}
 					}
 				}
