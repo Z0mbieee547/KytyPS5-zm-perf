@@ -2093,6 +2093,7 @@ bool SameColor(const RenderColorInfo& a, const RenderColorInfo& b) {
 bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCallInfo& draw,
                                             uint32_t            render_target_slice_offset,
 	                                        DrawRenderState& state) {
+	const Common::FrameProfile::Scope fp_target_memo(Common::FrameProfile::Bucket::ExecDrawTargetMemo);
 	const ChunkLead::FloorTimer floor_targets(ChunkLead::FpTargets); // KYTY_TRACE_PEEK_CENSUS (N3.0)
 	const auto& shader_regs       = buffer.GetRegisters().GetShaderRegisters();
 	const auto  color_output_mask = DrawColorOutputMask(buffer.GetRegisters());
@@ -4250,6 +4251,7 @@ void RenderExecutor::UseResolvedDraw(ResolvedDraw* resolved) noexcept {
 }
 
 DrawRenderState* RenderExecutor::TakeResolvedState(const ShaderIndirectDrawInfo& indirect_draw) {
+	const Common::FrameProfile::Scope fp_adopt(Common::FrameProfile::Bucket::ExecAdoptPrograms);
 	const ChunkLead::FloorTimer floor_take(ChunkLead::FpTake); // KYTY_TRACE_PEEK_CENSUS (way B W0 A2)
 	// N7.2: per draw, not per operation - a GPU indirect packet that took the slot and then went to the CPU expansion must
 	// not leave its plan to the expansion's draws (they fail to take the used slot).
@@ -4266,6 +4268,7 @@ DrawRenderState* RenderExecutor::TakeResolvedState(const ShaderIndirectDrawInfo&
 }
 
 bool RenderExecutor::TakeResolvedDispatch(ShaderComputeInputInfo& input_info, ShaderProgram& program) {
+	const Common::FrameProfile::Scope fp_adopt(Common::FrameProfile::Bucket::ExecAdoptPrograms);
 	auto* const resolved = m_resolved_draw;
 	if (resolved == nullptr || !resolved->is_compute || std::exchange(resolved->consumed, true) ||
 	    !std::ranges::equal(input_info.workgroup_counts, resolved->compute.workgroup_counts) ||

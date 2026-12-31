@@ -35,17 +35,22 @@ enum class Bucket : uint16_t {
 	ResolveMatchVariant,   //   matching the program's variant
 	ResolveProgramsFromRegs, // programs from the registers
 	ResolveFindProgram,    //   finding the program
+	ResolveTakeSlot,       //   waiting for / taking a resolved slot
+	ResolvePushQueue,      //   pushing to m_resolved & ringing execution
 
 	ExecRecordDrawDispatch, // Execution thread: recording draws and dispatches
 	ExecRenderTargets,      //   render targets
 	ExecRecordVulkan,       //   recording the Vulkan commands
 	ExecRecordCompute,      //   recording compute Vulkan commands
 	ExecPipelineLookup,     //   looking up the Vulkan pipeline
+	ExecAdoptPrograms,      //   adopting resolved programs & verifying logged reads
+	ExecDrawTargetMemo,     //   prepare draw render state & target memo
 	ExecDrawDispatchState,  //   state, checks, resetting bindings
 
 	ResolveHelpersWork,     // Resolve helpers: work
 	ExecCheckResolvedAhead, // Execution thread: checking draws resolved ahead
 	ExecBetweenOps,         // Execution thread: between operations
+	ExecWaitOps,            // Execution thread: waiting in WaitForOperations()
 
 	// Internal self-overhead measurement (not listed as a gameplay work group).
 	OverlayPanelDraw,

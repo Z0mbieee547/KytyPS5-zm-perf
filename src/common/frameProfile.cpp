@@ -44,17 +44,22 @@ constexpr std::array<BucketMeta, kBucketCount> kMeta {{
     {"resolve_variant", "matching the program's variant", Bucket::ResolveThreadWork, false},
     {"resolve_regs", "programs from the registers", Bucket::ResolveThreadWork, false},
     {"resolve_find", "finding the program", Bucket::ResolveThreadWork, false},
+    {"resolve_slot", "waiting for / taking a resolved slot", Bucket::ResolveThreadWork, false},
+    {"resolve_push", "pushing to m_resolved & ringing execution", Bucket::ResolveThreadWork, false},
 
     {"exec_record", "Execution thread: recording draws and dispatches", Bucket::Count, false},
     {"exec_rt", "render targets", Bucket::ExecRecordDrawDispatch, false},
     {"exec_vk_cmd", "recording the Vulkan commands", Bucket::ExecRecordDrawDispatch, false},
     {"exec_vk_dispatch", "recording compute Vulkan commands", Bucket::ExecRecordDrawDispatch, false},
     {"exec_pipeline", "looking up the Vulkan pipeline", Bucket::ExecRecordDrawDispatch, false},
+    {"exec_adopt", "adopting resolved programs & verifying reads", Bucket::ExecRecordDrawDispatch, false},
+    {"exec_target_memo", "prepare draw render state & target memo", Bucket::ExecRecordDrawDispatch, false},
     {"exec_state", "the rest of the draw or dispatch (state, checks)", Bucket::ExecRecordDrawDispatch, false},
 
     {"resolve_helpers", "Resolve helpers: work", Bucket::Count, false},
     {"exec_check_ahead", "Execution thread: checking draws resolved ahead", Bucket::Count, false},
     {"exec_between", "Execution thread: between operations", Bucket::Count, false},
+    {"exec_wait_ops", "Execution thread: waiting in WaitForOperations", Bucket::Count, false},
 
     {"overlay_panel", "overlay panel", Bucket::Count, true},
 }};

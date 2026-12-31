@@ -1020,7 +1020,10 @@ void GuestGpu::ExecutionThread() {
 					StallWatch::g_exec_idle_since.store(std::chrono::steady_clock::now().time_since_epoch().count(),
 					                                    std::memory_order_release); // KYTY_DIAG_STALL_WATCH_IDLE_MS
 				}
-				have_operations = WaitForOperations();
+				{
+					const Common::FrameProfile::Scope fp_wait_ops(Common::FrameProfile::Bucket::ExecWaitOps);
+					have_operations = WaitForOperations();
+				}
 				if (sw_on) StallWatch::g_exec_idle_since.store(0, std::memory_order_release);
 			}
 			if (!have_operations) {
@@ -1528,7 +1531,10 @@ void GuestGpu::ResolveThread() {
 				task.indirect      = kind == GpuOperationKind::DispatchIndirect;
 				task.async_compute = operation->processor->IsAsyncComputeQueue();
 			}
-			auto& slot = executor.TakeResolvedSlot();
+			auto& slot = [&]() -> auto& {
+				const Common::FrameProfile::Scope fp_slot(Common::FrameProfile::Bucket::ResolveTakeSlot);
+				return executor.TakeResolvedSlot();
+			}();
 			if (check) {
 				// The reference: this thread resolves it as the helper will (the same function), the helper's result is
 				// compared with it before the operation executes; the operation uses the reference.
@@ -1561,17 +1567,20 @@ void GuestGpu::ResolveThread() {
 			hs.tasks.fetch_add(1, std::memory_order_relaxed);
 			operation->resolved = &slot;
 		}
-		if (g_gpu_stage_stats) {
-			if (!m_resolved.TryPush(*operation)) {
-				const auto start = StageNowNs();
+		{
+			const Common::FrameProfile::Scope fp_push(Common::FrameProfile::Bucket::ResolvePushQueue);
+			if (g_gpu_stage_stats) {
+				if (!m_resolved.TryPush(*operation)) {
+					const auto start = StageNowNs();
+					m_resolved.Push(std::move(*operation));
+					g_stage_stats.resolved_full.fetch_add(1, std::memory_order_relaxed);
+					g_stage_stats.resolved_full_ns.fetch_add(StageNowNs() - start, std::memory_order_relaxed);
+				}
+			} else {
 				m_resolved.Push(std::move(*operation));
-				g_stage_stats.resolved_full.fetch_add(1, std::memory_order_relaxed);
-				g_stage_stats.resolved_full_ns.fetch_add(StageNowNs() - start, std::memory_order_relaxed);
 			}
-		} else {
-			m_resolved.Push(std::move(*operation));
+			RingExecution();
 		}
-		RingExecution();
 		if (g_gpu_stage_stats && (++report_ops & 1023u) == 0u) {
 			// PERF resolve_helper every ~5 s (N2.2): the helper's tasks, the execution thread's claims and waits.
 			const auto now = std::chrono::steady_clock::now();
