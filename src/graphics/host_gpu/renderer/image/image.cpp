@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/gpuCheckpoints.h"
 #include "graphics/host_gpu/renderer/gpuTimer.h"
 #include "graphics/host_gpu/renderer/image/image.h"
+#include "graphics/presentation/fsrFrameGen.h"
 #include "graphics/host_gpu/renderer/drawCoverage.h"
 
 #include "common/assert.h"
@@ -941,6 +942,7 @@ Image::~Image() {
 		}
 	}
 	if (backing.image != nullptr) {
+		FsrFrameGen::OnImageDestroyed(backing.image);
 		m_graphics.DeleteImage(backing);
 	}
 }

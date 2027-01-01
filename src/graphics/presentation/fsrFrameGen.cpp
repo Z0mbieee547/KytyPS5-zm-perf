@@ -48,6 +48,7 @@ vk::Result AcquireNextImage(vk::Device, vk::SwapchainKHR, uint64_t, vk::Semaphor
 vk::Result QueuePresent(vk::Queue, const vk::PresentInfoKHR*) { return vk::Result::eErrorFeatureNotPresent; }
 bool NoteFsr3PrepareInputs(vk::CommandBuffer, const StreamlineDlss::SceneAttachment&, const StreamlineDlss::SceneAttachment&, const StreamlineDlss::Fsr3Constants&) { return false; }
 void NoteFsr3HudlessColor(const StreamlineDlss::SceneAttachment&) {}
+void OnImageDestroyed(vk::Image) {}
 void OnBeforePresent(vk::CommandBuffer, vk::Image, vk::Format, vk::Extent2D, bool) {}
 void Shutdown() {}
 
@@ -347,7 +348,10 @@ bool CreateSwapchain(GraphicContext& ctx, const vk::SwapchainCreateInfoKHR& crea
 	fg_desc.flags            = FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED |
 	                           FFX_FRAMEGENERATION_ENABLE_DEPTH_INFINITE |
 	                           FFX_FRAMEGENERATION_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION;
-	g_fg.async_supported = (ctx.fsr_async_queue != nullptr && ctx.fsr_async_queue != ctx.queue);
+	// Only enable async compute workloads when the async queue shares the graphics queue family;
+	// renderer images use VK_SHARING_MODE_EXCLUSIVE without cross-family ownership transfers.
+	g_fg.async_supported = (ctx.fsr_async_queue != nullptr && ctx.fsr_async_queue != ctx.queue &&
+	                        ctx.fsr_async_family == ctx.queue_family);
 	if (g_fg.async_supported) fg_desc.flags |= FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT;
 	if (g_fg.hdr) fg_desc.flags |= FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE;
 	fg_desc.displaySize      = {create_info.imageExtent.width, create_info.imageExtent.height};
@@ -524,6 +528,12 @@ void NoteFsr3HudlessColor(const StreamlineDlss::SceneAttachment& hudless) {
 	g_fg.hudless = hudless;
 }
 
+void OnImageDestroyed(vk::Image image) {
+	if (image == nullptr || !g_fg.active.load(std::memory_order_relaxed)) return;
+	std::lock_guard<std::mutex> lk(g_fg.inputs_mu);
+	if (g_fg.hudless.image == image) g_fg.hudless = {};
+}
+
 void OnBeforePresent(vk::CommandBuffer, vk::Image, vk::Format, vk::Extent2D extent, bool) {
 	if (!g_fg.active.load(std::memory_order_relaxed) || g_fg.swapchain == VK_NULL_HANDLE) return;
 
@@ -536,6 +546,7 @@ void OnBeforePresent(vk::CommandBuffer, vk::Image, vk::Format, vk::Extent2D exte
 		prepared                 = g_fg.prepared_this_frame;
 		g_fg.prepared_this_frame = false;
 		hudless_copy             = g_fg.hudless;
+		g_fg.hudless             = {};
 	}
 	const bool enable_fg = prepared && g_fg.prepare_ok.load(std::memory_order_relaxed);
 	if (!enable_fg) {

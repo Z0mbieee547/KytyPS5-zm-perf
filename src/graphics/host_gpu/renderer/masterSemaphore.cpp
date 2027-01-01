@@ -78,6 +78,7 @@ void MasterSemaphore::RefreshNow() {
 	}
 	if (result != vk::Result::eSuccess) {
 		std::fprintf(stderr, "getSemaphoreCounterValue failed: %s\n", vk::to_string(result).c_str());
+		Common::StallWatchdog::DumpDeviceLostContext(KnownGpuTick());
 		GpuCheckpoints::Dump(m_graphics.queue);
 	}
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);

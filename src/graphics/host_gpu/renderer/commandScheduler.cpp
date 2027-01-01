@@ -97,6 +97,7 @@ void AsyncSubmitOnWorker(const void* blob) {
 	if (GpuTimer::Enabled()) GpuTimer::NoteQueueSubmit(packet.tick); // KYTY_TRACE_GPU_TIMELINE
 	const auto result = QueueSubmitLocked(*packet.graphics, packet.buffer, packet.submit);
 	if (result != vk::Result::eSuccess) {
+		Common::StallWatchdog::DumpDeviceLostContext(packet.tick);
 		GpuCheckpoints::Dump(packet.graphics->queue);
 		ReportVulkanFatal("vkQueueSubmit (record thread)", result, packet.tick, packet.debug_op, packet.debug_submit,
 		                  packet.debug_arg[0], packet.debug_arg[1], packet.debug_arg[2], packet.debug_arg[3],

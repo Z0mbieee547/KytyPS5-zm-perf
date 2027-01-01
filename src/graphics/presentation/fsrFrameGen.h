@@ -39,6 +39,7 @@ vk::Result QueuePresent(vk::Queue queue, const vk::PresentInfoKHR* present_info)
 bool NoteFsr3PrepareInputs(vk::CommandBuffer cmd, const StreamlineDlss::SceneAttachment& depth,
                            const StreamlineDlss::SceneAttachment& mvec, const StreamlineDlss::Fsr3Constants& cb);
 void NoteFsr3HudlessColor(const StreamlineDlss::SceneAttachment& hudless);
+void OnImageDestroyed(vk::Image image);
 
 // Configures FSR FG for the current frame right before present submit.
 void OnBeforePresent(vk::CommandBuffer cmd, vk::Image swapchain_image, vk::Format format,
