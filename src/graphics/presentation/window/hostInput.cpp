@@ -740,6 +740,12 @@ void HostInputDisconnectGamepad(int id) {
 	HostInputDisconnectGamepadTouchPad(id);
 }
 
+// A new mapping sends no releases for what the old one held; this clears every pad's input.
+void HostInputRemapGamepad(int id) {
+	Controller::ResetInputState();
+	HostInputDisconnectGamepad(id);
+}
+
 void HostInputInit(SDL_Window* window) {
 	GetInputMap();
 	g_mouse_window = window;
