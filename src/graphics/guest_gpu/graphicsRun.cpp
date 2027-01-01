@@ -598,10 +598,28 @@ void DeferLabel(CommandScheduler& scheduler, RenderContext& renderer, int event_
 	GuestGpu* gpu = g_gpu_state;
 	g_label_stats.deferred.fetch_add(1, std::memory_order_relaxed);
 	const int64_t recorded_ns = LabelNowNs();
-	// Priority thread, once the host GPU finished the open tick: hand the write to the GPU thread.
+	static auto&  direct_sw   = Common::LiveSwitch::Find("perf_label_direct_publish", 1);
+	// Priority thread, once the host GPU finished the open tick: publish directly when dst is not GPU-modified
+	// and no earlier command is queued on the execution thread (avoids SendCommand -> ExecutionThread round-trip).
 	scheduler.DeferPriorityOperation([gpu, &renderer, event_id, sequence, dst, value, size, with_interrupt,
 	                                  interrupt_context_id, recorded_ns] {
 		if (gpu->IsStopping()) return;
+		if (direct_sw.load(std::memory_order_relaxed) != 0 && !GuestGpu::CommandsWaiting() &&
+		    !renderer.GetBufferCache().IsRegionGpuModified(dst, size)) {
+			std::memcpy(reinterpret_cast<void*>(dst), &value, size);
+			if (sequence != 0) gpu->MarkPublished(sequence);
+			PublishCpuDirtyRange(dst, size); // BDA sync epoch
+			const auto lag = static_cast<uint64_t>(std::max<int64_t>(LabelNowNs() - recorded_ns, 0));
+			g_label_stats.published.fetch_add(1, std::memory_order_relaxed);
+			g_label_stats.lag_ns.fetch_add(lag, std::memory_order_relaxed);
+			if (lag > g_label_stats.max_lag_ns.load(std::memory_order_relaxed)) {
+				g_label_stats.max_lag_ns.store(lag, std::memory_order_relaxed);
+			}
+			ReportLabelStats();
+			if (with_interrupt) renderer.TriggerInterrupt(event_id, interrupt_context_id);
+			gpu->Wake();
+			return;
+		}
 		const auto publish = [gpu, &renderer, event_id, sequence, dst, value, size, with_interrupt, interrupt_context_id,
 		                      recorded_ns] {
 			// The immediate path's write (the write-through or a plain store). In a direct range
