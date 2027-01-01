@@ -241,11 +241,13 @@ Open `_Build/macos/install/KytyPS5.app`.
 sudo apt-get update
 sudo apt-get install --no-install-recommends -y \
   clang lld cmake ninja-build pkg-config glslang-tools \
-  libasound2-dev libdbus-1-dev libgl1-mesa-dev libpulse-dev \
+  libasound2-dev libdbus-1-dev libgl1-mesa-dev libjxr-dev libpulse-dev \
   libudev-dev libwayland-dev libx11-dev libxcursor-dev \
   libxext-dev libxfixes-dev libxi-dev libxkbcommon-dev \
   libxrandr-dev libxss-dev libxtst-dev wayland-protocols
 ```
+
+- On Arch / CachyOS, also install `jxrlib` (`sudo pacman -S jxrlib`) for `libjpegxr.so` / `libjxrglue.so`.
 
 - **Qt 6** (`6.10.3` recommended, `linux_gcc_64`). Set `Qt6_DIR` to your Qt CMake directory (e.g., `~/Qt/6.10.3/gcc_64/lib/cmake/Qt6`).
 

@@ -2115,10 +2115,22 @@ void BufferCache::ActivateDirect(DirectRange& range) {
 		             static_cast<unsigned long long>(range.start), static_cast<unsigned long long>(range.end));
 		return;
 	}
-	const auto id = [&] {
+	bool       failed = false;
+	const auto id     = [&] {
 		const LookupWriteGuard lookup_guard(*this); // the resolve thread's lookups: the slot storage may grow
-		return m_slot_buffers.insert(m_graphics, m_scheduler, GuestDirectTag {}, range.start, size);
+		return m_slot_buffers.insert(m_graphics, m_scheduler, GuestDirectTag {&failed}, range.start, size);
 	}();
+	if (failed) {
+		{
+			const LookupWriteGuard lookup_guard(*this);
+			m_slot_buffers.erase(id);
+		}
+		range.refused = true;
+		for (const auto& [address, bytes]: outside) (void)CreateBuffer(address, bytes);
+		std::fprintf(stderr, "PERF_DIRECT_RANGES 0x%llx-0x%llx refused: host memory import failed, falling back to tracked buffers\n",
+		             static_cast<unsigned long long>(range.start), static_cast<unsigned long long>(range.end));
+		return;
+	}
 	SetVulkanObjectNameF(m_graphics.device, m_slot_buffers[id].Handle(), "Kyty.DirectBuffer[guest=0x{:016x} size=0x{:x}]",
 	                     range.start, size);
 	Register(id);

@@ -142,6 +142,9 @@ UpdateChecker::UpdateInfo UpdateChecker::ParseUpdateInfo(const QByteArray& data)
 
 void UpdateChecker::Check(bool manual) {
 	if (!IsSupported() || m_checking_updates) return;
+	// Local source builds do not embed KYTY_RELEASE_TAG; skip automatic startup update nags
+	// (manual "Check for Updates" still runs).
+	if (!manual && KYTY_RELEASE_TAG[0] == '\0') return;
 	m_checking_updates = true;
 	emit CheckingChanged(true);
 	FetchUpdateInfo(DEFAULT_FEED_URL, manual);

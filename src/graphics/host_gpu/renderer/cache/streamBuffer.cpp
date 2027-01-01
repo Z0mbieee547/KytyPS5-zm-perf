@@ -292,13 +292,13 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, GuestDirec
 	allocate.allocationSize  = size;
 	allocate.memoryTypeIndex = static_cast<uint32_t>(std::countr_zero(types));
 	const auto result        = graphics.device.allocateMemory(&allocate, nullptr, &m_direct_memory);
-	if (result != vk::Result::eSuccess) m_direct_memory = nullptr;
-	if (refuse(result != vk::Result::eSuccess)) return;
 	if (result != vk::Result::eSuccess) {
+		m_direct_memory = nullptr;
 		std::fprintf(stderr, "PERF_DIRECT_RANGES import of 0x%llx bytes at 0x%llx failed: %d\n",
 		             static_cast<unsigned long long>(size), static_cast<unsigned long long>(cpu_address),
 		             static_cast<int>(result));
 	}
+	if (refuse(result != vk::Result::eSuccess)) return;
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 	EXIT_NOT_IMPLEMENTED(graphics.device.bindBufferMemory(m_buffer, m_direct_memory, 0) != vk::Result::eSuccess);
 	vk::BufferDeviceAddressInfo address_info {};

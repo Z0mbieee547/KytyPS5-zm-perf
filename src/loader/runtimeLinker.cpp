@@ -47,6 +47,7 @@
 #endif
 #include <windows.h>
 #else
+#include <dlfcn.h>
 #if defined(__APPLE__)
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
@@ -695,7 +696,14 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 			const bool handled = Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr);
 			const auto nanos   = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 			const auto exe = reinterpret_cast<uint64_t>(GetModuleHandleA(nullptr));
+#else
+			Dl_info    dl_info {};
+			const auto exe = dladdr(reinterpret_cast<const void*>(&KytyExceptionHandler), &dl_info) != 0
+			                     ? reinterpret_cast<uint64_t>(dl_info.dli_fbase)
+			                     : 0ull;
+#endif
 			std::array<uint64_t, 5> key {};
 			key[0] = (access == GpuAccess::Write ? 1u : 0u) | (Libs::Graphics::GuestGpu::IsGpuThread() ? 2u : 0u);
 			const auto rip = static_cast<uint64_t>(info->exception_address);

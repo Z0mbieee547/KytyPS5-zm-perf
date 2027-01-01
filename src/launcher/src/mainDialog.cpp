@@ -2179,12 +2179,20 @@ static QString BashQuote(QString value) {
 }
 
 static bool CreateBashScript(const QString& interpreter, const QStringList& args,
-                             const QString& file_name, const QString& log_file) {
+                             const QString& file_name, const QString& log_file,
+                             const QProcessEnvironment& env) {
 	QFile file(file_name);
 	if (file.open(QIODevice::WriteOnly | QIODevice::Text)) {
 		QTextStream s(&file);
 
 		s << "#!/bin/bash\n";
+		// Export KYTY_* and VK_LOADER_DEBUG inline so D-Bus-activated Linux terminals
+		// (gnome-terminal, konsole, etc.) preserve both launcher and user-exported env vars.
+		for (const auto& key: env.keys()) {
+			if (key.startsWith(QLatin1String("KYTY_")) || key == QLatin1String("VK_LOADER_DEBUG")) {
+				s << "export " << key << "=" << BashQuote(env.value(key)) << "\n";
+			}
+		}
 		s << BashQuote(interpreter);
 		for (const auto& arg: args) {
 			s << " " << BashQuote(arg);
@@ -2299,11 +2307,12 @@ void MainDialog::RunInterpreter(QProcess* process, const Configuration& info) {
 		command += QStringLiteral(" \"") + arg + QLatin1Char('"');
 	}
 	const auto log_file = m_p->StartRunLog(command);
-	process->setProcessEnvironment(m_p->GameEnvironment(info));
+	const auto game_env = m_p->GameEnvironment(info);
+	process->setProcessEnvironment(game_env);
 
 #ifdef __linux__
 	auto bash_file_name = dir.filePath(KYTY_BASH_FILE);
-	if (!CreateBashScript(interpreter, args, bash_file_name, log_file)) {
+	if (!CreateBashScript(interpreter, args, bash_file_name, log_file, game_env)) {
 		QMessageBox::critical(this, tr("Error"), tr("Can't create file:\n") + bash_file_name);
 		QApplication::quit();
 		return;
